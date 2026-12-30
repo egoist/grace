@@ -1,7 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" fill="#050505"/>
-  <polygon points="16.5,9 39,27 24.5,36" fill="#f5f3ee"/>
-  <polygon points="40.5,27 48,13.5 57.5,17.5 49,19.8 44.2,31.2" fill="#f5f3ee"/>
-  <polygon points="26,37.8 43.2,29.8 49.5,49.5 31.8,46" fill="#ff3b1f"/>
-  <polygon points="6.5,35.5 23.8,37.5 29.8,46.8" fill="#b8b4aa"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#050505"/><polygon fill="#f5f3ee" points="16.5 9 39 27 24.5 36"/><polygon fill="#f5f3ee" points="40.5 27 48 13.5 57.5 17.5 49 19.8 44.2 31.2"/><polygon fill="#ff3b1f" points="26 37.8 43.2 29.8 49.5 49.5 31.8 46"/><polygon fill="#b8b4aa" points="6.5 35.5 23.8 37.5 29.8 46.8"/></svg>
