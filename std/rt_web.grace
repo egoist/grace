@@ -249,3 +249,14 @@ pub fn pager_commit(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i
 pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { -1 }
 pub fn grace_fs_unlock_lock(fd: i64) {}
 pub fn grace_sys_kill(pid: i64, sig: i64) -> bool { false }
+
+// DirCap fd isolation is POSIX-only; Web falls back to lexical path checks.
+pub fn grace_fs_dir_open(root: str) -> i64 { -1 }
+pub fn grace_fs_dir_close(fd: i64) {}
+pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str { "" }
+pub fn grace_fs_dir_write_text(fd: i64, rel: str, content: str) -> i64 { 0 }
+pub fn grace_fs_dir_exists(fd: i64, rel: str) -> i64 { 0 }
+pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 { 0 }
+pub fn grace_fs_dir_mkdir(fd: i64, rel: str) -> i64 { 0 }
+pub fn grace_fs_dir_list(fd: i64, rel: str) -> StrVec { StrVec.new() }
+pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes { Bytes.new() }

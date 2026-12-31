@@ -157,11 +157,13 @@ pub fn unlock_file(fd: i64) with fs.Write {
 /// A filesystem capability attenuated to a single directory subtree.
 ///
 /// `DirCap` rejects absolute paths, Windows drive prefixes and `..` segments
-/// before any host call. This prevents lexical path traversal; it does not
-/// resolve symlinks inside the root (OS-level `openat` enforcement is a
-/// separate future capability).
+/// lexically, and on POSIX holds an open directory fd so every traversal uses
+/// `openat(..., O_NOFOLLOW)`. Symlinks inside the root cannot escape it. Call
+/// `close()` when done to release the descriptor. Windows/Web fall back to the
+/// lexical checks only.
 pub struct DirCap {
-    root: str
+    root: str,
+    dirfd: i64
 }
 
 /// Returns a directory-scoped capability rooted at `root`.
@@ -170,10 +172,15 @@ pub fn dir(root: str) -> DirCap with fs.Read {
     while str.len(abs) > 1 && str.ends_with(abs, "/") {
         abs = str.slice(abs, 0, str.len(abs) - 1)
     }
-    DirCap { root: abs }
+    DirCap { root: abs, dirfd: __rt.fs_dir_open(abs) }
 }
 
 impl DirCap {
+    /// Releases the underlying directory descriptor (no-op on Windows/Web).
+    pub fn close(self) with fs.Read {
+        if self.dirfd >= 0 { __rt.fs_dir_close(self.dirfd) }
+    }
+
     /// Resolves `rel` inside this capability, or returns `""` if it escapes.
     pub fn resolve(self, rel: str) -> str with fs.Read {
         if str.len(self.root) == 0 || str.len(rel) == 0 { return "" }
@@ -193,49 +200,50 @@ impl DirCap {
 
     /// Reads a UTF-8 file relative to this capability root.
     pub fn read_text(self, rel: str) -> str with fs.Read {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return "" }
-        read_text(p)
+        if str.len(self.resolve(rel)) == 0 { return "" }
+        if self.dirfd >= 0 { return __rt.fs_dir_read_text(self.dirfd, rel) }
+        read_text(self.resolve(rel))
     }
 
     /// Reads raw bytes relative to this capability root.
     pub fn read_bytes(self, rel: str) -> Bytes with fs.Read {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return Bytes.new() }
-        read_bytes(p)
+        if str.len(self.resolve(rel)) == 0 { return Bytes.new() }
+        if self.dirfd >= 0 { return __rt.fs_dir_read_bytes(self.dirfd, rel) }
+        read_bytes(self.resolve(rel))
     }
 
     /// Returns `true` if `rel` exists inside this capability root.
     pub fn exists(self, rel: str) -> bool with fs.Read {
-        let p = self.resolve(rel)
-        str.len(p) > 0 && exists(p)
+        if str.len(self.resolve(rel)) == 0 { return false }
+        if self.dirfd >= 0 { return __rt.fs_dir_exists(self.dirfd, rel) != 0 }
+        exists(self.resolve(rel))
     }
 
     /// Writes UTF-8 `content` to `rel`; returns `false` if `rel` escapes.
     pub fn write_text(self, rel: str, content: str) -> bool with fs.Read + fs.Write {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return false }
-        write_text(p, content)
+        if str.len(self.resolve(rel)) == 0 { return false }
+        if self.dirfd >= 0 { return __rt.fs_dir_write_text(self.dirfd, rel, content) != 0 }
+        write_text(self.resolve(rel), content)
     }
 
     /// Creates a directory (and missing parents) relative to this capability root.
     pub fn mkdir(self, rel: str) -> bool with fs.Read + fs.Write {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return false }
-        mkdir_all(p)
+        if str.len(self.resolve(rel)) == 0 { return false }
+        if self.dirfd >= 0 { return __rt.fs_dir_mkdir(self.dirfd, rel) != 0 }
+        mkdir_all(self.resolve(rel))
     }
 
     /// Lists a directory relative to this capability root.
     pub fn list_dir(self, rel: str) -> StrVec with fs.Read {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return StrVec.new() }
-        list_dir(p)
+        if str.len(self.resolve(rel)) == 0 { return StrVec.new() }
+        if self.dirfd >= 0 { return __rt.fs_dir_list(self.dirfd, rel) }
+        list_dir(self.resolve(rel))
     }
 
     /// Removes a file relative to this capability root.
     pub fn remove(self, rel: str) -> bool with fs.Read + fs.Write {
-        let p = self.resolve(rel)
-        if str.len(p) == 0 { return false }
-        remove(p)
+        if str.len(self.resolve(rel)) == 0 { return false }
+        if self.dirfd >= 0 { return __rt.fs_dir_remove(self.dirfd, rel) != 0 }
+        remove(self.resolve(rel))
     }
 }

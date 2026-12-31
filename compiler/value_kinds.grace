@@ -261,6 +261,11 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "fs_make_temp_dir") || str.eq(method, "fs_read_text") || str.eq(method, "fs_path_parent") ||
         str.eq(method, "fs_path_stem") || str.eq(method, "fs_path_ext") ||
         str.eq(method, "fs_path_join") || str.eq(method, "fs_abs_path") ||
+        str.eq(method, "fs_dir_open") || str.eq(method, "fs_dir_close") ||
+        str.eq(method, "fs_dir_read_text") || str.eq(method, "fs_dir_read_bytes") ||
+        str.eq(method, "fs_dir_write_text") ||
+        str.eq(method, "fs_dir_exists") || str.eq(method, "fs_dir_remove") ||
+        str.eq(method, "fs_dir_mkdir") || str.eq(method, "fs_dir_list") ||
         str.eq(method, "sys_arg") || str.eq(method, "sys_env") || str.eq(method, "sys_arch") ||
         str.eq(method, "sys_os") || str.eq(method, "sys_cwd") || str.eq(method, "sys_temp_dir") ||
         str.eq(method, "sys_find_in_path") || str.eq(method, "sys_last_stdout") ||

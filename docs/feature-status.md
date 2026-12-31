@@ -39,7 +39,7 @@ Status values:
 | Generic `Vec[T]` higher-order combinators (`std.iter`) | Implemented | `std/iter.grace`: `map`, `filter`, `fold`, `for_each`, `any`, `all`, `count`, `sum_i64`, `clone_vec`; all borrow with `ref Vec[T]` (`tests/std_iter_tests.grace`). A built-in `Vec.iter()` method remains Proposed |
 | Blanket trait impls (`impl[T] Trait for T`, `impl[T: Bound] Trait for T`) | Implemented | `compiler/mono.grace` (`mono_type_implements_trait`, `mono_ensure_blanket_impls_for_ty`), `tests/blanket_impl_tests.grace` |
 | Lazy `Iter[T]` / `FilterIter[T]` / `MappedIter[T, U]` / `FilteredMappedIter[T, U]` cursors | Implemented | `std/iter.grace`: `iter`, `filter_lazy`, `map_lazy`, `filter_map_lazy`, chained `iter(v).filter(p).map(f)`, `has_next`, `next`, read-only `fold`/`collect`; zero-allocation cursors borrow the source with `of(v)` (`tests/std_lazy_iter_tests.grace`). A built-in `Vec.iter()` method remains Proposed |
-| Directory-scoped capability (`fs.dir(root)` / `DirCap`) | Limited | `std/fs.grace`: rejects absolute paths, drive prefixes and `..`; lexical containment only, does not resolve symlinks (`tests/std_dir_cap_tests.grace`). `Net.allow_hosts(...)` remains Proposed |
+| Directory-scoped capability (`fs.dir(root)` / `DirCap`) | Implemented | `std/fs.grace` + POSIX runtimes: holds an open directory fd and traverses with `openat(..., O_NOFOLLOW)` so symlinks inside root cannot escape (`tests/std_dir_cap_symlink_tests.grace`, verified on macOS and Linux); call `close()` to release the fd. Windows/Web fall back to lexical path checks only. `Net.allow_hosts(...)` remains Proposed |
 | FFI trust tiers (`extern (trusted: native)`, `grace audit --strict-ffi`) | Limited | `compiler/parser.grace`, `compiler/fmt_lint_lsp.grace`; `extern (sandbox: wasm)` is explicitly rejected with `unsupported_ffi_sandbox` instead of silently calling native code. Actual Wasm/RLBox SFI isolation remains Proposed (`DESIGN.md:417`, `GRACE.md:870`) |
 | `requires` / `ensures` on trait and effect methods | Implemented | `parse_fn_item` parses clauses for `NK_TRAIT` / `NK_EFFECT` methods; `compiler/checker.grace` proves them at call sites (`tests/trait_effect_contracts_tests.grace`) |
 | Bounded CTFE interpreter, custom `@tag_literal("name")`, `@budget(max_steps, max_allocs)` | Limited | `compiler/ctfe.grace`, `compiler/parser.grace`, `compiler/checker.grace`; pure string/integer/bool subset with scoped frames, user `comptime fn` calls (depth limit 32) and no host I/O (`tests/ctfe_tag_literal_tests.grace`). Full CTFE (`val.(field)`, arbitrary control flow) remains Proposed |
@@ -61,4 +61,4 @@ Status values:
 ## Platform-gated tests
 
 Tests that depend on a specific OS or architecture declare a header directive such as
-`// @platform(linux)` or `// @platform(linux-x64)`. See `docs/guide-testing.md`.
+`// @platform(linux)`, `// @platform(linux-x64)` or comma-separated `// @platform(macos, linux)`. See `docs/guide-testing.md`.

@@ -3195,3 +3195,174 @@ pub fn grace_fs_unlock_lock(fd: i64) {
 pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
     pid > 0 && __sys.call2(SYS_KILL, pid, sig) == 0
 }
+
+// ===========================================================================
+// DirCap: kernel-enforced directory fd isolation (openat + O_NOFOLLOW)
+// ===========================================================================
+
+/// Opens `rel` relative to directory fd `base`, traversing every component with
+/// `openat(..., O_NOFOLLOW)` so symlinks inside the root cannot escape it.
+fn dir_rel_open(base: i64, rel: str, final_flags: i64, mode: i64) -> i64 {
+    if base < 0 || str.len(rel) == 0 { return -1 }
+    if str.starts_with(rel, "/") || str.starts_with(rel, "\\") { return -1 }
+    if str.len(rel) >= 2 && str.byte_at(rel, 1) == 58 { return -1 }
+    let parts = str.split(rel, "/")
+    let n = parts.len()
+    if n == 0 { return -1 }
+    var cur = base
+    var i = 0
+    while i < n {
+        let seg = parts.get(i)
+        if str.len(seg) == 0 || str.eq(seg, ".") || str.eq(seg, "..") {
+            if cur != base { let _ = sys_close(cur) }
+            return -1
+        }
+        let last = i == n - 1
+        let flags = if last { final_flags | O_NOFOLLOW | O_CLOEXEC }
+                    else { O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC }
+        let next = __sys.call4(SYS_OPENAT, cur, __mem.ptr_of(seg), flags, if last { mode } else { 0 })
+        if cur != base { let _ = sys_close(cur) }
+        if next < 0 { return -1 }
+        cur = next
+        i += 1
+    }
+    cur
+}
+
+/// Opens the parent directory of `rel` inside `base`, returning the final name.
+fn dir_rel_parent(base: i64, rel: str) -> i64 {
+    if base < 0 || str.len(rel) == 0 { return -1 }
+    if str.starts_with(rel, "/") || str.starts_with(rel, "\\") { return -1 }
+    if str.len(rel) >= 2 && str.byte_at(rel, 1) == 58 { return -1 }
+    let parts = str.split(rel, "/")
+    let n = parts.len()
+    if n <= 1 { return if str.eq(rel, ".") || str.eq(rel, "..") { -1 } else { base } }
+    var dirfd = base
+    var i = 0
+    while i < n - 1 {
+        let seg = parts.get(i)
+        if str.len(seg) == 0 || str.eq(seg, ".") || str.eq(seg, "..") {
+            if dirfd != base { let _ = sys_close(dirfd) }
+            return -1
+        }
+        let next = __sys.call4(SYS_OPENAT, dirfd, __mem.ptr_of(seg),
+                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+        if dirfd != base { let _ = sys_close(dirfd) }
+        if next < 0 { return -1 }
+        dirfd = next
+        i += 1
+    }
+    dirfd
+}
+
+pub fn grace_fs_dir_open(root: str) -> i64 {
+    sys_openat_str(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+}
+
+pub fn grace_fs_dir_close(fd: i64) {
+    if fd >= 0 { let _ = sys_close(fd) }
+}
+
+pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str {
+    let f = dir_rel_open(fd, rel, O_RDONLY, 0)
+    if f < 0 { return dup_str("") }
+    let data = read_fd_all_bytes(f)
+    let _ = sys_close(f)
+    data.to_str()
+}
+
+pub fn grace_fs_dir_write_text(fd: i64, rel: str, content: str) -> i64 {
+    let f = dir_rel_open(fd, rel, O_WRONLY | O_CREAT | O_TRUNC, MODE_FILE_DEFAULT)
+    if f < 0 { return 0 }
+    let n = str.len(content)
+    var ok = true
+    if n > 0 { ok = sys_write_all_ptr(f, __mem.ptr_of(content), n) }
+    let _ = sys_close(f)
+    if ok { 1 } else { 0 }
+}
+
+pub fn grace_fs_dir_exists(fd: i64, rel: str) -> i64 {
+    let f = dir_rel_open(fd, rel, O_RDONLY, 0)
+    if f < 0 { return 0 }
+    let _ = sys_close(f)
+    1
+}
+
+pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 {
+    let parts = str.split(rel, "/")
+    if parts.len() == 0 { return 0 }
+    let parent = dir_rel_parent(fd, rel)
+    if parent < 0 { return 0 }
+    let name = parts.get(parts.len() - 1)
+    if str.len(name) == 0 || str.eq(name, ".") || str.eq(name, "..") {
+        if parent != fd { let _ = sys_close(parent) }
+        return 0
+    }
+    let r = __sys.call3(SYS_UNLINKAT, parent, __mem.ptr_of(name), 0)
+    if parent != fd { let _ = sys_close(parent) }
+    if r == 0 { 1 } else { 0 }
+}
+
+pub fn grace_fs_dir_mkdir(fd: i64, rel: str) -> i64 {
+    if fd < 0 || str.len(rel) == 0 { return 0 }
+    if str.starts_with(rel, "/") || str.starts_with(rel, "\\") { return 0 }
+    if str.len(rel) >= 2 && str.byte_at(rel, 1) == 58 { return 0 }
+    let parts = str.split(rel, "/")
+    let n = parts.len()
+    if n == 0 { return 0 }
+    var cur = fd
+    var i = 0
+    while i < n {
+        let seg = parts.get(i)
+        if str.len(seg) == 0 || str.eq(seg, ".") || str.eq(seg, "..") {
+            if cur != fd { let _ = sys_close(cur) }
+            return 0
+        }
+        let last = i == n - 1
+        let next = __sys.call4(SYS_OPENAT, cur, __mem.ptr_of(seg),
+                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+        if next >= 0 {
+            if cur != fd { let _ = sys_close(cur) }
+            if last { return 1 }
+            cur = next
+        } else {
+            if last {
+                let r = __sys.call3(SYS_MKDIRAT, cur, __mem.ptr_of(seg), MODE_DIR_DEFAULT)
+                if cur != fd { let _ = sys_close(cur) }
+                return if r == 0 { 1 } else { 0 }
+            }
+            let r = __sys.call3(SYS_MKDIRAT, cur, __mem.ptr_of(seg), MODE_DIR_DEFAULT)
+            if r != 0 {
+                if cur != fd { let _ = sys_close(cur) }
+                return 0
+            }
+            let made = __sys.call4(SYS_OPENAT, cur, __mem.ptr_of(seg),
+                                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+            if cur != fd { let _ = sys_close(cur) }
+            if made < 0 { return 0 }
+            cur = made
+        }
+        i += 1
+    }
+    if cur != fd { let _ = sys_close(cur) }
+    1
+}
+
+pub fn grace_fs_dir_list(fd: i64, rel: str) -> StrVec {
+    var names = StrVec.new()
+    let d = dir_rel_open(fd, rel, O_RDONLY | O_DIRECTORY, 0)
+    if d < 0 { return names }
+    var kinds = Vec.new()
+    let _ = read_dir_entries_fd(d, mut names, mut kinds)
+    let _ = sys_close(d)
+    names.sort()
+    names
+}
+
+pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes {
+    let f = dir_rel_open(fd, rel, O_RDONLY, 0)
+    if f < 0 { return Bytes.new() }
+    let data = read_fd_all_bytes(f)
+    let _ = sys_close(f)
+    data
+}

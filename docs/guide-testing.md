@@ -42,7 +42,7 @@ A test file that depends on a specific OS or architecture can declare a directiv
 // @platform(linux-x64)
 ```
 
-Supported values are `linux`, `macos`, `windows`, or `<os>-<arch>` such as `linux-x64`, `macos-arm64`, and `windows-x64` (`arm64`/`aarch64` and `x64`/`x86_64` are treated as equivalent). On a non-matching host, `grace test` prints `skipped: <file> (requires <spec>; host <os>-<arch>)` and exits 0 instead of compiling platform-specific code.
+Supported values are `linux`, `macos`, `windows`, or `<os>-<arch>` such as `linux-x64`, `macos-arm64`, and `windows-x64` (`arm64`/`aarch64` and `x64`/`x86_64` are treated as equivalent). Comma-separated lists such as `// @platform(macos, linux)` match any listed target. On a non-matching host, `grace test` prints `skipped: <file> (requires <spec>; host <os>-<arch>)` and exits 0 instead of compiling platform-specific code.
 
 ## Generating API Documentation (`grace doc`)
 

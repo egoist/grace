@@ -171,24 +171,30 @@ fn test_platform_skip_reason(path: str) -> str with fs.Read {
     let close = str.find(rest, ")")
     if close < 0 { return "" }
     let spec = str.trim(str.slice(rest, 0, close))
-    let dash = str.find(spec, "-")
-    var want_os = spec
-    var want_arch: str = ""
-    if dash >= 0 {
-        want_os = str.slice(spec, 0, dash)
-        want_arch = str.slice(spec, dash + 1, str.len(spec))
-    }
     let host_os = sys.os()
     let host_arch = sys.arch()
-    var arch_ok = true
-    if str.len(want_arch) > 0 {
-        arch_ok = str.eq(want_arch, host_arch) ||
-            (str.eq(want_arch, "arm64") && str.eq(host_arch, "aarch64")) ||
-            (str.eq(want_arch, "aarch64") && str.eq(host_arch, "arm64")) ||
-            (str.eq(want_arch, "x64") && str.eq(host_arch, "x86_64")) ||
-            (str.eq(want_arch, "x86_64") && str.eq(host_arch, "x64"))
+    let specs = str.split(spec, ",")
+    var i = 0
+    while i < specs.len() {
+        let one = str.trim(specs.get(i))
+        let dash = str.find(one, "-")
+        var want_os = one
+        var want_arch: str = ""
+        if dash >= 0 {
+            want_os = str.slice(one, 0, dash)
+            want_arch = str.slice(one, dash + 1, str.len(one))
+        }
+        var arch_ok = true
+        if str.len(want_arch) > 0 {
+            arch_ok = str.eq(want_arch, host_arch) ||
+                (str.eq(want_arch, "arm64") && str.eq(host_arch, "aarch64")) ||
+                (str.eq(want_arch, "aarch64") && str.eq(host_arch, "arm64")) ||
+                (str.eq(want_arch, "x64") && str.eq(host_arch, "x86_64")) ||
+                (str.eq(want_arch, "x86_64") && str.eq(host_arch, "x64"))
+        }
+        if str.eq(want_os, host_os) && arch_ok { return "" }
+        i += 1
     }
-    if str.eq(want_os, host_os) && arch_ok { return "" }
     str.concat("requires ", str.concat(spec, str.concat("; host ", str.concat(host_os, str.concat("-", host_arch)))))
 }
 

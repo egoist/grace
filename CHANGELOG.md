@@ -64,6 +64,11 @@ All notable changes to Grace are listed here. Upstream releases are tagged
 - Added `.github/workflows/ci.yml` running platform `--verify`, quality checks
   (`tools/ci_check.sh`: fmt/lint/strict-ffi audit/diff-fuzz) and target-side
   execution (`tools/verify_target_run.sh`) on every push and pull request.
+- Upgraded `fs.dir(root)` / `DirCap` to kernel-enforced POSIX directory fd
+  isolation: `openat(..., O_NOFOLLOW)` traversal blocks symlink escapes and
+  TOCTOU redirection; `close()` releases the fd; Windows/Web retain lexical
+  checks (`tests/std_dir_cap_symlink_tests.grace`).
+- `@platform(...)` now accepts comma-separated target lists.
 
 ## 0.3.x (self-hosted native backend)
 
