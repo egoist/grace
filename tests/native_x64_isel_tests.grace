@@ -1,3 +1,4 @@
+// @platform(linux-x64)
 // Exercise the instruction selector, allocator and linker together. Each fixture
 // runs the emitted ELF directly, independent of a system assembler or linker.
 use std.str

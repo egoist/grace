@@ -1,3 +1,4 @@
+// @platform(linux)
 // Linux-only checks for native descriptor flags and the epoll ABI.
 use std.rt_net_http.*
 use std.rt_linux.{O_CLOEXEC, O_NONBLOCK}

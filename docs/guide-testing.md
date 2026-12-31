@@ -27,7 +27,22 @@ Run all tests in a file:
 
 ```bash
 grace test tests/my_tests.grace
+grace test tests/my_tests.grace --filter "clamp"   # only test blocks whose name contains "clamp"
 ```
+
+`--filter SUBSTR` (or `--filter=SUBSTR`) compiles only the matching `test "..."`
+blocks and reports `N filtered` in the summary. Filtered and unfiltered test
+runners use separate cache entries.
+
+### Platform-gated tests
+
+A test file that depends on a specific OS or architecture can declare a directive in its header comment:
+
+```grace
+// @platform(linux-x64)
+```
+
+Supported values are `linux`, `macos`, `windows`, or `<os>-<arch>` such as `linux-x64`, `macos-arm64`, and `windows-x64` (`arm64`/`aarch64` and `x64`/`x86_64` are treated as equivalent). On a non-matching host, `grace test` prints `skipped: <file> (requires <spec>; host <os>-<arch>)` and exits 0 instead of compiling platform-specific code.
 
 ## Generating API Documentation (`grace doc`)
 

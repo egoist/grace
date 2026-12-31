@@ -1,3 +1,4 @@
+// @platform(linux-x64)
 // tests/native_x64_elf_tests.grace — Live Execution Test Suite for
 // `compiler/x64_enc.grace` and `compiler/elf_linker.grace`.
 //

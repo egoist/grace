@@ -11328,9 +11328,17 @@ fn ml_test_main(mut ml: MlCtx, mut m: MirMod, root: i64) {
     }
     var i = 0
     var count = 0
+    var filtered = 0
+    let filter = g_ast_test_filter
     while i < ast_clen(root) {
         let it = ast_child(root, i)
         if g_n_kind[it] == NK_TEST {
+            let name = ast_str0(it)
+            if str.len(filter) > 0 && !str.contains(name, filter) {
+                filtered += 1
+                i += 1
+                continue
+            }
             let sym_s = str.concat("__grace_test_", str.from_i64(count))
             let sym = ml_intern_local(mut ml, sym_s)
             g_ml_defined_fns.insert(sym, it)
@@ -11340,12 +11348,16 @@ fn ml_test_main(mut ml: MlCtx, mut m: MirMod, root: i64) {
             g_ml_fid_ast[tfid] = it
             g_ml_sym_to_fid.insert(sym, tfid)
             let _ = mir_emit_call(mut m, ml.cur_bb, MOP_CALL, MT_VOID, -1, -1, tfid, ml.empty_args)
-            let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_PRINTLN_STR, MT_VOID, ml_const_str(mut ml, mut m, str.concat("  ok: ", ast_str0(it))))
+            let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_PRINTLN_STR, MT_VOID, ml_const_str(mut ml, mut m, str.concat("  ok: ", name)))
             count += 1
         }
         i += 1
     }
-    let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_PRINTLN_STR, MT_VOID, ml_const_str(mut ml, mut m, str.concat("test result: ok. ", str.concat(str.from_i64(count), " passed; 0 failed"))))
+    var summary = str.concat("test result: ok. ", str.concat(str.from_i64(count), " passed; 0 failed"))
+    if filtered > 0 {
+        summary = str.concat(summary, str.concat("; ", str.concat(str.from_i64(filtered), " filtered")))
+    }
+    let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_PRINTLN_STR, MT_VOID, ml_const_str(mut ml, mut m, summary))
     ml_emit_ret_ok(mut ml, mut m, ml_const_i64(mut ml, mut m, 0))
     ml_finalize_fn_blocks(mut ml, mut m, fid)
 }

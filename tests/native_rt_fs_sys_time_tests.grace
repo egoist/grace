@@ -1,3 +1,4 @@
+// @platform(linux)
 // Linux only. Run with grace test --backend native.
 // Exercise the public modules and their Grace runtime entry points.
 use std.rt_fs_sys_time.*

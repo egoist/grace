@@ -591,6 +591,7 @@ pub static mut g_dyn_ty_set: HashSet     = 0 // NK_TY_PATH node_ids marked with 
 pub static mut g_ast_ty_prov: HashMap    = 0 // NK_TY_* node_id -> prov SymId (trailing `of(...)`)
 pub static mut g_ast_has_trait: i64      = 0
 pub static mut g_ast_has_generic: i64    = 0
+pub static mut g_ast_test_filter: str    = ""
 
 fn sym_ht_grow() {
     let old_cap = g_sym_ht_mask + 1
