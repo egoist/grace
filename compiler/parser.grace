@@ -3794,9 +3794,32 @@ fn parse_item(mut p: ParseCtx) -> i64 {
         return id
     }
     if k == TK_EXTERN {
+        let tier_start = p_start(p)
         let link_sym = p.last_link_lib_sym
         p.last_link_lib_sym = 0
         p.pos += 1
+        var tier: str = ""
+        if p_at(p, TK_LPAREN) {
+            p.pos += 1
+            var spec = ""
+            var guard = 0
+            while !p_at(p, TK_RPAREN) && !p_eof(p) && guard < 6 {
+                spec = str.concat(spec, str.trim(p_text(p)))
+                p.pos += 1
+                guard += 1
+            }
+            if p_eat(mut p, TK_RPAREN) {
+                if str.contains(spec, "trusted") && str.contains(spec, "native") { tier = "trusted: native" }
+                else if str.contains(spec, "sandbox") && str.contains(spec, "wasm") {
+                    p_diag_error(mut p, "unsupported_ffi_sandbox", "sandboxed FFI is not implemented; use `extern (trusted: native)`", tier_start, p_prev_end(p), "")
+                    tier = "sandbox: wasm"
+                } else {
+                    p_diag_error(mut p, "invalid_ffi_tier", str.concat("expected `extern (trusted: native)`, got `", str.concat(spec, "`")), tier_start, p_prev_end(p), "")
+                }
+            } else {
+                p_diag_error(mut p, "syntax_error", "expected `)` after extern tier", tier_start, p_prev_end(p), "")
+            }
+        }
         var abi_sym: i64 = SYM_C_UPPER
         if p_at(p, TK_STR) { abi_sym = p_intern_str(mut p, p_text(p)); p.pos += 1 }
         // `extern struct Foo { ... }` or `extern "C" struct Foo { ... }`
@@ -3819,7 +3842,9 @@ fn parse_item(mut p: ParseCtx) -> i64 {
             let _pk = parse_fn_item(mut p, FN_EXTERN | is_pub, 0)
             p.kid_stk.push(_pk)
         }
-        let id = p_new_sym(mut p, NK_EXTERN, st, p_prev_end(p), 0, 0, 0, 0, abi_sym, link_sym)
+        // i3 holds the FFI trust tier symbol; sym1 is used by upstream for link lib symbols.
+        let tier_sym = if str.len(tier) > 0 { p_intern_str(mut p, tier) } else { 0 }
+        let id = p_new_sym(mut p, NK_EXTERN, st, p_prev_end(p), 0, 0, 0, tier_sym, abi_sym, link_sym)
         p_commit_kids(mut p, id, mark)
         return id
     }

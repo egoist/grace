@@ -1481,3 +1481,7 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     save_capture(0, rt_core.grace_bytes_to_str(__mem.ptr_of(errors)))
     failed
 }
+
+pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { -1 }
+pub fn grace_fs_unlock_lock(fd: i64) {}
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool { false }

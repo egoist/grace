@@ -1205,8 +1205,18 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         return cmd_lint(sys.arg(2))
     }
     if str.eq(cmd, "audit") {
-        if argc < 3 { io.eprintln("usage: grace audit <file>"); return 1 }
-        return cmd_audit(sys.arg(2))
+        var strict = false
+        var fpath: str = ""
+        var i = 2
+        while i < argc {
+            let a = sys.arg(i)
+            if str.eq(a, "--strict-ffi") { strict = true }
+            else if str.len(fpath) == 0 { fpath = a }
+            else { io.eprintln(str.concat("error: unexpected audit argument ", a)); return 1 }
+            i += 1
+        }
+        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi]"); return 1 }
+        return cmd_audit(fpath, strict)
     }
     if str.eq(cmd, "repl") { return cmd_repl() }
     if str.eq(cmd, "lsp") { return cmd_lsp() }

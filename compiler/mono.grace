@@ -1057,6 +1057,25 @@ fn mono_type_implements_trait(conc_ty: i64, trait_node: i64, cur_mod: i64) -> bo
     false
 }
 
+// Instantiate any generic/blanket trait impls whose bounds are satisfied by
+// `conc_ty`, so their methods become available to ordinary method calls.
+fn mono_ensure_blanket_impls_for_ty(conc_ty: i64, cur_mod: i64) {
+    if g_m_bound_depth >= 16 || conc_ty < 0 { return }
+    var i = 0
+    while i < g_m_gen_impls.len() {
+        let imp = g_m_gen_impls[i]
+        let tr_ty = g_impl_trait_ty.get_or(imp, -1)
+        if tr_ty >= 0 {
+            let imp_mod = g_n_mod[imp]
+            let tr_node = mono_resolve_trait_in(imp_mod, g_n_sym0[tr_ty])
+            if tr_node >= 0 {
+                let _ = mono_type_implements_trait(conc_ty, tr_node, cur_mod)
+            }
+        }
+        i += 1
+    }
+}
+
 fn mono_check_bounds(tmpl_node: i64, conc_args: Vec, owner_label: str, use_mod: i64, st: i64, en: i64) -> bool {
     let gp_cnt = ast_gparam_count(tmpl_node)
     let gp_st = ast_gparam_start(tmpl_node)
@@ -3631,6 +3650,11 @@ fn mono_clone_expr(e: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty: i6
                     vec_push_elem = ast_child(rt, 0)
                 } else {
                     target_mf = g_m_conc_impl_mth.get_or(mono_key(rs, msym), -1)
+                    if target_mf < 0 {
+                        // Try generic/blanket trait impls for this receiver type.
+                        mono_ensure_blanket_impls_for_ty(rt, cur_mod)
+                        target_mf = g_m_conc_impl_mth.get_or(mono_key(rs, msym), -1)
+                    }
                     if target_mf < 0 {
                         // Also check `dyn Trait` method signature from `NK_TRAIT` (before Pass 5 generates `impl __dyn_Trait`)!
                         let tr_node = g_m_dyn_trait_of_sym.get_or(rs, -1)

@@ -1589,3 +1589,24 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     save_capture(0, rt_core.grace_bytes_to_str(__mem.ptr_of(failures)))
     result
 }
+
+pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 {
+    let fd = open_file_at(AT_FDCWD, path, O_RDWR | O_CREAT)
+    if fd < 0 { return -1 }
+    let kind = if exclusive { 2 } else { 1 }
+    if !sql_lock(fd, 0, 1 << 40, kind) {
+        close_fd(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn grace_fs_unlock_lock(fd: i64) {
+    if fd < 0 { return }
+    let _ = sql_lock(fd, 0, 1 << 40, 0)
+    close_fd(fd)
+}
+
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
+    pid > 0 && c_int(kill(pid, sig)) == 0
+}
