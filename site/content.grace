@@ -212,6 +212,47 @@ fn rewrite_editorial_links(html: str) -> str {
     out
 }
 
+// Anchor GitHub generates for a heading: punctuation is dropped and every space becomes a dash.
+fn github_slug(heading: str) -> str {
+    let low = str.to_lower(heading)
+    var sb = StringBuilder.with_capacity(low.len() + 1)
+    var i: i64 = 0
+    while i < low.len() {
+        let c = str.byte_at(low, i)
+        if c == 32 {
+            sb.push_byte(45)
+        } else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 {
+            sb.push_byte(c)
+        }
+        i += 1
+    }
+    sb.finish()
+}
+
+// The Markdown sources link to GitHub's heading anchors; point those links at the IDs
+// `web.markdown_to_html` generates.
+fn rewrite_heading_anchors(html: str, md: str) -> str {
+    var out = str.concat(html, "")
+    if !str.contains(html, "href=\"#") { return out }
+    let lines = str.lines(md)
+    var in_fence = false
+    var i: i64 = 0
+    while i < lines.len() {
+        let tr = str.trim(lines.get(i))
+        if str.starts_with(tr, "```") {
+            in_fence = !in_fence
+        } else if !in_fence && str.starts_with(tr, "#") {
+            var level: i64 = 0
+            while level < tr.len() && str.byte_at(tr, level) == 35 { level += 1 }
+            let h = str.trim(str.slice(tr, level, tr.len()))
+            let from = "href=\"#" + github_slug(h) + "\""
+            if str.contains(out, from) { out = str.replace_all(out, from, "href=\"#" + web.slugify(h) + "\"") }
+        }
+        i += 1
+    }
+    out
+}
+
 // Links `##` headings, plus nested `###` headings when `max_level` is 3.
 fn build_toc_rail_html(md: str, max_level: i64) -> str {
     let lines = str.lines(md)
@@ -258,7 +299,7 @@ pub fn wrap_editorial_html(
     next_label: str,
     toc_max_level: i64
 ) -> str {
-    let body_html = rewrite_editorial_links(web.markdown_to_html(md))
+    let body_html = rewrite_heading_anchors(rewrite_editorial_links(web.markdown_to_html(md)), md)
     let toc_html = build_toc_rail_html(md, toc_max_level)
     let has_toc = toc_html.len() > 0
 
