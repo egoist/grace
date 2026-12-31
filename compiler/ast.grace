@@ -319,6 +319,10 @@ pub static mut SYM_MULTI: i64 = 0
 pub static mut SYM_TAIL: i64 = 0
 pub static mut SYM_RE: i64 = 0
 pub static mut SYM_SQL: i64 = 0
+pub static mut SYM_TAG_LITERAL: i64 = 0
+pub static mut SYM_BUDGET: i64 = 0
+pub static mut SYM_MAX_STEPS: i64 = 0
+pub static mut SYM_MAX_ALLOCS: i64 = 0
 pub static mut SYM_UNDERSCORE: i64 = 0
 pub static mut SYM_SELF: i64 = 0
 pub static mut SYM_SELF_UPPER: i64 = 0
@@ -592,6 +596,11 @@ pub static mut g_ast_ty_prov: HashMap    = 0 // NK_TY_* node_id -> prov SymId (t
 pub static mut g_ast_has_trait: i64      = 0
 pub static mut g_ast_has_generic: i64    = 0
 pub static mut g_ast_test_filter: str    = ""
+pub static mut g_tag_literal_tag_idx: StrMap = 0 // tag -> index in g_tag_literal_fn_names
+pub static mut g_tag_literal_fn_names: StrVec = 0 // handler function name per tag
+pub static mut g_tag_literal_steps: StrMap = 0 // tag -> max_steps
+pub static mut g_tag_literal_allocs: StrMap = 0 // tag -> max_allocs
+pub static mut g_ast_has_tag_literal: i64 = 0
 
 fn sym_ht_grow() {
     let old_cap = g_sym_ht_mask + 1
@@ -951,6 +960,10 @@ pub fn sym_init() {
     SYM_TAIL = sym_intern_str("tail")
     SYM_RE = sym_intern_str("re")
     SYM_SQL = sym_intern_str("sql")
+    SYM_TAG_LITERAL = sym_intern_str("tag_literal")
+    SYM_BUDGET = sym_intern_str("budget")
+    SYM_MAX_STEPS = sym_intern_str("max_steps")
+    SYM_MAX_ALLOCS = sym_intern_str("max_allocs")
     SYM_UNDERSCORE = sym_intern_str("_")
     SYM_SELF = sym_intern_str("self")
     SYM_SELF_UPPER = sym_intern_str("Self")
@@ -1715,6 +1728,11 @@ pub fn ast_init() {
     g_ast_ty_prov      = HashMap.with_capacity(8)
     g_ast_has_trait    = 0
     g_ast_has_generic  = 0
+    g_tag_literal_tag_idx = StrMap.with_capacity(8)
+    g_tag_literal_fn_names = StrVec.with_capacity(8)
+    g_tag_literal_steps = StrMap.with_capacity(8)
+    g_tag_literal_allocs = StrMap.with_capacity(8)
+    g_ast_has_tag_literal = 0
     g_ast_inited = 1
 }
 

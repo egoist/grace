@@ -1,6 +1,6 @@
 # Grace — Language Design Specification
 
-> This design document includes proposed features. The [build guide](docs/guide-build.md) describes the compiler, targets and cache behavior available today.
+> This design document includes proposed features. The [feature status matrix](docs/feature-status.md) separates implemented features from proposals, and the [build guide](docs/guide-build.md) describes the compiler, targets and cache behavior available today.
 
 > **Tagline:** *Effortless speed. Modular safety. Unified effects.*
 >

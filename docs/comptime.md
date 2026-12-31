@@ -61,6 +61,37 @@ fn main() -> i64 {
 
 During parsing, Grace records the path and SHA-256 digest of each included file. Both the post-parse check cache and the post-check native executable cache use this information. Editing embedded text changes the whole-program key, even when the source files and text length stay unchanged. A missing include produces `error[include_str_missing]` before either lookup.
 
+## 3b. User-Defined Tagged Literals (`@tag_literal` + Bounded CTFE)
+
+Define a `pub comptime fn` handler and bind it to a tag name with `@tag_literal`:
+
+```grace
+use std.str
+
+@tag_literal("upper")
+@budget(max_steps: 5000, max_allocs: 64)
+pub comptime fn upper_tag(s: str) -> str {
+    return s.to_upper()
+}
+
+fn main() {
+    println(upper"hello grace") // prints HELLO GRACE; no runtime work
+}
+```
+
+The handler is evaluated by a bounded AST interpreter (`compiler/ctfe.grace`)
+before type checking and native lowering. It supports `let`/`var`, assignment and
+compound assignment, `if`/`while`/`return`, integer and boolean operators, and
+pure `str` helpers (`len`, `to_upper`, `to_lower`, `trim`, `slice`, `contains`,
+`starts_with`, `ends_with`, `replace_all`, `concat`, `eq`, `from_i64`).
+Handlers may also call auxiliary `comptime fn` helpers (scoped local frames,
+recursion depth limit 32); only functions explicitly marked `comptime` are
+callable at compile time. `@budget(max_steps: N, max_allocs: M)` caps interpreter
+work; exceeding it emits `ctfe_budget_exceeded`. Unknown tags emit
+`unknown_tag_literal`, and string interpolation is not allowed in custom tagged
+literals. Host I/O, foreign calls, and mutable globals are unavailable at
+compile time.
+
 ## 3. Compile-Time Validated Tagged Literals (`re"..."` & `sql"..."`)
 
 Grace supports tagged string literals that are **checked statically by the compiler** before your program ever runs:
@@ -178,6 +209,7 @@ The [Grace Language Specification](../grammar.html) (Section 10) and [Architectu
 | Fully static `html { ... }` | Folded to a literal during lowering |
 | `--supercompile` | Available on Linux x86-64 for eligible programs |
 | `comptime fn` and `comptime { ... }` | Parsed, checked and optimized through MIR |
-| Dedicated CTFE interpreter, `Type.fields(T)` reflection, `val.(field)`, `@derive`, custom `@tag_literal` | Specified in [GRACE.md](../grammar.html) (roadmap) |
+| `@derive`, `comptime for` and `Type.fields(T)` struct-field reflection | Implemented in `compiler/derive.grace` |
+| Bounded CTFE interpreter, custom `@tag_literal("name")` / `@budget(max_steps, max_allocs)` | Implemented in `compiler/ctfe.grace` (pure string/integer/bool subset; no host I/O); `val.(field)` syntax remains roadmap |
 
 Next: dive into Grace's zero-GC memory model in [Ownership, Borrows, Arenas & Resource Tiers](./ownership.html).

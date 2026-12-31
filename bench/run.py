@@ -9,9 +9,11 @@ parent-process RSS floor, and runs ABBA-interleaved rounds across all candidates
 
 import json
 import os
+import platform
 import shutil
 import statistics
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -101,12 +103,19 @@ def main():
     b_ver = run_build([BLOOD, "--version"])
     c_ver = run_build(["clang", "--version"]).splitlines()[0]
     cpu = open("/proc/cpuinfo").read().split("model name")[1].split(":")[1].splitlines()[0].strip()
+    try:
+        grace_sha = run_build(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT)
+    except RuntimeError:
+        grace_sha = ""
     results["meta"] = {
         "grace": g_ver,
+        "grace_git_sha": grace_sha,
         "rust": r_ver,
         "blood": b_ver,
         "clang": c_ver,
         "cpu": cpu,
+        "os": platform.platform(),
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "rss_method": "Linux vfork() + execvp() + wait4().ru_maxrss (exact per-process Peak RSS, zero parent floor)",
         "methodology": "Interleaved ABBA rounds across all candidates; identical stdout checksums verified",
     }

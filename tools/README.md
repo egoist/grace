@@ -84,3 +84,23 @@ Compiles a Grace audit binary at both `-O0` and `--release` and runs 80 randomiz
 - `TRIPLE_DIVERGENCE` — Python oracle, `-O0`, and `--release` all disagree.
 - `CHECKED_ARITH_FALSE_TRAP` / `CHECKED_ARITH_DIVERGENCE` — Overflow-free program trapped or diverged under `--checked-arith`.
 - `COMPILE_FAIL_*` / `RUNTIME_CRASH_*` — Compiler error/ICE or runtime crash/signal (e.g., `SIGSEGV`) under a given build configuration.
+
+## `verify_cross.sh` — Cross-target artifact verification
+
+Builds the self-hosted compiler for all six native targets plus `wasm32` and the
+`web` bundle, then checks each output with `file` for the expected ELF / Mach-O /
+PE / WebAssembly format. Target-side execution is not tested.
+
+```sh
+sh tools/verify_cross.sh
+```
+
+## `lsp_smoke.py` — Language Server smoke test
+
+Starts `grace lsp` over stdio and verifies `initialize` capabilities,
+`textDocument/publishDiagnostics` on clean and invalid sources, `shutdown`, and
+`exit`. Requires Python 3.9+ only.
+
+```sh
+python3 tools/lsp_smoke.py
+```

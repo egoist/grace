@@ -47,6 +47,13 @@ struct ParseCtx {
     has_trait: i64,
     has_derive_json: i64,
     has_comptime_for: i64,
+    pending_tag: str,
+    pending_steps: i64,
+    pending_allocs: i64,
+    taglit_names: StrVec,
+    taglit_syms: Vec[i64],
+    taglit_steps: Vec[i64],
+    taglit_allocs: Vec[i64],
     become_cnt: i64,
     last_link_lib_sym: i64,
 
@@ -145,6 +152,13 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         has_trait: 0,
         has_derive_json: 0,
         has_comptime_for: 0,
+        pending_tag: "",
+        pending_steps: 0,
+        pending_allocs: 0,
+        taglit_names: StrVec.new(),
+        taglit_syms: Vec[i64].new(),
+        taglit_steps: Vec[i64].new(),
+        taglit_allocs: Vec[i64].new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         node_base: 0,
@@ -210,6 +224,13 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         has_trait: 0,
         has_derive_json: 0,
         has_comptime_for: 0,
+        pending_tag: "",
+        pending_steps: 0,
+        pending_allocs: 0,
+        taglit_names: StrVec.new(),
+        taglit_syms: Vec[i64].new(),
+        taglit_steps: Vec[i64].new(),
+        taglit_allocs: Vec[i64].new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         node_base: 0,
@@ -270,6 +291,13 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.has_trait = 0
     p.has_derive_json = 0
     p.has_comptime_for = 0
+    p.pending_tag = ""
+    p.pending_steps = 0
+    p.pending_allocs = 0
+    p.taglit_names.clear()
+    p.taglit_syms.clear()
+    p.taglit_steps.clear()
+    p.taglit_allocs.clear()
     p.become_cnt = 0
     p.node_base = 0
     p.node_cur = 0
@@ -588,6 +616,24 @@ fn p_merge_ctx_into_globals(p: ParseCtx) {
             ast_attach_derives(p.drv_nid[i], base_drv + p.drv_idx[i], p.drv_cnt[i])
             i += 1
         }
+    }
+
+    // 5b. Merge custom @tag_literal handlers (serial merge of chunk-local state)
+    let n_tl = p.taglit_names.len()
+    i = 0
+    while i < n_tl {
+        let tag = p.taglit_names[i]
+        let fname = p_sym_str(p, p.taglit_syms[i])
+        let tidx = g_tag_literal_tag_idx.get_or(tag, -1)
+        if tidx >= 0 { g_tag_literal_fn_names.set(tidx, fname) }
+        else {
+            g_tag_literal_tag_idx.insert(tag, g_tag_literal_fn_names.len())
+            g_tag_literal_fn_names.push(fname)
+        }
+        if p.taglit_steps[i] > 0 { g_tag_literal_steps.insert(tag, p.taglit_steps[i]) }
+        if p.taglit_allocs[i] > 0 { g_tag_literal_allocs.insert(tag, p.taglit_allocs[i]) }
+        g_ast_has_tag_literal = 1
+        i += 1
     }
 
     // 6. Merge impl target/trait types, dyn types, provenance, tail fns, diagnostics
@@ -3275,6 +3321,30 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
             while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
             let _ = p_eat(mut p, TK_RPAREN)
             continue
+        } else if asym == SYM_TAG_LITERAL && p_at(p, TK_LPAREN) {
+            p.pos += 1
+            if p_at(p, TK_STR) {
+                p.pending_tag = p_text(p)
+                p.pos += 1
+            }
+            while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
+            let _ = p_eat(mut p, TK_RPAREN)
+            continue
+        } else if asym == SYM_BUDGET && p_at(p, TK_LPAREN) {
+            p.pos += 1
+            while !p_at(p, TK_RPAREN) && !p_eof(p) {
+                let bsym = p_ident_sym(mut p)
+                if p_eat(mut p, TK_COLON) {
+                    let val = if p_at(p, TK_INT) { p_int(p) } else { str.parse_i64_or(p_text(p), 0) }
+                    p.pos += 1
+                    if bsym == SYM_MAX_STEPS { p.pending_steps = val }
+                    else if bsym == SYM_MAX_ALLOCS { p.pending_allocs = val }
+                }
+                if !p_eat(mut p, TK_COMMA) { break }
+            }
+            while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
+            let _ = p_eat(mut p, TK_RPAREN)
+            continue
         } else if asym == SYM_DERIVE && p_at(p, TK_LPAREN) {
             p.pos += 1
             while !p_at(p, TK_RPAREN) && !p_eof(p) {
@@ -3471,6 +3541,15 @@ fn parse_fn_item(mut p: ParseCtx, flags_in: i64, owner_sym: i64) -> i64 {
     p_commit_kids(mut p, id, mark)
     if gp != 0 { p_set_gparams(mut p, id, gp >> 16, gp & 0xFFFF) }
     if p.become_cnt != b0 { p.tail_fns.push(id) }
+    if str.len(p.pending_tag) > 0 {
+        p.taglit_names.push(p.pending_tag)
+        p.taglit_syms.push(name_sym)
+        p.taglit_steps.push(p.pending_steps)
+        p.taglit_allocs.push(p.pending_allocs)
+        p.pending_tag = ""
+        p.pending_steps = 0
+        p.pending_allocs = 0
+    }
     id
 }
 
