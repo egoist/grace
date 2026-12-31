@@ -320,6 +320,7 @@ pub static mut SYM_TAIL: i64 = 0
 pub static mut SYM_RE: i64 = 0
 pub static mut SYM_SQL: i64 = 0
 pub static mut SYM_TAG_LITERAL: i64 = 0
+pub static mut SYM_AST_MACRO: i64 = 0
 pub static mut SYM_BUDGET: i64 = 0
 pub static mut SYM_MAX_STEPS: i64 = 0
 pub static mut SYM_MAX_ALLOCS: i64 = 0
@@ -601,6 +602,8 @@ pub static mut g_tag_literal_fn_names: StrVec = 0 // handler function name per t
 pub static mut g_tag_literal_steps: StrMap = 0 // tag -> max_steps
 pub static mut g_tag_literal_allocs: StrMap = 0 // tag -> max_allocs
 pub static mut g_ast_has_tag_literal: i64 = 0
+pub static mut g_ast_macro_tag_idx: StrMap = 0 // tag -> 1 for @ast_macro handlers
+pub static mut g_ast_has_ast_macro: i64 = 0
 
 fn sym_ht_grow() {
     let old_cap = g_sym_ht_mask + 1
@@ -961,6 +964,7 @@ pub fn sym_init() {
     SYM_RE = sym_intern_str("re")
     SYM_SQL = sym_intern_str("sql")
     SYM_TAG_LITERAL = sym_intern_str("tag_literal")
+    SYM_AST_MACRO = sym_intern_str("ast_macro")
     SYM_BUDGET = sym_intern_str("budget")
     SYM_MAX_STEPS = sym_intern_str("max_steps")
     SYM_MAX_ALLOCS = sym_intern_str("max_allocs")
@@ -1733,6 +1737,8 @@ pub fn ast_init() {
     g_tag_literal_steps = StrMap.with_capacity(8)
     g_tag_literal_allocs = StrMap.with_capacity(8)
     g_ast_has_tag_literal = 0
+    g_ast_macro_tag_idx = StrMap.with_capacity(8)
+    g_ast_has_ast_macro = 0
     g_ast_inited = 1
 }
 

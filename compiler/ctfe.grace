@@ -6,6 +6,10 @@
 use std.str
 use std.collections.{StrMap}
 use compiler.ast.*
+use compiler.parser.{parse_file_into_ast, register_ast_defs}
+
+const CTFE_MACRO_MAX_OUTPUT: i64 = 65536
+const CTFE_MACRO_MAX_EXPANSIONS: i64 = 64
 
 // Result kinds: 0=void/error, 1=i64, 2=bool, 3=str.
 static mut g_ct_res_k: i64 = 0
@@ -28,6 +32,7 @@ static mut g_ct_ast_root: i64 = 0
 static mut g_ct_frames: Vec[i64] = 0
 static mut g_ct_frame_seq: i64 = 0
 static mut g_ct_depth: i64 = 0
+static mut g_ct_allow_top_macro: i64 = 0
 
 fn ctfe_init() {
     if g_ct_inited != 0 { return }
@@ -330,6 +335,7 @@ fn ctfe_eval_call(e: i64) -> bool {
         (str.eq(fname, "len") || str.eq(fname, "to_upper") || str.eq(fname, "to_lower") ||
          str.eq(fname, "trim") || str.eq(fname, "contains") || str.eq(fname, "starts_with") ||
          str.eq(fname, "ends_with") || str.eq(fname, "replace_all") || str.eq(fname, "slice") ||
+         str.eq(fname, "find") || str.eq(fname, "find_from") || str.eq(fname, "byte_at") ||
          str.eq(fname, "eq")) && recv_k == 3
     if !is_str_fn {
         g_ct_err = str.concat("ctfe: unsupported compile-time function `", str.concat(fname, "`"))
@@ -371,6 +377,12 @@ fn ctfe_eval_call(e: i64) -> bool {
         rk = 2; ires = if str.ends_with(base, args[off]) { 1 } else { 0 }
     } else if str.eq(mname, "replace_all") && na >= 2 && arg_kinds[off] == 3 && arg_kinds[off + 1] == 3 {
         sres = str.replace_all(base, args[off], args[off + 1])
+    } else if str.eq(mname, "find") && na >= 1 && arg_kinds[off] == 3 {
+        rk = 1; ires = str.find(base, args[off])
+    } else if str.eq(mname, "find_from") && na >= 2 && arg_kinds[off] == 3 && arg_kinds[off + 1] == 1 {
+        rk = 1; ires = str.find_from(base, args[off], arg_ints[off + 1])
+    } else if str.eq(mname, "byte_at") && na >= 1 && arg_kinds[off] == 1 {
+        rk = 1; ires = str.byte_at(base, arg_ints[off])
     } else {
         g_ct_err = str.concat("ctfe: unsupported string method `", str.concat(mname, "`"))
         return false
@@ -536,10 +548,18 @@ pub fn ctfe_eval_tag_literal(tag: str, input: str, st: i64, en: i64) -> str {
 // fields are stored in `g_n_i*` rather than `ast_clen`, so both are visited.
 fn ctfe_rewrite_node(node: i64) {
     if node < 0 { return }
+    let allow_top = g_ct_allow_top_macro
+    g_ct_allow_top_macro = 0
     let k = g_n_kind[node]
     if k == NK_LIT_TAGSTR && g_n_i0[node] == 0 {
         let tag = ast_str1(node)
-        if str.len(tag) > 0 && !str.eq(tag, "re") && !str.eq(tag, "sql") &&
+        if g_ast_macro_tag_idx.contains(tag) {
+            if allow_top == 0 {
+                diag_error("ast_macro_top_level_only",
+                    str.concat("`@ast_macro(\"", str.concat(tag, "\")` can only be invoked at module top level")),
+                    g_n_start[node], g_n_end[node], "")
+            }
+        } else if str.len(tag) > 0 && !str.eq(tag, "re") && !str.eq(tag, "sql") &&
            g_tag_literal_tag_idx.contains(tag) {
             let out = ctfe_eval_tag_literal(tag, ast_str0(node), g_n_start[node], g_n_end[node])
             ast_set_lit0(node, out)
@@ -593,5 +613,71 @@ fn ctfe_rewrite_node(node: i64) {
 pub fn ctfe_expand_tag_literals(mod_node: i64) {
     if g_ast_has_tag_literal == 0 || mod_node < 0 { return }
     g_ct_ast_root = mod_node
-    ctfe_rewrite_node(mod_node)
+    let n = ast_clen(mod_node)
+    var i = 0
+    while i < n {
+        g_ct_allow_top_macro = 1
+        ctfe_rewrite_node(ast_child(mod_node, i))
+        i += 1
+    }
+    g_ct_allow_top_macro = 0
+}
+
+// Expands top-level `@ast_macro("name")` invocations (`name"..."`) into ordinary
+// module declarations. The handler is evaluated with the same bounded CTFE as
+// `@tag_literal`; its string output is parsed as Grace source and spliced into
+// the module AST before checking. Output size and expansion counts are capped.
+pub fn ctfe_expand_ast_macros(mod_node: i64) {
+    if g_ast_has_ast_macro == 0 || mod_node < 0 { return }
+    g_ct_ast_root = mod_node
+    let saved_mod = g_cur_parse_mod
+    g_cur_parse_mod = g_n_mod[mod_node]
+    var kids = Vec.with_capacity(ast_clen(mod_node) + 8)
+    var expansions: i64 = 0
+    let n = ast_clen(mod_node)
+    var i = 0
+    while i < n {
+        let it = ast_child(mod_node, i)
+        let k = g_n_kind[it]
+        if k == NK_LIT_TAGSTR && g_n_i0[it] == 0 {
+            let tag = ast_str1(it)
+            if g_ast_macro_tag_idx.contains(tag) {
+                let input = ast_str0(it)
+                let out = ctfe_eval_tag_literal(tag, input, g_n_start[it], g_n_end[it])
+                if str.len(g_ct_err) > 0 {
+                    // Handler already emitted a diagnostic; do not parse its fallback input.
+                } else if expansions >= CTFE_MACRO_MAX_EXPANSIONS {
+                    diag_error("ctfe_macro_limit", "@ast_macro expansion count exceeded",
+                        g_n_start[it], g_n_end[it], "")
+                } else if str.len(out) > CTFE_MACRO_MAX_OUTPUT {
+                    diag_error("ctfe_macro_limit", "@ast_macro output exceeds 65536 bytes",
+                        g_n_start[it], g_n_end[it], "")
+                } else {
+                    let gen = parse_file_into_ast(out, "", 0)
+                    let gn = ast_clen(gen)
+                    var j = 0
+                    while j < gn {
+                        let node = ast_child(gen, j)
+                        ctfe_rewrite_node(node)
+                        kids.push(node)
+                        j += 1
+                    }
+                    expansions += 1
+                }
+                i += 1
+                continue
+            }
+            diag_error("unknown_ast_macro",
+                str.concat("top-level tagged literal `", str.concat(ast_str1(it), "` has no @ast_macro handler")),
+                g_n_start[it], g_n_end[it], "register a handler with @ast_macro(\"name\")")
+        } else {
+            kids.push(it)
+        }
+        i += 1
+    }
+    ast_set_children(mod_node, kids)
+    if expansions > 0 {
+        register_ast_defs(g_n_mod[mod_node], mod_node)
+    }
+    g_cur_parse_mod = saved_mod
 }

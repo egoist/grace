@@ -48,12 +48,14 @@ struct ParseCtx {
     has_derive_json: i64,
     has_comptime_for: i64,
     pending_tag: str,
+    pending_ast_macro: str,
     pending_steps: i64,
     pending_allocs: i64,
     taglit_names: StrVec,
     taglit_syms: Vec[i64],
     taglit_steps: Vec[i64],
     taglit_allocs: Vec[i64],
+    ast_macro_names: StrVec,
     become_cnt: i64,
     last_link_lib_sym: i64,
 
@@ -153,12 +155,14 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         has_derive_json: 0,
         has_comptime_for: 0,
         pending_tag: "",
+        pending_ast_macro: "",
         pending_steps: 0,
         pending_allocs: 0,
         taglit_names: StrVec.new(),
         taglit_syms: Vec[i64].new(),
         taglit_steps: Vec[i64].new(),
         taglit_allocs: Vec[i64].new(),
+        ast_macro_names: StrVec.new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         node_base: 0,
@@ -225,12 +229,14 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         has_derive_json: 0,
         has_comptime_for: 0,
         pending_tag: "",
+        pending_ast_macro: "",
         pending_steps: 0,
         pending_allocs: 0,
         taglit_names: StrVec.new(),
         taglit_syms: Vec[i64].new(),
         taglit_steps: Vec[i64].new(),
         taglit_allocs: Vec[i64].new(),
+        ast_macro_names: StrVec.new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         node_base: 0,
@@ -292,12 +298,14 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.has_derive_json = 0
     p.has_comptime_for = 0
     p.pending_tag = ""
+    p.pending_ast_macro = ""
     p.pending_steps = 0
     p.pending_allocs = 0
     p.taglit_names.clear()
     p.taglit_syms.clear()
     p.taglit_steps.clear()
     p.taglit_allocs.clear()
+    p.ast_macro_names.clear()
     p.become_cnt = 0
     p.node_base = 0
     p.node_cur = 0
@@ -633,6 +641,15 @@ fn p_merge_ctx_into_globals(p: ParseCtx) {
         if p.taglit_steps[i] > 0 { g_tag_literal_steps.insert(tag, p.taglit_steps[i]) }
         if p.taglit_allocs[i] > 0 { g_tag_literal_allocs.insert(tag, p.taglit_allocs[i]) }
         g_ast_has_tag_literal = 1
+        i += 1
+    }
+
+    // 5c. Merge custom @ast_macro tags (serial merge after parallel chunk parsing)
+    let n_am = p.ast_macro_names.len()
+    i = 0
+    while i < n_am {
+        g_ast_macro_tag_idx.insert(p.ast_macro_names.get(i), 1)
+        g_ast_has_ast_macro = 1
         i += 1
     }
 
@@ -3330,6 +3347,21 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
             while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
             let _ = p_eat(mut p, TK_RPAREN)
             continue
+        } else if asym == SYM_AST_MACRO && p_at(p, TK_LPAREN) {
+            p.pos += 1
+            if p_at(p, TK_STR) {
+                let name = p_text(p)
+                p.pending_tag = name
+                p.pending_ast_macro = name
+                p.pos += 1
+            } else {
+                p_diag_error(mut p, "invalid_ast_macro",
+                    "`@ast_macro` requires a tag name string, e.g. `@ast_macro(\"emit\")`",
+                    p_start(p), p_prev_end(p), "")
+            }
+            while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
+            let _ = p_eat(mut p, TK_RPAREN)
+            continue
         } else if asym == SYM_BUDGET && p_at(p, TK_LPAREN) {
             p.pos += 1
             while !p_at(p, TK_RPAREN) && !p_eof(p) {
@@ -3546,7 +3578,11 @@ fn parse_fn_item(mut p: ParseCtx, flags_in: i64, owner_sym: i64) -> i64 {
         p.taglit_syms.push(name_sym)
         p.taglit_steps.push(p.pending_steps)
         p.taglit_allocs.push(p.pending_allocs)
+        if str.len(p.pending_ast_macro) > 0 {
+            p.ast_macro_names.push(p.pending_ast_macro)
+        }
         p.pending_tag = ""
+        p.pending_ast_macro = ""
         p.pending_steps = 0
         p.pending_allocs = 0
     }
@@ -3932,6 +3968,17 @@ fn parse_item(mut p: ParseCtx) -> i64 {
         if p_at(p, TK_STR) { p.pos += 1 }
         if p_at(p, TK_LBRACE) { p_skip_balanced(mut p, TK_LBRACE, TK_RBRACE) }
         return -1
+    }
+    // Top-level custom tagged literal. Only tags registered by `@ast_macro("name")`
+    // are expanded into AST declarations; others are rejected during expansion.
+    if k == TK_TAGSTR {
+        let lit = p.lx.tok_sym[p.pos]
+        let tag_sym = p.lx.tok_tag_sym[p.pos]
+        let has_i = p.lx.tok_int[p.pos]
+        p.pos += 1
+        let _ = p_eat(mut p, TK_SEMI)
+        g_ast_has_ast_macro = 1
+        return p_new_sym(mut p, NK_LIT_TAGSTR, st, p_prev_end(p), has_i, 0, 0, 0, lit, tag_sym)
     }
 
     p_diag_error(mut p, "unexpected_token", str.concat("unexpected top-level token `", str.concat(p_text(p), "`")), p_start(p), p_end(p), "")
@@ -4326,9 +4373,8 @@ fn load_module_deps(mid: i64, entry_dir: str) with fs.Read {
     }
 }
 
-fn register_module_defs(mid: i64) {
-    let mod_node: i64 = g_mod_root[mid]
-    if mod_node < 0 { return }
+pub fn register_ast_defs(mid: i64, mod_node: i64) {
+    if mid < 0 || mod_node < 0 { return }
     let n = ast_clen(mod_node)
     var i: i64 = 0
     while i < n {
@@ -4356,6 +4402,11 @@ fn register_module_defs(mid: i64) {
         }
         i += 1
     }
+}
+
+fn register_module_defs(mid: i64) {
+    if mid < 0 || mid >= g_mod_root.len() { return }
+    register_ast_defs(mid, g_mod_root[mid])
 }
 
 fn bind_module_imports(mid: i64) {

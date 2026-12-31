@@ -79,6 +79,11 @@ All notable changes to Grace are listed here. Upstream releases are tagged
 - Fixed CTFE rewriting of `NK_CONST` initializers and demoted evaluated custom
   tagged literals to `NK_LIT_STR`, so `const PREFIX = upper"api"` and
   `comptime fn`-generated integer tables work at compile time.
+- Added `@ast_macro("name")` compile-time code generation: module-level
+  `name"..."` invocations evaluate a bounded `comptime fn`, parse its output as
+  Grace source and splice declarations into the AST before checking. CTFE gained
+  `str.find`, `str.find_from` and `str.byte_at` (`tests/ast_macro_tests.grace`,
+  `docs/comptime.md`).
 
 ## 0.3.x (self-hosted native backend)
 

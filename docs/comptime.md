@@ -83,7 +83,8 @@ The handler is evaluated by a bounded AST interpreter (`compiler/ctfe.grace`)
 before type checking and native lowering. It supports `let`/`var`, assignment and
 compound assignment, `if`/`while`/`return`, integer and boolean operators, and
 pure `str` helpers (`len`, `to_upper`, `to_lower`, `trim`, `slice`, `contains`,
-`starts_with`, `ends_with`, `replace_all`, `concat`, `eq`, `from_i64`).
+`starts_with`, `ends_with`, `replace_all`, `find`, `find_from`, `byte_at`,
+`concat`, `eq`, `from_i64`).
 Handlers may also call auxiliary `comptime fn` helpers (scoped local frames,
 recursion depth limit 32); only functions explicitly marked `comptime` are
 callable at compile time. `@budget(max_steps: N, max_allocs: M)` caps interpreter
@@ -97,6 +98,39 @@ Custom handlers also work inside `const` declarations and compile-time tables:
 (where `route_id` is a `comptime fn` returning `i64`) are folded before MIR
 lowering. `const` arrays currently support integer/byte elements only; string
 tables should use a `b"...\0..."` byte blob.
+
+## 2b. Compile-Time AST Macros (`@ast_macro("name")`)
+
+A `comptime fn` annotated with `@ast_macro("name")` becomes a **module-level code
+generator**. Invoking `name"..."` at module top level evaluates the handler with
+the bounded CTFE interpreter, parses its returned string as Grace source, and
+splices the resulting declarations into the module AST before type checking:
+
+```grace
+use std.str
+
+@ast_macro("emit")
+@budget(max_steps: 20000, max_allocs: 256)
+pub comptime fn emit_tag(spec: str) -> str {
+    let c = str.find(spec, ",")
+    let a = str.trim(str.slice(spec, 0, c))
+    let b = str.trim(str.slice(spec, c + 1, str.len(spec)))
+    var out = "const ROUTE_COUNT: i64 = 2\n"
+    out = out + "fn route_" + a + "() -> str { return \"/" + a + "\" }\n"
+    out = out + "fn route_" + b + "() -> str { return \"/" + b + "\" }\n"
+    return out
+}
+
+emit"users,orders"
+```
+
+This enables compile-time route tables, scaffolded declarations, and declarative
+module wiring without external code generators. `@budget` applies to macro
+handlers as well; output is capped at 64 KiB and at most 64 expansions per
+module. Unknown top-level tags emit `unknown_ast_macro`, and invoking an
+`@ast_macro` inside an expression or function emits
+`ast_macro_top_level_only`. Generated declarations are ordinary Grace items;
+they cannot themselves contain `@ast_macro` invocations or `@derive` / `comptime for`.
 
 ## 3. Compile-Time Validated Tagged Literals (`re"..."` & `sql"..."`)
 
