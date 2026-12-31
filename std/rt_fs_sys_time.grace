@@ -3378,3 +3378,557 @@ pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes {
     let _ = sys_close(f)
     data
 }
+
+// ===========================================================================
+// Extended POSIX Filesystem, Process, Terminal & Landlock Sandbox Primitives
+// ===========================================================================
+
+static mut g_sigint_fd: i64 = -1
+
+pub fn grace_fs_chmod(path: str, mode: i64) -> i64 {
+    if fs_chmod(path, mode) { 1 } else { 0 }
+}
+
+pub fn grace_fs_write_text_mode(path: str, content: str, mode: i64) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let fd = sys_openat_str(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
+    if fd < 0 { return 0 }
+    let n = str.len(content)
+    var ok = true
+    if n > 0 { ok = sys_write_all_ptr(fd, __mem.ptr_of(content), n) }
+    let _ = sys_close(fd)
+    if !ok { return 0 }
+    let _ = __sys.call3(SYS_FCHMODAT, AT_FDCWD, __mem.ptr_of(path), mode)
+    1
+}
+
+pub fn grace_fs_write_bytes_mode(path: str, content: Bytes, mode: i64) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let fd = sys_openat_str(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
+    if fd < 0 { return 0 }
+    let n = content.len()
+    var ok = true
+    if n > 0 { ok = sys_write_all_ptr(fd, bytes_data(content), n) }
+    let _ = sys_close(fd)
+    if !ok { return 0 }
+    let _ = __sys.call3(SYS_FCHMODAT, AT_FDCWD, __mem.ptr_of(path), mode)
+    1
+}
+
+pub fn grace_fs_symlink(target: str, link_path: str) -> i64 {
+    if fs_symlink(target, link_path) { 1 } else { 0 }
+}
+
+pub fn grace_fs_readlink(path: str) -> str {
+    fs_read_link(path)
+}
+
+pub fn grace_fs_is_symlink(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    var st = Bytes.zeroed(STAT_SIZE)
+    if sys_stat_path(path, AT_SYMLINK_NOFOLLOW, mut st) != 0 { return 0 }
+    let mt = __mem.load_u32(bytes_data(st), STAT_OFF_MODE) & S_IFMT
+    if mt == S_IFLNK { 1 } else { 0 }
+}
+
+pub fn grace_fs_is_executable(path: str) -> i64 {
+    if grace_fs_is_file(path) == 0 { return 0 }
+    if __sys.call3(SYS_FACCESSAT, AT_FDCWD, __mem.ptr_of(path), X_OK) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_fs_mtime_ns(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    var st = Bytes.zeroed(STAT_SIZE)
+    if sys_stat_path(path, 0, mut st) != 0 { return 0 }
+    let sec = __mem.load_i64(bytes_data(st), STAT_OFF_MTIME)
+    let nsec = __mem.load_i64(bytes_data(st), STAT_OFF_MTIME_NSEC)
+    sec * 1000000000 + nsec
+}
+
+pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 {
+    names.clear()
+    kinds.clear()
+    if str.len(path) == 0 { return 0 }
+    var raw_types = Vec[i64].with_capacity(32)
+    if !read_dir_entries_raw(path, mut names, mut raw_types) { return 0 }
+    let n = names.len()
+    kinds.reserve(n)
+    var st = Bytes.zeroed(STAT_SIZE)
+    var i: i64 = 0
+    while i < n {
+        let dt = raw_types[i]
+        var k: i64 = 0
+        if dt == DT_REG { k = 1 }
+        else if dt == DT_DIR { k = 2 }
+        else if dt == DT_LNK { k = 3 }
+        else if dt == DT_UNKNOWN {
+            let sub = grace_fs_path_join(path, names.get(i))
+            if sys_stat_path(sub, AT_SYMLINK_NOFOLLOW, mut st) == 0 {
+                let mt = __mem.load_u32(bytes_data(st), STAT_OFF_MODE) & S_IFMT
+                if mt == S_IFREG { k = 1 }
+                else if mt == S_IFDIR { k = 2 }
+                else if mt == S_IFLNK { k = 3 }
+            }
+        }
+        kinds.push(k)
+        i += 1
+    }
+    1
+}
+
+pub fn grace_sys_self_exe() -> str {
+    fs_read_link("/proc/self/exe")
+}
+
+pub fn grace_sys_env_entries() -> StrVec {
+    let raw = build_merged_env(StrVec.new(), StrVec.new())
+    var out = StrVec.with_capacity(raw.len())
+    var i: i64 = 0
+    while i < raw.len() {
+        let entry = raw.get(i)
+        let eq = str.find(entry, "=")
+        if eq > 0 {
+            let k = str.slice(entry, 0, eq)
+            if grace_cap_env_check(k as i64) != 0 {
+                out.push(entry)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn grace_sys_setsid() -> i64 {
+    __sys.call0(SYS_SETSID)
+}
+
+pub fn grace_sys_ignore_sigpipe() {
+    sys_ignore_sigpipe()
+}
+
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool {
+    if pid <= 0 { return false }
+    let r1 = __sys.call2(SYS_KILL, 0 - pid, sig)
+    let r2 = __sys.call2(SYS_KILL, pid, sig)
+    r1 == 0 || r2 == 0
+}
+
+pub fn grace_sys_suspend_self() {
+    let _ = __sys.call2(SYS_KILL, grace_sys_pid(), 20) // SIGTSTP = 20
+}
+
+fn unblock_sigint_raw() {
+    var mask = Bytes.zeroed(8)
+    __mem.store_i64(bytes_data(mask), 0, 2) // bit (SIGINT=2 - 1) = 1 << 1
+    let _ = __sys.call4(SYS_RT_SIGPROCMASK, 1, bytes_data(mask), 0, 8) // SIG_UNBLOCK = 1
+}
+
+pub fn grace_sys_sigint_enable() -> i64 {
+    if g_sigint_fd >= 0 { return 1 }
+    var mask = Bytes.zeroed(8)
+    __mem.store_i64(bytes_data(mask), 0, 2)
+    if __sys.call4(SYS_RT_SIGPROCMASK, 0, bytes_data(mask), 0, 8) != 0 { return 0 } // SIG_BLOCK = 0
+    // SFD_NONBLOCK (0x800) | SFD_CLOEXEC (0x80000)
+    let fd = __sys.call4(SYS_SIGNALFD4, -1, bytes_data(mask), 8, 0x80800)
+    if fd < 0 {
+        unblock_sigint_raw()
+        return 0
+    }
+    g_sigint_fd = fd
+    1
+}
+
+pub fn grace_sys_sigint_poll() -> i64 {
+    if g_sigint_fd < 0 { return 0 }
+    var siginfo = Bytes.zeroed(128)
+    let p = bytes_data(siginfo)
+    var got: i64 = 0
+    while true {
+        let n = __sys.call3(SYS_READ, g_sigint_fd, p, 128)
+        if n > 0 { got = 1 } else { break }
+    }
+    got
+}
+
+pub fn grace_sys_sigint_disable() {
+    if g_sigint_fd >= 0 {
+        let _ = sys_close(g_sigint_fd)
+        g_sigint_fd = -1
+    }
+    unblock_sigint_raw()
+}
+
+pub fn grace_sys_exec_replace(argv: StrVec) -> i64 {
+    if argv.len() <= 0 { return -EINVAL }
+    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
+        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
+    }
+    let exe = resolve_exec_path(argv.get(0))
+    if str.len(exe) == 0 { return -ENOENT }
+    let argv_ptrs = pack_cstr_array(argv)
+    let env_list = build_merged_env(StrVec.new(), StrVec.new())
+    let envp_ptrs = pack_cstr_array(env_list)
+    if g_sigint_fd >= 0 { unblock_sigint_raw() }
+    __sys.call3(SYS_EXECVE, __mem.ptr_of(exe), bytes_data(argv_ptrs), bytes_data(envp_ptrs))
+}
+
+fn find_in_path_str(path_val: str, bin: str) -> str {
+    if str.len(bin) == 0 { return dup_str("") }
+    if str.contains(bin, "/") {
+        if grace_fs_is_executable(bin) != 0 { return dup_str(bin) }
+        return dup_str("")
+    }
+    let n = str.len(path_val)
+    var pos: i64 = 0
+    while pos <= n {
+        var end = pos
+        while end < n && str.byte_at(path_val, end) != 58 { end += 1 }
+        if end > pos {
+            let dir = str.slice(path_val, pos, end)
+            let cand = grace_fs_path_join(dir, bin)
+            if grace_fs_is_executable(cand) != 0 { return cand }
+        }
+        if end >= n { break }
+        pos = end + 1
+    }
+    dup_str("")
+}
+
+pub fn grace_sys_spawn_ex(
+    argv: StrVec,
+    cwd: str,
+    env_entries: StrVec,
+    use_custom_env: i64,
+    stdin_mode: i64,
+    stdout_mode: i64,
+    stderr_mode: i64,
+    new_session: i64,
+    mut out_fds: Vec[i64],
+) -> i64 {
+    out_fds.clear()
+    out_fds.push(-1); out_fds.push(-1); out_fds.push(-1)
+    if argv.len() <= 0 { return -1 }
+    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
+        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
+    }
+    var exe = ""
+    if use_custom_env != 0 {
+        var custom_path = ""
+        var ei: i64 = 0
+        while ei < env_entries.len() {
+            let e = env_entries.get(ei)
+            if str.starts_with(e, "PATH=") {
+                custom_path = str.slice(e, 5, str.len(e))
+                break
+            }
+            ei += 1
+        }
+        exe = find_in_path_str(custom_path, argv.get(0))
+        if str.len(exe) == 0 { exe = resolve_exec_path(argv.get(0)) }
+    } else {
+        exe = resolve_exec_path(argv.get(0))
+    }
+    if str.len(exe) == 0 { return -1 }
+
+    var in_r: i64 = -1; var in_w: i64 = -1
+    var out_r: i64 = -1; var out_w: i64 = -1
+    var err_r: i64 = -1; var err_w: i64 = -1
+    var pbuf = Bytes.zeroed(8)
+
+    if stdin_mode == 2 {
+        if !sys_pipe(mut pbuf) { return -1 }
+        in_r = __mem.load_i32(bytes_data(pbuf), 0)
+        in_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+    if stdout_mode == 2 {
+        if !sys_pipe(mut pbuf) {
+            if in_r >= 0 { let _ = sys_close(in_r); let _ = sys_close(in_w) }
+            return -1
+        }
+        out_r = __mem.load_i32(bytes_data(pbuf), 0)
+        out_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+    if stderr_mode == 2 {
+        if !sys_pipe(mut pbuf) {
+            if in_r >= 0 { let _ = sys_close(in_r); let _ = sys_close(in_w) }
+            if out_r >= 0 { let _ = sys_close(out_r); let _ = sys_close(out_w) }
+            return -1
+        }
+        err_r = __mem.load_i32(bytes_data(pbuf), 0)
+        err_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+
+    let argv_ptrs = pack_cstr_array(argv)
+    let env_list = if use_custom_env != 0 { env_entries } else { build_merged_env(StrVec.new(), StrVec.new()) }
+    let envp_ptrs = pack_cstr_array(env_list)
+    let has_wd = str.len(cwd) > 0
+    let wd_ptr = if has_wd { __mem.ptr_of(cwd) } else { 0 }
+    let devnull_ptr = __mem.ptr_of("/dev/null")
+    let had_sigint = g_sigint_fd >= 0
+
+    let pid = __sys.call5(SYS_CLONE, 17, 0, 0, 0, 0)
+    if pid < 0 {
+        if in_r >= 0 { let _ = sys_close(in_r); let _ = sys_close(in_w) }
+        if out_r >= 0 { let _ = sys_close(out_r); let _ = sys_close(out_w) }
+        if err_r >= 0 { let _ = sys_close(err_r); let _ = sys_close(err_w) }
+        return -1
+    }
+    if pid == 0 {
+        if had_sigint { unblock_sigint_raw() }
+        if new_session != 0 { let _ = __sys.call0(SYS_SETSID) }
+        if has_wd {
+            if __sys.call1(SYS_CHDIR, wd_ptr) != 0 { linux_exit_group(127) }
+        }
+        if stdin_mode == 2 {
+            if in_r != 0 { let _ = __sys.call3(SYS_DUP3, in_r, 0, 0) }
+        } else if stdin_mode == 1 {
+            let dn = __sys.call4(SYS_OPENAT, AT_FDCWD, devnull_ptr, O_RDONLY, 0)
+            if dn >= 0 {
+                if dn != 0 { let _ = __sys.call3(SYS_DUP3, dn, 0, 0); let _ = sys_close(dn) }
+            }
+        }
+        if stdout_mode == 2 {
+            if out_w != 1 { let _ = __sys.call3(SYS_DUP3, out_w, 1, 0) }
+        } else if stdout_mode == 1 {
+            let dn = __sys.call4(SYS_OPENAT, AT_FDCWD, devnull_ptr, O_WRONLY, 0)
+            if dn >= 0 {
+                if dn != 1 { let _ = __sys.call3(SYS_DUP3, dn, 1, 0); let _ = sys_close(dn) }
+            }
+        }
+        if stderr_mode == 3 {
+            let _ = __sys.call3(SYS_DUP3, 1, 2, 0)
+        } else if stderr_mode == 2 {
+            if err_w != 2 { let _ = __sys.call3(SYS_DUP3, err_w, 2, 0) }
+        } else if stderr_mode == 1 {
+            let dn = __sys.call4(SYS_OPENAT, AT_FDCWD, devnull_ptr, O_WRONLY, 0)
+            if dn >= 0 {
+                if dn != 2 { let _ = __sys.call3(SYS_DUP3, dn, 2, 0); let _ = sys_close(dn) }
+            }
+        }
+        if in_r >= 0 { let _ = sys_close(in_r); let _ = sys_close(in_w) }
+        if out_r >= 0 { let _ = sys_close(out_r); let _ = sys_close(out_w) }
+        if err_r >= 0 { let _ = sys_close(err_r); let _ = sys_close(err_w) }
+        exec_child(exe, argv_ptrs, envp_ptrs)
+    }
+
+    if in_r >= 0 { let _ = sys_close(in_r) }
+    if out_w >= 0 { let _ = sys_close(out_w) }
+    if err_w >= 0 { let _ = sys_close(err_w) }
+    out_fds[0] = in_w
+    out_fds[1] = out_r
+    out_fds[2] = err_r
+    pid
+}
+
+pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 {
+    if fd < 0 { return -1 }
+    let n = data.len()
+    if n == 0 { return 0 }
+    sys_ignore_sigpipe()
+    let w = sys_write_retry(fd, bytes_data(data), n)
+    if w < 0 { -1 } else { w }
+}
+
+pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
+    if fd < 0 || max_bytes <= 0 { return Bytes.new() }
+    var buf = Bytes.with_capacity(max_bytes)
+    let n = linux_read_retry(fd, bytes_data(buf), max_bytes)
+    if n <= 0 { return Bytes.new() }
+    buf.set_len(n)
+    buf
+}
+
+pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 {
+    if fd < 0 { return -1 }
+    var pfd = Bytes.zeroed(8)
+    pollfd_set(mut pfd, 0, fd, POLLIN)
+    let r = linux_poll(bytes_data(pfd), 1, timeout_ms)
+    if r > 0 { return 1 }
+    if r == 0 { return 0 }
+    -1
+}
+
+pub fn grace_sys_fd_close(fd: i64) {
+    if fd >= 0 { let _ = sys_close(fd) }
+}
+
+pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
+    if pid <= 0 { return -1 }
+    var st_buf = Bytes.zeroed(8)
+    let opts = if nohang != 0 { WNOHANG } else { 0 }
+    var r = __sys.call4(SYS_WAIT4, pid, bytes_data(st_buf), opts, 0)
+    while r == -EINTR {
+        r = __sys.call4(SYS_WAIT4, pid, bytes_data(st_buf), opts, 0)
+    }
+    if nohang != 0 && r == 0 { return -2 }
+    if r != pid { return -1 }
+    decode_wait_status(__mem.load_i32(bytes_data(st_buf), 0))
+}
+
+// ---------------------------------------------------------------------------
+// Terminal Raw Mode, Size, /dev/tty & Stdio Pipe Capture (`std.term`)
+// ---------------------------------------------------------------------------
+
+const TCGETS_IOCTL: i64     = 0x5401
+const TCSETSW_IOCTL: i64    = 0x5403
+const TIOCGWINSZ_IOCTL: i64 = 0x5413
+
+pub fn grace_term_is_tty(fd: i64) -> i64 {
+    if fd < 0 { return 0 }
+    var buf = Bytes.zeroed(64)
+    if __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, bytes_data(buf)) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_size(fd: i64) -> i64 {
+    let target = if fd >= 0 { fd } else { 2 }
+    var ws = Bytes.zeroed(16)
+    if __sys.call3(SYS_IOCTL, target, TIOCGWINSZ_IOCTL, bytes_data(ws)) == 0 {
+        let rows = __mem.load_u16(bytes_data(ws), 0)
+        let cols = __mem.load_u16(bytes_data(ws), 2)
+        if cols > 0 && rows > 0 {
+            return (cols << 32) | rows
+        }
+    }
+    (80 << 32) | 24
+}
+
+pub fn grace_term_open_tty() -> i64 {
+    var fd: i64 = 0
+    while fd <= 2 {
+        if grace_term_is_tty(fd) != 0 {
+            let link = fs_read_link(str.concat("/proc/self/fd/", str.from_i64(fd)))
+            if str.len(link) > 0 && str.byte_at(link, 0) == 47 {
+                let opened = sys_openat_str(link, O_RDWR | O_CLOEXEC | O_NOCTTY, 0)
+                if opened >= 0 { return opened }
+            }
+        }
+        fd += 1
+    }
+    sys_openat_str("/dev/tty", O_RDWR | O_CLOEXEC, 0)
+}
+
+pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 {
+    if fd < 0 { return 0 }
+    saved.clear()
+    saved.reserve(64)
+    var zi: i64 = 0
+    while zi < 64 { saved.push(0); zi += 1 }
+    if __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, bytes_data(saved)) != 0 { return 0 }
+    var raw = saved.slice_copy(0, 64)
+    let p = bytes_data(raw)
+    // Clear BRKINT | ICRNL | INPCK | ISTRIP | IXON (0x532)
+    let iflag = __mem.load_u32(p, 0) & (0x532 ^ 0xFFFFFFFF)
+    __mem.store_u32(p, 0, iflag)
+    // Clear ECHO | ICANON | IEXTEN | ISIG (0x800B)
+    let lflag = __mem.load_u32(p, 12) & (0x800B ^ 0xFFFFFFFF)
+    __mem.store_u32(p, 12, lflag)
+    // c_cc starts at offset 17: VTIME = 5 (+22), VMIN = 6 (+23)
+    raw[22] = 0
+    raw[23] = 1
+    if __sys.call3(SYS_IOCTL, fd, TCSETSW_IOCTL, p) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 {
+    if fd < 0 || saved.len() < 36 { return 0 }
+    if __sys.call3(SYS_IOCTL, fd, TCSETSW_IOCTL, bytes_data(saved)) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 {
+    fds.clear()
+    var pbuf = Bytes.zeroed(8)
+    if !sys_pipe(mut pbuf) { return 0 }
+    let r = __mem.load_i32(bytes_data(pbuf), 0)
+    let w = __mem.load_i32(bytes_data(pbuf), 4)
+    let saved1 = __sys.call3(SYS_FCNTL, 1, F_DUPFD_CLOEXEC, 3)
+    let saved2 = __sys.call3(SYS_FCNTL, 2, F_DUPFD_CLOEXEC, 3)
+    if saved1 < 0 || saved2 < 0 {
+        let _ = sys_close(r); let _ = sys_close(w)
+        if saved1 >= 0 { let _ = sys_close(saved1) }
+        if saved2 >= 0 { let _ = sys_close(saved2) }
+        return 0
+    }
+    let _ = __sys.call3(SYS_DUP3, w, 1, 0)
+    let _ = __sys.call3(SYS_DUP3, w, 2, 0)
+    let _ = sys_close(w)
+    fds.push(r)
+    fds.push(saved1)
+    fds.push(saved2)
+    1
+}
+
+pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) {
+    if saved_out >= 0 {
+        let _ = __sys.call3(SYS_DUP3, saved_out, 1, 0)
+        let _ = sys_close(saved_out)
+    }
+    if saved_err >= 0 {
+        let _ = __sys.call3(SYS_DUP3, saved_err, 2, 0)
+        let _ = sys_close(saved_err)
+    }
+    if read_fd >= 0 { let _ = sys_close(read_fd) }
+}
+
+// ---------------------------------------------------------------------------
+// Linux Landlock Sandbox (`std.sandbox`)
+// ---------------------------------------------------------------------------
+
+pub fn grace_sandbox_landlock_abi() -> i64 {
+    let r = __sys.call3(SYS_LANDLOCK_CREATE_RULESET, 0, 0, 1)
+    if r > 0 { r } else { 0 }
+}
+
+fn landlock_add_path_rule(rfd: i64, path: str, rights: i64) {
+    if str.len(path) == 0 { return }
+    let fd = __sys.call4(SYS_OPENAT, AT_FDCWD, __mem.ptr_of(path), O_PATH | O_CLOEXEC, 0)
+    if fd < 0 { return }
+    var attr = Bytes.zeroed(16)
+    let p = bytes_data(attr)
+    __mem.store_i64(p, 0, rights)
+    __mem.store_i32(p, 8, fd)
+    let _ = __sys.call4(SYS_LANDLOCK_ADD_RULE, rfd, 1, p, 0)
+    let _ = sys_close(fd)
+}
+
+pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str {
+    let v = grace_sandbox_landlock_abi()
+    if v <= 0 { return dup_str("Landlock is unavailable on this kernel") }
+    // FS write-class rights (ABI 1..3)
+    var write_rights: i64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) |
+                            (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)
+    if v >= 2 { write_rights |= (1 << 13) } // REFER
+    if v >= 3 { write_rights |= (1 << 14) } // TRUNCATE
+
+    var attr = Bytes.zeroed(16)
+    let ap = bytes_data(attr)
+    __mem.store_i64(ap, 0, write_rights)
+    var attr_sz: i64 = 8
+    if v >= 4 {
+        attr_sz = 16
+        if allow_net == 0 {
+            __mem.store_i64(ap, 8, 3) // NET_BIND_TCP (1<<0) | NET_CONNECT_TCP (1<<1)
+        }
+    }
+    let rfd = __sys.call3(SYS_LANDLOCK_CREATE_RULESET, ap, attr_sz, 0)
+    if rfd < 0 {
+        return str.concat("landlock_create_ruleset failed: errno ", str.from_i64(0 - rfd))
+    }
+    var i: i64 = 0
+    while i < write_roots.len() {
+        landlock_add_path_rule(rfd, write_roots.get(i), write_rights)
+        i += 1
+    }
+    let dev_rights: i64 = (1 << 1) | (if v >= 3 { 1 << 14 } else { 0 })
+    landlock_add_path_rule(rfd, "/dev", dev_rights)
+    landlock_add_path_rule(rfd, "/dev/shm", write_rights)
+
+    if __sys.call5(SYS_PRCTL, 38, 1, 0, 0, 0) != 0 {
+        let _ = sys_close(rfd)
+        return dup_str("prctl(PR_SET_NO_NEW_PRIVS) failed")
+    }
+    let res = __sys.call2(SYS_LANDLOCK_RESTRICT_SELF, rfd, 0)
+    let _ = sys_close(rfd)
+    if res < 0 {
+        return str.concat("landlock_restrict_self failed: errno ", str.from_i64(0 - res))
+    }
+    dup_str("")
+}

@@ -4,11 +4,14 @@ pub const LINUX_ARM64: i64 = 1
 pub const LINUX_ANDROID: i64 = 1
 pub const O_DIRECTORY: i64 = 0x4000
 pub const O_NOFOLLOW: i64 = 0x8000
+pub const O_NOCTTY: i64 = 0x100
+pub const O_PATH: i64 = 0x200000
 pub const STAT_SIZE: i64 = 128
 pub const STAT_OFF_MODE: i64 = 16
 pub const STAT_OFF_UID: i64 = 24
 pub const STAT_OFF_SIZE: i64 = 48
 pub const STAT_OFF_MTIME: i64 = 88
+pub const STAT_OFF_MTIME_NSEC: i64 = 96
 
 pub const SYS_READ: i64 = 63
 pub const SYS_WRITE: i64 = 64
@@ -82,6 +85,13 @@ pub const SYS_UNLINKAT: i64 = 35
 pub const SYS_SYMLINKAT: i64 = 36
 pub const SYS_READLINKAT: i64 = 78
 pub const SYS_FCHMODAT: i64 = 53
+pub const SYS_RT_SIGPROCMASK: i64 = 135
+pub const SYS_SETSID: i64 = 157
+pub const SYS_PRCTL: i64 = 167
+pub const SYS_SIGNALFD4: i64 = 74
+pub const SYS_LANDLOCK_CREATE_RULESET: i64 = 444
+pub const SYS_LANDLOCK_ADD_RULE: i64 = 445
+pub const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446
 
 extern "C" {
     fn getaddrinfo(node: i64, service: i64, hints: i64, res: i64) -> i64

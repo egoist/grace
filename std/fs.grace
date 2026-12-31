@@ -247,3 +247,92 @@ impl DirCap {
         remove(self.resolve(rel))
     }
 }
+
+/// Directory entry kind returned by `read_dir_entries`.
+pub const ENTRY_OTHER: i64 = 0
+/// Regular file entry kind.
+pub const ENTRY_FILE: i64  = 1
+/// Directory entry kind.
+pub const ENTRY_DIR: i64   = 2
+/// Symbolic link entry kind.
+pub const ENTRY_LINK: i64  = 3
+
+/// Typed directory listing backed by POSIX `d_type` (avoids per-entry `stat`).
+pub struct DirEntries {
+    pub names: StrVec,
+    pub kinds: Bytes,
+}
+
+impl DirEntries {
+    /// Returns the number of entries in this listing.
+    pub fn len(self) -> i64 { self.names.len() }
+
+    /// Returns the entry name at index `i`.
+    pub fn name(self, i: i64) -> str { self.names.get(i) }
+
+    /// Returns the `ENTRY_*` kind at index `i`.
+    pub fn kind(self, i: i64) -> i64 { self.kinds[i] }
+
+    /// Returns `true` if entry `i` is a regular file.
+    pub fn is_file(self, i: i64) -> bool { self.kinds[i] == ENTRY_FILE }
+
+    /// Returns `true` if entry `i` is a directory.
+    pub fn is_dir(self, i: i64) -> bool { self.kinds[i] == ENTRY_DIR }
+
+    /// Returns `true` if entry `i` is a symbolic link.
+    pub fn is_symlink(self, i: i64) -> bool { self.kinds[i] == ENTRY_LINK }
+}
+
+/// Sets POSIX file permission bits (e.g. `0o600`, `0o755`) on `path`.
+pub fn chmod(path: str, mode: i64) -> bool with fs.Write {
+    __rt.fs_chmod(path, mode) != 0
+}
+
+/// Writes UTF-8 text to `path` with explicit POSIX permission bits `mode`.
+pub fn write_text_mode(path: str, content: str, mode: i64) -> bool with fs.Write {
+    __rt.fs_write_text_mode(path, content, mode) != 0
+}
+
+/// Writes raw bytes to `path` with explicit POSIX permission bits `mode`.
+pub fn write_bytes_mode(path: str, content: Bytes, mode: i64) -> bool with fs.Write {
+    __rt.fs_write_bytes_mode(path, content, mode) != 0
+}
+
+/// Creates a symbolic link at `link_path` pointing to `target`.
+pub fn symlink(target: str, link_path: str) -> bool with fs.Write {
+    __rt.fs_symlink(target, link_path) != 0
+}
+
+/// Reads the target of symbolic link `path`, or `""` on error.
+pub fn readlink(path: str) -> str with fs.Read {
+    __rt.fs_readlink(path)
+}
+
+/// Returns `true` if `path` exists as a symbolic link (does not follow links).
+pub fn is_symlink(path: str) -> bool with fs.Read {
+    __rt.fs_is_symlink(path) != 0
+}
+
+/// Returns `true` if `path` is an executable regular file.
+pub fn is_executable(path: str) -> bool with fs.Read {
+    __rt.fs_is_executable(path) != 0
+}
+
+/// Returns modification time of `path` in Unix nanoseconds, or `0` on error.
+pub fn mtime_ns(path: str) -> i64 with fs.Read {
+    __rt.fs_mtime_ns(path)
+}
+
+/// Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
+pub fn realpath(path: str) -> str with fs.Read {
+    abs_path(path)
+}
+
+/// Lists directory `path` with entry kinds (`ENTRY_FILE`, `ENTRY_DIR`, `ENTRY_LINK`)
+/// directly from `d_type`, avoiding per-entry `stat()` syscalls.
+pub fn read_dir_entries(path: str) -> DirEntries with fs.Read {
+    var names = StrVec.with_capacity(32)
+    var kinds = Bytes.with_capacity(32)
+    let _ = __rt.fs_read_dir_typed(path, mut names, mut kinds)
+    DirEntries { names: names, kinds: kinds }
+}

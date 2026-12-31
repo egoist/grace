@@ -1507,3 +1507,60 @@ pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 { 0 }
 pub fn grace_fs_dir_mkdir(fd: i64, rel: str) -> i64 { 0 }
 pub fn grace_fs_dir_list(fd: i64, rel: str) -> StrVec { StrVec.new() }
 pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes { Bytes.new() }
+
+// Extended POSIX Filesystem, Process, Terminal & Sandbox hooks (Windows fallbacks)
+pub fn grace_fs_chmod(path: str, mode: i64) -> i64 { let _ = path; let _ = mode; 1 }
+pub fn grace_fs_write_text_mode(path: str, content: str, mode: i64) -> i64 { let _ = mode; grace_fs_write_text(path, content) }
+pub fn grace_fs_write_bytes_mode(path: str, content: Bytes, mode: i64) -> i64 { let _ = mode; grace_fs_write_bytes(path, content) }
+pub fn grace_fs_symlink(target: str, link_path: str) -> i64 { let _ = target; let _ = link_path; 0 }
+pub fn grace_fs_readlink(path: str) -> str { let _ = path; "" }
+pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
+pub fn grace_fs_is_executable(path: str) -> i64 { grace_fs_is_file(path) }
+pub fn grace_fs_mtime_ns(path: str) -> i64 { grace_fs_mtime_sec(path) * 1000000000 }
+pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 {
+    names.clear(); kinds.clear()
+    let list = grace_fs_list_dir(path)
+    var i: i64 = 0
+    while i < list.len() {
+        let nm = list.get(i)
+        let sub = grace_fs_path_join(path, nm)
+        names.push(nm)
+        kinds.push(if grace_fs_is_dir(sub) != 0 { 2 } else if grace_fs_is_file(sub) != 0 { 1 } else { 0 })
+        i += 1
+    }
+    1
+}
+pub fn grace_sys_self_exe() -> str { "" }
+pub fn grace_sys_env_entries() -> StrVec { StrVec.new() }
+pub fn grace_sys_setsid() -> i64 { -1 }
+pub fn grace_sys_ignore_sigpipe() {}
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { let _ = pid; let _ = sig; false }
+pub fn grace_sys_suspend_self() {}
+pub fn grace_sys_sigint_enable() -> i64 { 0 }
+pub fn grace_sys_sigint_poll() -> i64 { 0 }
+pub fn grace_sys_sigint_disable() {}
+pub fn grace_sys_exec_replace(argv: StrVec) -> i64 { let _ = argv; -1 }
+pub fn grace_sys_spawn_ex(
+    argv: StrVec, cwd: str, env_entries: StrVec, use_custom_env: i64,
+    stdin_mode: i64, stdout_mode: i64, stderr_mode: i64, new_session: i64,
+    mut out_fds: Vec[i64],
+) -> i64 {
+    let _ = argv; let _ = cwd; let _ = env_entries; let _ = use_custom_env
+    let _ = stdin_mode; let _ = stdout_mode; let _ = stderr_mode; let _ = new_session
+    out_fds.clear(); out_fds.push(-1); out_fds.push(-1); out_fds.push(-1)
+    -1
+}
+pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 { let _ = fd; let _ = data; -1 }
+pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes { let _ = fd; let _ = max_bytes; Bytes.new() }
+pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 { let _ = fd; let _ = timeout_ms; -1 }
+pub fn grace_sys_fd_close(fd: i64) { let _ = fd }
+pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 { let _ = pid; let _ = nohang; -1 }
+pub fn grace_term_is_tty(fd: i64) -> i64 { let _ = fd; 0 }
+pub fn grace_term_size(fd: i64) -> i64 { let _ = fd; (80 << 32) | 24 }
+pub fn grace_term_open_tty() -> i64 { -1 }
+pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 { let _ = fd; saved.clear(); 0 }
+pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 { let _ = fd; let _ = saved; 0 }
+pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 { fds.clear(); 0 }
+pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) { let _ = read_fd; let _ = saved_out; let _ = saved_err }
+pub fn grace_sandbox_landlock_abi() -> i64 { 0 }
+pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; "Landlock is Linux-only" }

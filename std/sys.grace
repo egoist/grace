@@ -3,12 +3,23 @@
 //! Cross-platform process execution (POSIX & Win32), parallel worker pool (`exec_parallel`),
 //! CLI argument access, environment variables, working directory, and raw stdin streaming.
 
+use std.str
+
 /// POSIX signal: interrupt.
 pub const SIGINT: i64 = 2
 /// POSIX signal: kill (cannot be caught or ignored).
 pub const SIGKILL: i64 = 9
 /// POSIX signal: termination request.
 pub const SIGTERM: i64 = 15
+
+/// Child stdio redirection: inherit parent descriptor.
+pub const STDIO_INHERIT: i64 = 0
+/// Child stdio redirection: redirect to `/dev/null`.
+pub const STDIO_NULL: i64    = 1
+/// Child stdio redirection: attach a new pipe.
+pub const STDIO_PIPE: i64    = 2
+/// Child stderr redirection: merge stderr into child stdout.
+pub const STDIO_MERGE: i64   = 3
 
 /// Returns total command-line argument count (including program name at index 0).
 pub fn argc() -> i64 {
@@ -144,4 +155,318 @@ pub fn read_stdin_bytes(n: i64) -> str {
 /// Terminates the process immediately with exit status `code`.
 pub fn exit(code: i64) {
     __rt.sys_exit(code)
+}
+
+/// Returns the canonical path of the currently running executable, or `""` if unavailable.
+pub fn self_exe() -> str {
+    __rt.sys_self_exe()
+}
+
+/// Returns all active `"KEY=VALUE"` environment entries permitted by active capabilities.
+pub fn env_entries() -> StrVec {
+    __rt.sys_env_entries()
+}
+
+/// Creates a new POSIX session (`setsid`) and detaches from the controlling terminal.
+pub fn setsid() -> i64 {
+    __rt.sys_setsid()
+}
+
+/// Configures `SIGPIPE` to be ignored so broken pipes/sockets return I/O errors instead of terminating.
+pub fn ignore_sigpipe() {
+    __rt.sys_ignore_sigpipe()
+}
+
+/// Sends signal `sig` to both the process group `-pid` and process `pid`.
+pub fn kill_group(pid: i64, sig: i64) -> bool {
+    __rt.sys_kill_group(pid, sig)
+}
+
+/// Suspends the current process (`SIGTSTP`, like Ctrl+Z in a shell).
+pub fn suspend_self() {
+    __rt.sys_suspend_self()
+}
+
+/// Enables non-blocking `SIGINT` (Ctrl+C) polling via `sigint_poll()`.
+pub fn sigint_enable() -> bool {
+    __rt.sys_sigint_enable() != 0
+}
+
+/// Returns `true` if a `SIGINT` arrived since the last `sigint_poll()` call.
+pub fn sigint_poll() -> bool {
+    __rt.sys_sigint_poll() != 0
+}
+
+/// Restores default `SIGINT` handling after `sigint_enable()`.
+pub fn sigint_disable() {
+    __rt.sys_sigint_disable()
+}
+
+/// Replaces the current process image with `argv` (PATH lookup via `execve`).
+/// Only returns (with a negative error code) if exec fails.
+pub fn exec_replace(argv: StrVec) -> i64 {
+    __rt.sys_exec_replace(argv)
+}
+
+/// Handle to a live child process spawned by `Command.spawn()`.
+pub struct Child {
+    pub pid: i64,
+    pub stdin_fd: i64,
+    pub stdout_fd: i64,
+    pub stderr_fd: i64,
+    exited: bool,
+    exit_code: i64,
+}
+
+impl Child {
+    /// Returns `true` if the child was spawned successfully (`pid > 0`).
+    pub fn is_valid(self) -> bool { self.pid > 0 }
+
+    /// Writes `data` bytes to the child's stdin pipe; returns bytes written or `-1`.
+    pub fn write_stdin_bytes(self, data: Bytes) -> i64 {
+        if self.stdin_fd < 0 { return -1 }
+        __rt.sys_fd_write(self.stdin_fd, data)
+    }
+
+    /// Writes UTF-8 string `data` to the child's stdin pipe; returns bytes written or `-1`.
+    pub fn write_stdin(self, data: str) -> i64 {
+        if self.stdin_fd < 0 { return -1 }
+        __rt.sys_fd_write(self.stdin_fd, Bytes.from_str(data))
+    }
+
+    /// Closes the child's stdin pipe, signaling EOF.
+    pub fn close_stdin(mut self) {
+        if self.stdin_fd >= 0 {
+            __rt.sys_fd_close(self.stdin_fd)
+            self.stdin_fd = -1
+        }
+    }
+
+    /// Returns `true` if stdout has readable bytes or EOF within `timeout_ms` (`< 0` waits forever).
+    pub fn poll_stdout(self, timeout_ms: i64) -> bool {
+        if self.stdout_fd < 0 { return false }
+        __rt.sys_fd_poll_read(self.stdout_fd, timeout_ms) > 0
+    }
+
+    /// Returns `true` if stderr has readable bytes or EOF within `timeout_ms`.
+    pub fn poll_stderr(self, timeout_ms: i64) -> bool {
+        if self.stderr_fd < 0 { return false }
+        __rt.sys_fd_poll_read(self.stderr_fd, timeout_ms) > 0
+    }
+
+    /// Reads up to `max_bytes` from child stdout (empty `Bytes` on EOF or error).
+    pub fn read_stdout(self, max_bytes: i64) -> Bytes {
+        if self.stdout_fd < 0 { return Bytes.new() }
+        __rt.sys_fd_read(self.stdout_fd, max_bytes)
+    }
+
+    /// Reads up to `max_bytes` from child stderr (empty `Bytes` on EOF or error).
+    pub fn read_stderr(self, max_bytes: i64) -> Bytes {
+        if self.stderr_fd < 0 { return Bytes.new() }
+        __rt.sys_fd_read(self.stderr_fd, max_bytes)
+    }
+
+    /// Closes child stdout pipe descriptor.
+    pub fn close_stdout(mut self) {
+        if self.stdout_fd >= 0 {
+            __rt.sys_fd_close(self.stdout_fd)
+            self.stdout_fd = -1
+        }
+    }
+
+    /// Closes child stderr pipe descriptor.
+    pub fn close_stderr(mut self) {
+        if self.stderr_fd >= 0 {
+            __rt.sys_fd_close(self.stderr_fd)
+            self.stderr_fd = -1
+        }
+    }
+
+    /// Non-blocking status check: returns exit code (`>= 0`), `-2` if still running, or `-1` on error.
+    pub fn try_wait(mut self) -> i64 {
+        if self.exited { return self.exit_code }
+        let rc = __rt.sys_wait_pid(self.pid, 1)
+        if rc >= 0 {
+            self.exited = true
+            self.exit_code = rc
+        }
+        rc
+    }
+
+    /// Blocks until the child process exits and returns its exit code.
+    pub fn wait(mut self) -> i64 {
+        if self.exited { return self.exit_code }
+        let rc = __rt.sys_wait_pid(self.pid, 0)
+        self.exited = true
+        self.exit_code = rc
+        rc
+    }
+
+    /// Sends signal `sig` to the child process.
+    pub fn kill(self, sig: i64) -> bool {
+        if self.pid <= 0 || self.exited { return false }
+        kill(self.pid, sig)
+    }
+
+    /// Sends signal `sig` to the child's process group (`-pid`) and `pid`.
+    pub fn kill_group(self, sig: i64) -> bool {
+        if self.pid <= 0 || self.exited { return false }
+        kill_group(self.pid, sig)
+    }
+
+    /// Closes all open stdio pipe descriptors on this handle.
+    pub fn close_pipes(mut self) {
+        self.close_stdin()
+        self.close_stdout()
+        self.close_stderr()
+    }
+}
+
+/// Configurable subprocess builder supporting custom `cwd`, environment,
+/// merged stderr, session leaders (`setsid`), and streaming pipe handles.
+pub struct Command {
+    argv: StrVec,
+    work_dir: str,
+    use_custom_env: bool,
+    env_list: StrVec,
+    stdin_mode: i64,
+    stdout_mode: i64,
+    stderr_mode: i64,
+    new_session: bool,
+}
+
+impl Command {
+    /// Creates a new `Command` for executable `program`.
+    pub fn new(program: str) -> Command {
+        var argv = StrVec.with_capacity(8)
+        argv.push(program)
+        Command {
+            argv: argv,
+            work_dir: "",
+            use_custom_env: false,
+            env_list: StrVec.new(),
+            stdin_mode: STDIO_INHERIT,
+            stdout_mode: STDIO_INHERIT,
+            stderr_mode: STDIO_INHERIT,
+            new_session: false,
+        }
+    }
+
+    /// Creates a new `Command` from an explicit `argv` vector (`argv[0]` is program).
+    pub fn from_argv(argv: StrVec) -> Command {
+        var cloned = StrVec.with_capacity(argv.len())
+        var i: i64 = 0
+        while i < argv.len() { cloned.push(argv.get(i)); i += 1 }
+        Command {
+            argv: cloned,
+            work_dir: "",
+            use_custom_env: false,
+            env_list: StrVec.new(),
+            stdin_mode: STDIO_INHERIT,
+            stdout_mode: STDIO_INHERIT,
+            stderr_mode: STDIO_INHERIT,
+            new_session: false,
+        }
+    }
+
+    /// Appends one CLI argument.
+    pub fn arg(mut self, a: str) { self.argv.push(a) }
+
+    /// Appends all arguments from `extra`.
+    pub fn args(mut self, extra: StrVec) {
+        var i: i64 = 0
+        while i < extra.len() { self.argv.push(extra.get(i)); i += 1 }
+    }
+
+    /// Sets the child's working directory.
+    pub fn cwd(mut self, dir: str) { self.work_dir = str.concat(dir, "") }
+
+    /// Clears the child's environment so only explicitly set variables are passed.
+    pub fn env_clear(mut self) {
+        self.use_custom_env = true
+        self.env_list.clear()
+    }
+
+    /// Replaces the child's environment with a full `"KEY=VAL"` list.
+    pub fn env_entries(mut self, entries: StrVec) {
+        self.use_custom_env = true
+        self.env_list.clear()
+        var i: i64 = 0
+        while i < entries.len() { self.env_list.push(entries.get(i)); i += 1 }
+    }
+
+    /// Sets environment variable `key=val` for the child process.
+    pub fn env(mut self, key: str, val: str) {
+        if !self.use_custom_env {
+            self.use_custom_env = true
+            self.env_list = env_entries()
+        }
+        let pfx = str.concat(key, "=")
+        let entry = str.concat(pfx, val)
+        var i: i64 = 0
+        while i < self.env_list.len() {
+            if str.starts_with(self.env_list.get(i), pfx) {
+                self.env_list.set(i, entry)
+                return
+            }
+            i += 1
+        }
+        self.env_list.push(entry)
+    }
+
+    /// Removes environment variable `key` from the child process.
+    pub fn env_remove(mut self, key: str) {
+        if !self.use_custom_env {
+            self.use_custom_env = true
+            self.env_list = env_entries()
+        }
+        let pfx = str.concat(key, "=")
+        var kept = StrVec.with_capacity(self.env_list.len())
+        var i: i64 = 0
+        while i < self.env_list.len() {
+            let e = self.env_list.get(i)
+            if !str.starts_with(e, pfx) { kept.push(e) }
+            i += 1
+        }
+        self.env_list = take kept
+    }
+
+    /// Sets child stdin redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`).
+    pub fn stdin(mut self, mode: i64) { self.stdin_mode = mode }
+
+    /// Sets child stdout redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`).
+    pub fn stdout(mut self, mode: i64) { self.stdout_mode = mode }
+
+    /// Sets child stderr redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`, `STDIO_MERGE`).
+    pub fn stderr(mut self, mode: i64) { self.stderr_mode = mode }
+
+    /// Starts the child in a new POSIX session (`setsid`) so `kill_group` terminates its whole tree.
+    pub fn new_session(mut self, enable: bool) { self.new_session = enable }
+
+    /// Spawns the configured subprocess and returns a live `Child` handle.
+    pub fn spawn(self) -> Child {
+        var fds = Vec[i64].with_capacity(3)
+        let pid = __rt.sys_spawn_ex(
+            self.argv,
+            self.work_dir,
+            self.env_list,
+            if self.use_custom_env { 1 } else { 0 },
+            self.stdin_mode,
+            self.stdout_mode,
+            self.stderr_mode,
+            if self.new_session { 1 } else { 0 },
+            mut fds,
+        )
+        let in_fd = if fds.len() > 0 { fds[0] } else { -1 }
+        let out_fd = if fds.len() > 1 { fds[1] } else { -1 }
+        let err_fd = if fds.len() > 2 { fds[2] } else { -1 }
+        Child {
+            pid: pid,
+            stdin_fd: in_fd,
+            stdout_fd: out_fd,
+            stderr_fd: err_fd,
+            exited: pid <= 0,
+            exit_code: if pid <= 0 { -1 } else { 0 },
+        }
+    }
 }

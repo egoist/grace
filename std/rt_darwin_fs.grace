@@ -64,6 +64,20 @@ extern "C" {
     fn posix_spawn(pid: i64, path: i64, actions: i64, attrs: i64, argv: i64, envp: i64) -> i64
     fn waitpid(pid: i64, status: i64, options: i64) -> i64
     fn kill(pid: i64, sig: i64) -> i64
+    fn setsid() -> i64
+    fn execve(path: i64, argv: i64, envp: i64) -> i64
+    fn _NSGetExecutablePath(buf: i64, bufsize: i64) -> i64
+    fn dup(fd: i64) -> i64
+    fn dup2(oldfd: i64, newfd: i64) -> i64
+    fn isatty(fd: i64) -> i64
+    fn ttyname_r(fd: i64, buf: i64, len: i64) -> i64
+    fn tcgetattr(fd: i64, termios_p: i64) -> i64
+    fn tcsetattr(fd: i64, actions: i64, termios_p: i64) -> i64
+    fn ioctl(fd: i64, req: i64, ...) -> i64
+    fn signal(sig: i64, handler: i64) -> i64
+    fn posix_spawnattr_init(attr: i64) -> i64
+    fn posix_spawnattr_destroy(attr: i64) -> i64
+    fn posix_spawnattr_setflags(attr: i64, flags: i64) -> i64
 }
 
 const AT_FDCWD: i64 = -2
@@ -1822,4 +1836,410 @@ pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes {
     }
     close_fd(f)
     data
+}
+
+// ===========================================================================
+// Extended POSIX Filesystem, Process, Terminal & Sandbox Primitives (Darwin)
+// ===========================================================================
+
+const S_IFLNK_DARWIN: i64 = 0xA000
+const DT_LNK_DARWIN: i64  = 10
+const ST_MTIME_NSEC: i64  = 56
+const O_NOCTTY_DARWIN: i64 = 0x20000
+const TIOCGWINSZ_DARWIN: i64 = 0x40087468
+const POSIX_SPAWN_SETSID: i64 = 0x0400
+
+static mut g_darwin_sigint_flag: i64 = 0
+
+fn darwin_sigint_handler(sig: i64) {
+    let _ = sig
+    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 1)
+}
+
+pub fn grace_fs_chmod(path: str, mode: i64) -> i64 {
+    if fs_chmod(path, mode) { 1 } else { 0 }
+}
+
+pub fn grace_fs_write_text_mode(path: str, content: str, mode: i64) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let fd = open_file_mode(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, mode)
+    if fd < 0 { return 0 }
+    let n = str.len(content)
+    let written = if n > 0 { os_write_all(fd, __mem.ptr_of(content), n) } else { 0 }
+    let closed = c_int(close(fd)) == 0
+    if !closed || written != n { return 0 }
+    let _ = chmod(__mem.ptr_of(path), mode)
+    1
+}
+
+pub fn grace_fs_write_bytes_mode(path: str, content: Bytes, mode: i64) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let fd = open_file_mode(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, mode)
+    if fd < 0 { return 0 }
+    let n = content.len()
+    let written = if n > 0 { os_write_all(fd, bytes_data(content), n) } else { 0 }
+    let closed = c_int(close(fd)) == 0
+    if !closed || written != n { return 0 }
+    let _ = chmod(__mem.ptr_of(path), mode)
+    1
+}
+
+pub fn grace_fs_symlink(target: str, link_path: str) -> i64 {
+    if fs_symlink(target, link_path) { 1 } else { 0 }
+}
+
+pub fn grace_fs_readlink(path: str) -> str {
+    fs_read_link(path)
+}
+
+pub fn grace_fs_is_symlink(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let st = __mem.stack_alloc(144)
+    if c_int(fstatat(AT_FDCWD, __mem.ptr_of(path), st, AT_SYMLINK_NOFOLLOW)) != 0 { return 0 }
+    if file_type(st) == S_IFLNK_DARWIN { 1 } else { 0 }
+}
+
+pub fn grace_fs_is_executable(path: str) -> i64 {
+    if grace_fs_is_file(path) == 0 { return 0 }
+    if c_int(access(__mem.ptr_of(path), X_OK)) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_fs_mtime_ns(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let st = __mem.stack_alloc(144)
+    if c_int(fstatat(AT_FDCWD, __mem.ptr_of(path), st, 0)) != 0 { return 0 }
+    let sec = __mem.load_i64(st, ST_MTIME)
+    let nsec = __mem.load_i64(st, ST_MTIME_NSEC)
+    sec * 1000000000 + nsec
+}
+
+pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 {
+    names.clear()
+    kinds.clear()
+    if str.len(path) == 0 { return 0 }
+    var raw_types = Vec[i64].with_capacity(32)
+    if !list_entries(path, mut names, mut raw_types) { return 0 }
+    let n = names.len()
+    kinds.reserve(n)
+    let st = __mem.stack_alloc(144)
+    var i: i64 = 0
+    while i < n {
+        let dt = raw_types[i]
+        var k: i64 = 0
+        if dt == DT_REG { k = 1 }
+        else if dt == DT_DIR { k = 2 }
+        else if dt == DT_LNK_DARWIN { k = 3 }
+        else if dt == DT_UNKNOWN {
+            let sub = grace_fs_path_join(path, names.get(i))
+            if c_int(fstatat(AT_FDCWD, __mem.ptr_of(sub), st, AT_SYMLINK_NOFOLLOW)) == 0 {
+                let ft = file_type(st)
+                if ft == S_IFREG { k = 1 }
+                else if ft == S_IFDIR { k = 2 }
+                else if ft == S_IFLNK_DARWIN { k = 3 }
+            }
+        }
+        kinds.push(k)
+        i += 1
+    }
+    1
+}
+
+pub fn grace_sys_self_exe() -> str {
+    var sz = Bytes.zeroed(8)
+    __mem.store_u32(bytes_data(sz), 0, 4096)
+    var buf = Bytes.zeroed(4096)
+    if c_int(_NSGetExecutablePath(bytes_data(buf), bytes_data(sz))) != 0 { return dup_str("") }
+    let raw = copy_cstr(bytes_data(buf))
+    let resolved = grace_fs_abs_path(raw)
+    if str.len(resolved) > 0 { resolved } else { raw }
+}
+
+pub fn grace_sys_env_entries() -> StrVec {
+    var out = StrVec.with_capacity(32)
+    lock_spawn()
+    var envp = __mem.load_i64(_NSGetEnviron(), 0)
+    while envp != 0 && __mem.load_i64(envp, 0) != 0 {
+        let entry = copy_cstr(__mem.load_i64(envp, 0))
+        let eq = str.find(entry, "=")
+        if eq > 0 {
+            let k = str.slice(entry, 0, eq)
+            if rt_core.grace_cap_env_check(__mem.ptr_of(k)) != 0 {
+                out.push(entry)
+            }
+        }
+        envp += 8
+    }
+    unlock_spawn()
+    out
+}
+
+pub fn grace_sys_setsid() -> i64 { c_int(setsid()) }
+
+pub fn grace_sys_ignore_sigpipe() {
+    let _ = signal(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+}
+
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool {
+    if pid <= 0 { return false }
+    let r1 = c_int(kill(0 - pid, sig))
+    let r2 = c_int(kill(pid, sig))
+    r1 == 0 || r2 == 0
+}
+
+pub fn grace_sys_suspend_self() {
+    let _ = kill(c_int(getpid()), 18) // SIGTSTP = 18 on Darwin
+}
+
+pub fn grace_sys_sigint_enable() -> i64 {
+    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 0)
+    let fp: extern "C" fn(i64) = darwin_sigint_handler
+    let _ = signal(2, fp as i64)
+    1
+}
+
+pub fn grace_sys_sigint_poll() -> i64 {
+    if __atomic.swap_i64(__mem.addr_of(g_darwin_sigint_flag), 0) != 0 { 1 } else { 0 }
+}
+
+pub fn grace_sys_sigint_disable() {
+    let _ = signal(2, 0) // SIG_DFL = 0
+    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 0)
+}
+
+pub fn grace_sys_exec_replace(argv: StrVec) -> i64 {
+    if argv.len() <= 0 { return -EINVAL }
+    let program = argv.get(0)
+    if rt_core.grace_cap_proc_check(__mem.ptr_of(program)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+    }
+    let exe = if str.contains(program, "/") { program } else { grace_sys_find_in_path(program) }
+    if str.len(exe) == 0 { return -2 }
+    let args = pack_cstr_array(argv)
+    let envp = __mem.load_i64(_NSGetEnviron(), 0)
+    c_int(execve(__mem.ptr_of(exe), bytes_data(args), envp))
+}
+
+fn darwin_make_pipe(mut pair: Bytes) -> bool {
+    let p = bytes_data(pair)
+    if c_int(pipe(p)) != 0 { return false }
+    let r = __mem.load_i32(p, 0)
+    let w = __mem.load_i32(p, 4)
+    let _ = __fcntl(r, F_SETFD, FD_CLOEXEC)
+    let _ = __fcntl(w, F_SETFD, FD_CLOEXEC)
+    let _ = __fcntl(w, F_SETNOSIGPIPE, 1)
+    true
+}
+
+pub fn grace_sys_spawn_ex(
+    argv: StrVec,
+    cwd: str,
+    env_entries: StrVec,
+    use_custom_env: i64,
+    stdin_mode: i64,
+    stdout_mode: i64,
+    stderr_mode: i64,
+    new_session: i64,
+    mut out_fds: Vec[i64],
+) -> i64 {
+    out_fds.clear()
+    out_fds.push(-1); out_fds.push(-1); out_fds.push(-1)
+    if argv.len() <= 0 { return -1 }
+    let program = argv.get(0)
+    if rt_core.grace_cap_proc_check(__mem.ptr_of(program)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+    }
+    let exe = if str.contains(program, "/") { program } else { grace_sys_find_in_path(program) }
+    if str.len(exe) == 0 { return -1 }
+
+    var in_r: i64 = -1; var in_w: i64 = -1
+    var out_r: i64 = -1; var out_w: i64 = -1
+    var err_r: i64 = -1; var err_w: i64 = -1
+    var pbuf = Bytes.zeroed(8)
+
+    if stdin_mode == 2 {
+        if !darwin_make_pipe(mut pbuf) { return -1 }
+        in_r = __mem.load_i32(bytes_data(pbuf), 0)
+        in_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+    if stdout_mode == 2 {
+        if !darwin_make_pipe(mut pbuf) { close_fd(in_r); close_fd(in_w); return -1 }
+        out_r = __mem.load_i32(bytes_data(pbuf), 0)
+        out_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+    if stderr_mode == 2 {
+        if !darwin_make_pipe(mut pbuf) { close_fd(in_r); close_fd(in_w); close_fd(out_r); close_fd(out_w); return -1 }
+        err_r = __mem.load_i32(bytes_data(pbuf), 0)
+        err_w = __mem.load_i32(bytes_data(pbuf), 4)
+    }
+
+    let actions = __mem.stack_alloc(8)
+    let attr = __mem.stack_alloc(8)
+    if c_int(posix_spawn_file_actions_init(actions)) != 0 {
+        close_fd(in_r); close_fd(in_w); close_fd(out_r); close_fd(out_w); close_fd(err_r); close_fd(err_w)
+        return -1
+    }
+    var has_attr = false
+    if new_session != 0 {
+        if c_int(posix_spawnattr_init(attr)) == 0 {
+            has_attr = true
+            let _ = posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSID)
+        }
+    }
+    var ok = true
+    if str.len(cwd) > 0 { ok = c_int(posix_spawn_file_actions_addchdir_np(actions, __mem.ptr_of(cwd))) == 0 }
+    if ok && stdin_mode == 2 { ok = c_int(posix_spawn_file_actions_adddup2(actions, in_r, 0)) == 0 }
+    if ok && stdin_mode == 1 { ok = c_int(posix_spawn_file_actions_addopen(actions, 0, __mem.ptr_of("/dev/null"), O_RDONLY, 0)) == 0 }
+    if ok && stdout_mode == 2 { ok = c_int(posix_spawn_file_actions_adddup2(actions, out_w, 1)) == 0 }
+    if ok && stdout_mode == 1 { ok = c_int(posix_spawn_file_actions_addopen(actions, 1, __mem.ptr_of("/dev/null"), O_WRONLY, 0)) == 0 }
+    if ok && stderr_mode == 3 { ok = c_int(posix_spawn_file_actions_adddup2(actions, 1, 2)) == 0 }
+    if ok && stderr_mode == 2 { ok = c_int(posix_spawn_file_actions_adddup2(actions, err_w, 2)) == 0 }
+    if ok && stderr_mode == 1 { ok = c_int(posix_spawn_file_actions_addopen(actions, 2, __mem.ptr_of("/dev/null"), O_WRONLY, 0)) == 0 }
+
+    var pid: i64 = -1
+    if ok {
+        let args_buf = pack_cstr_array(argv)
+        let custom_env_buf = if use_custom_env != 0 { pack_cstr_array(env_entries) } else { Bytes.new() }
+        let slot = __mem.stack_alloc(4)
+        lock_spawn()
+        let envp = if use_custom_env != 0 { bytes_data(custom_env_buf) } else { __mem.load_i64(_NSGetEnviron(), 0) }
+        let rc = c_int(posix_spawn(slot, __mem.ptr_of(exe), actions, if has_attr { attr } else { 0 }, bytes_data(args_buf), envp))
+        unlock_spawn()
+        if rc == 0 { pid = __mem.load_i32(slot, 0) }
+    }
+    if has_attr { let _ = posix_spawnattr_destroy(attr) }
+    let _ = posix_spawn_file_actions_destroy(actions)
+    close_fd(in_r)
+    close_fd(out_w)
+    close_fd(err_w)
+    if pid < 0 {
+        close_fd(in_w); close_fd(out_r); close_fd(err_r)
+        return -1
+    }
+    out_fds[0] = in_w
+    out_fds[1] = out_r
+    out_fds[2] = err_r
+    pid
+}
+
+pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 {
+    if fd < 0 { return -1 }
+    let n = data.len()
+    if n == 0 { return 0 }
+    let w = write_retry(fd, bytes_data(data), n)
+    if w < 0 { -1 } else { w }
+}
+
+pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
+    if fd < 0 || max_bytes <= 0 { return Bytes.new() }
+    var buf = Bytes.with_capacity(max_bytes)
+    let n = read_retry(fd, bytes_data(buf), max_bytes)
+    if n <= 0 { return Bytes.new() }
+    buf.set_len(n)
+    buf
+}
+
+pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 {
+    if fd < 0 { return -1 }
+    let pfd = __mem.stack_alloc(8)
+    __mem.store_i32(pfd, 0, fd)
+    __mem.store_u16(pfd, 4, POLLIN)
+    __mem.store_u16(pfd, 6, 0)
+    let r = c_int(poll(pfd, 1, timeout_ms))
+    if r > 0 { return 1 }
+    if r == 0 { return 0 }
+    -1
+}
+
+pub fn grace_sys_fd_close(fd: i64) { close_fd(fd) }
+
+pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
+    if pid <= 0 { return -1 }
+    wait_child(pid, if nohang != 0 { WNOHANG } else { 0 })
+}
+
+pub fn grace_term_is_tty(fd: i64) -> i64 {
+    if fd < 0 { return 0 }
+    if c_int(isatty(fd)) != 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_size(fd: i64) -> i64 {
+    let target = if fd >= 0 { fd } else { 2 }
+    var ws = Bytes.zeroed(16)
+    if c_int(ioctl(target, TIOCGWINSZ_DARWIN, bytes_data(ws))) == 0 {
+        let rows = __mem.load_u16(bytes_data(ws), 0)
+        let cols = __mem.load_u16(bytes_data(ws), 2)
+        if cols > 0 && rows > 0 { return (cols << 32) | rows }
+    }
+    (80 << 32) | 24
+}
+
+pub fn grace_term_open_tty() -> i64 {
+    var name_buf = Bytes.zeroed(256)
+    var fd: i64 = 0
+    while fd <= 2 {
+        if c_int(isatty(fd)) != 0 && c_int(ttyname_r(fd, bytes_data(name_buf), 256)) == 0 {
+            let p = copy_cstr(bytes_data(name_buf))
+            let opened = open_file_mode(AT_FDCWD, p, O_RDWR | O_NOCTTY_DARWIN, 0)
+            if opened >= 0 { return opened }
+        }
+        fd += 1
+    }
+    open_file_mode(AT_FDCWD, "/dev/tty", O_RDWR, 0)
+}
+
+pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 {
+    if fd < 0 { return 0 }
+    saved.clear()
+    saved.reserve(80)
+    var zi: i64 = 0
+    while zi < 80 { saved.push(0); zi += 1 }
+    if c_int(tcgetattr(fd, bytes_data(saved))) != 0 { return 0 }
+    var raw = saved.slice_copy(0, 80)
+    let p = bytes_data(raw)
+    // Darwin struct termios: c_iflag u64 @0, c_lflag u64 @24, c_cc @32 (VMIN=16 -> 48, VTIME=17 -> 49)
+    let iflag = __mem.load_i64(p, 0) & (0x332 ^ -1)
+    __mem.store_i64(p, 0, iflag)
+    let lflag = __mem.load_i64(p, 24) & (0x588 ^ -1)
+    __mem.store_i64(p, 24, lflag)
+    raw[48] = 1
+    raw[49] = 0
+    if c_int(tcsetattr(fd, 1, p)) == 0 { 1 } else { 0 } // TCSADRAIN = 1
+}
+
+pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 {
+    if fd < 0 || saved.len() < 72 { return 0 }
+    if c_int(tcsetattr(fd, 1, bytes_data(saved))) == 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 {
+    fds.clear()
+    var pbuf = Bytes.zeroed(8)
+    if !darwin_make_pipe(mut pbuf) { return 0 }
+    let r = __mem.load_i32(bytes_data(pbuf), 0)
+    let w = __mem.load_i32(bytes_data(pbuf), 4)
+    let saved1 = c_int(dup(1))
+    let saved2 = c_int(dup(2))
+    if saved1 < 0 || saved2 < 0 {
+        close_fd(r); close_fd(w); close_fd(saved1); close_fd(saved2)
+        return 0
+    }
+    let _ = __fcntl(saved1, F_SETFD, FD_CLOEXEC)
+    let _ = __fcntl(saved2, F_SETFD, FD_CLOEXEC)
+    let _ = dup2(w, 1)
+    let _ = dup2(w, 2)
+    close_fd(w)
+    fds.push(r); fds.push(saved1); fds.push(saved2)
+    1
+}
+
+pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) {
+    if saved_out >= 0 { let _ = dup2(saved_out, 1); close_fd(saved_out) }
+    if saved_err >= 0 { let _ = dup2(saved_err, 2); close_fd(saved_err) }
+    close_fd(read_fd)
+}
+
+pub fn grace_sandbox_landlock_abi() -> i64 { 0 }
+pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str {
+    let _ = write_roots; let _ = allow_net
+    dup_str("Landlock is Linux-only")
 }

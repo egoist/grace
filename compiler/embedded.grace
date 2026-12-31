@@ -50,6 +50,8 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "sse")         { return include_str("std/sse.grace") }
     if str.eq(name, "h2")          { return include_str("std/h2.grace") }
     if str.eq(name, "sys")         { return include_str("std/sys.grace") }
+    if str.eq(name, "term")        { return include_str("std/term.grace") }
+    if str.eq(name, "sandbox")     { return include_str("std/sandbox.grace") }
     if str.eq(name, "cli")         { return include_str("std/cli.grace") }
     if str.eq(name, "regex")       { return include_str("std/regex.grace") }
     if str.eq(name, "ann")         { return include_str("std/ann.grace") }
