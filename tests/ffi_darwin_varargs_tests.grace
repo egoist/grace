@@ -1,8 +1,7 @@
 // @platform(macos-arm64)
 // Verifies the Apple ARM64 variadic C ABI: fixed arguments use x0..x7 / v0..v7
 // while every variadic argument is passed on the stack in an 8-byte-aligned slot.
-// Built with --release because the upstream -O0 Darwin frame layout misloads
-// stack_alloc pointers passed to external C functions (unrelated to varargs).
+// Both -O0 and --release (-O3) are exercised.
 
 use std.fs
 use std.str
@@ -32,17 +31,24 @@ test "Apple ARM64 variadic C call passes int, str and f64 varargs on the stack" 
         "    assert __mem.load_u8(buf + 11) == 51\n" +
         "}\n")
 
-    let bin = fs.path_join(base, "varargs_bin")
-    var argv = StrVec.new()
-    argv.push(grace_bin)
-    argv.push("build")
-    argv.push(src)
-    argv.push("--release")
-    argv.push("-o")
-    argv.push(bin)
-    assert sys.exec_capture(argv) == 0
+    var modes = StrVec.new()
+    modes.push("")           // default -O0
+    modes.push("--release")  // -O3
+    var mi = 0
+    while mi < modes.len() {
+        let bin = fs.path_join(base, "varargs_bin_" + str.from_i64(mi))
+        var argv = StrVec.new()
+        argv.push(grace_bin)
+        argv.push("build")
+        argv.push(src)
+        if str.len(modes.get(mi)) > 0 { argv.push(modes.get(mi)) }
+        argv.push("-o")
+        argv.push(bin)
+        assert sys.exec_capture(argv) == 0
 
-    var run_argv = StrVec.new()
-    run_argv.push(bin)
-    assert sys.exec_capture(run_argv) == 0
+        var run_argv = StrVec.new()
+        run_argv.push(bin)
+        assert sys.exec_capture(run_argv) == 0
+        mi += 1
+    }
 }

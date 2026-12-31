@@ -194,17 +194,14 @@ test "C varargs, qsort callback, extern fn pointers, and @link libm work end-to-
     assert c > 0.99 && c < 1.01
 
     // Variadic C call (`snprintf`) with int, str, and float args.
-    // Darwin ARM64 varargs lowering is not yet supported by the upstream backend.
-    if sys.os() != "macos" {
-        let buf = __mem.stack_alloc(128)
-        let n = snprintf(buf, 128, "n=%d s=%s f=%.1f", 7, "ok", 3.5)
-        assert n == 14
-        assert strlen(buf) == 14
-        assert __mem.load_u8(buf) == 110      // 'n'
-        assert __mem.load_u8(buf + 2) == 55   // '7'
-        assert __mem.load_u8(buf + 6) == 111  // 'o'
-        assert __mem.load_u8(buf + 11) == 51  // '3'
-    }
+    let buf = __mem.stack_alloc(128)
+    let n = snprintf(buf, 128, "n=%d s=%s f=%.1f", 7, "ok", 3.5)
+    assert n == 14
+    assert strlen(buf) == 14
+    assert __mem.load_u8(buf) == 110      // 'n'
+    assert __mem.load_u8(buf + 2) == 55   // '7'
+    assert __mem.load_u8(buf + 6) == 111  // 'o'
+    assert __mem.load_u8(buf + 11) == 51  // '3'
 
     // Typed `extern "C" fn` passed directly to libc `qsort`
     let arr = __mem.stack_alloc(32)
