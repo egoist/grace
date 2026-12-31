@@ -1813,6 +1813,11 @@ pub fn grace_http_req_body(r: i64) -> str {
     rt_raw_to_str(__mem.load_i64(r, REQ_BODY_PTR), __mem.load_i64(r, REQ_BODY_LEN))
 }
 
+pub fn grace_http_req_body_bytes(r: i64) -> Bytes {
+    if r == 0 { return Bytes.new() }
+    rt_raw_to_bytes(__mem.load_i64(r, REQ_BODY_PTR), __mem.load_i64(r, REQ_BODY_LEN))
+}
+
 pub fn grace_http_req_remote_addr(r: i64) -> str {
     if r == 0 { return str.concat("", "") }
     let rp = __mem.load_i64(r, REQ_REMOTE_PTR)
@@ -1988,6 +1993,12 @@ pub fn grace_http_resp_new(status: i64, ctype: str, body: str) -> i64 {
     http_resp_alloc(status, ct, if bl > 0 { __mem.ptr_of(body) } else { 0 }, bl)
 }
 
+pub fn grace_http_resp_bytes(status: i64, ctype: str, body: Bytes) -> i64 {
+    let ct = if str.len(ctype) > 0 && http_field_value(__mem.ptr_of(ctype), str.len(ctype)) { ctype } else { "application/octet-stream" }
+    let bl = body.len()
+    http_resp_alloc(status, ct, if bl > 0 { net_data(body) } else { 0 }, bl)
+}
+
 pub fn grace_http_resp_html(status: i64, body: str) -> i64 {
     let bl = str.len(body)
     http_resp_alloc(status, "text/html; charset=utf-8", if bl > 0 { __mem.ptr_of(body) } else { 0 }, bl)
@@ -2138,7 +2149,8 @@ const HS_CORS: i64 = 80
 const HS_LOG: i64 = 88
 const HS_WORKER_COUNT: i64 = 96
 const HS_WORKER_LOCK: i64 = 104
-const HS_SIZE: i64 = 112
+const HS_MAX_BODY: i64 = 112
+const HS_SIZE: i64 = 120
 
 const ROUTE_NEXT: i64 = 0
 const ROUTE_METHOD: i64 = 8
@@ -2155,7 +2167,16 @@ pub fn grace_http_new() -> i64 {
     let s = grace_calloc(1, HS_SIZE)
     __mem.store_i64(s, HS_ROOT, -1)
     __mem.store_i64(s, HS_LISTENER, -1)
+    __mem.store_i64(s, HS_MAX_BODY, 16777216)
     s
+}
+
+pub fn grace_http_max_body_bytes(s: i64, max_bytes: i64) {
+    if s == 0 { return }
+    var lim = max_bytes
+    if lim < 1024 { lim = 1024 }
+    if lim > 268435456 { lim = 268435456 }
+    __mem.store_i64(s, HS_MAX_BODY, lim)
 }
 
 // Worker configuration is immutable between binding and shutdown.
@@ -2577,8 +2598,16 @@ fn http_eval_wire(s: i64, mut rx: Bytes, remote: str, mut wire: Bytes, fd: i64, 
     if !http_valid_fields(p + headers, hlen, false) || !http_field_value(p + path, len) { return -1 }
     let req = http_req_create_raw(p, first, p + path, len, p + headers, hlen, true, 0, 0, 0, remote)
     let framing = http_body_framing(req + REQ_HDRS)
+    let max_body = __mem.load_i64(s, HS_MAX_BODY)
+    let eff_max = if max_body > 0 { max_body } else { 16777216 }
+    if framing > eff_max {
+        grace_http_req_free_raw(req)
+        wire.clear()
+        wire.push_str("HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 18\r\nConnection: close\r\n\r\nPayload Too Large\n")
+        return 2
+    }
     // This server accepts fixed-length request bodies only.
-    if framing < HTTP_UNSPECIFIED || framing > 16777216 { grace_http_req_free_raw(req); return -1 }
+    if framing < HTTP_UNSPECIFIED { grace_http_req_free_raw(req); return -1 }
     let bl = if framing > 0 { framing } else { 0 }
     let need = end + 4 + bl
     if rx.len() < need { grace_http_req_free_raw(req); return 0 }
@@ -2960,6 +2989,10 @@ pub fn grace_http_listen(s: i64, port: i64) -> i64 {
 
 pub fn grace_http_start_bg(s: i64, port: i64) -> i64 {
     http_start(s, "127.0.0.1", port, true)
+}
+
+pub fn grace_http_start_bg_host(s: i64, host: str, port: i64) -> i64 {
+    http_start(s, host, port, true)
 }
 
 pub fn grace_http_bound_port(s: i64) -> i64 {
@@ -3445,6 +3478,24 @@ pub fn grace_http_cresp_ok(r: i64) -> i64 {
 pub fn grace_http_cresp_body(r: i64) -> str {
     if r == 0 { return str.concat("", "") }
     rt_raw_to_str(__mem.load_i64(r, CRESP_BODY_PTR), __mem.load_i64(r, CRESP_BODY_LEN))
+}
+
+pub fn grace_http_cresp_body_bytes(r: i64) -> Bytes {
+    if r == 0 { return Bytes.new() }
+    rt_raw_to_bytes(__mem.load_i64(r, CRESP_BODY_PTR), __mem.load_i64(r, CRESP_BODY_LEN))
+}
+
+pub fn grace_http_cresp_set_body(r: i64, body: Bytes) {
+    if r == 0 { return }
+    grace_free(__mem.load_i64(r, CRESP_BODY_PTR))
+    let n = body.len()
+    if n > 0 {
+        __mem.store_i64(r, CRESP_BODY_PTR, rt_strndup(net_data(body), n))
+        __mem.store_i64(r, CRESP_BODY_LEN, n)
+    } else {
+        __mem.store_i64(r, CRESP_BODY_PTR, 0)
+        __mem.store_i64(r, CRESP_BODY_LEN, 0)
+    }
 }
 
 pub fn grace_http_cresp_header(r: i64, name: str) -> str {

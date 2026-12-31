@@ -3947,6 +3947,9 @@ pub struct Sqlite {
     wal_threshold: i64,
     data_version: i64,
     pub busy_timeout_ms: i64,
+    pub temp_store: i64,
+    pub cache_size: i64,
+    pub journal_size_limit: i64,
 
     // Table schema SoA
     triggers: Vec[SqlTrigger],
@@ -4055,6 +4058,7 @@ fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sq
         tbl_fk_start: Vec.with_capacity(16), tbl_fk_count: Vec.with_capacity(16),
         fk_heads: Vec.new(), fk_actions: Vec[SqlFkAction].new(), fk_generation: -1, fk_depth: 0, fk_cascaded: false,
         journal_mode: if is_mem { "memory" } else { "delete" }, synchronous: "full", wal_threshold: 1000, data_version: 1, busy_timeout_ms: 0,
+        temp_store: 0, cache_size: -2000, journal_size_limit: -1,
         triggers: Vec[SqlTrigger].new(), trigger_dropped: Vec.new(), trigger_name_map: StrMap.new(),
         trigger_stack: Vec.new(), trigger_row: 0 as SqlTriggerRow, trigger_raise: 0, recursive_triggers: false,
         views: Vec[SqlPlanSlot].new(), view_names: StrMap.new(), view_hidden: Bytes.new(), view_stack: Vec.new(), view_runs: Vec[SqlViewRun].new(),
@@ -17424,7 +17428,8 @@ fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> Sqli
     let write = (plan.kind >= SK_INSERT && plan.kind <= SK_ALTER_TABLE) || object_ddl || header_write
     let local_pragma = plan.pragma_name == "busy_timeout" || plan.pragma_name == "synchronous" ||
                        plan.pragma_name == "wal_autocheckpoint" || plan.pragma_name == "wal_checkpoint" ||
-                       plan.pragma_name == "journal_mode"
+                       plan.pragma_name == "journal_mode" || plan.pragma_name == "temp_store" ||
+                       plan.pragma_name == "cache_size" || plan.pragma_name == "journal_size_limit"
     if (plan.kind == SK_SELECT || (plan.kind == SK_PRAGMA && !header_write && !local_pragma)) && !db.is_memory {
         if !db_refresh(mut db) { return sqlite_rows_empty() }
         if plan.schema_gen != db.schema_gen { plan_compile_fast_paths(db, mut plan) }
@@ -20249,6 +20254,30 @@ fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRow
             }
         }
         return trows
+    }
+    if pn == "temp_store" {
+        if has_arg {
+            let v = str.to_lower(arg_s)
+            if v == "default" || v == "0" { db.temp_store = 0 }
+            else if v == "file" || v == "1" { db.temp_store = 1 }
+            else if v == "memory" || v == "2" { db.temp_store = 2 }
+            else {
+                db_set_err(mut db, SQLITE_ERROR, "expected temp_store DEFAULT, FILE or MEMORY")
+                return rows
+            }
+        }
+        rows.tags.push(SQLITE_INT); rows.vals.push(db.temp_store); rows.nrows = 1
+        return rows
+    }
+    if pn == "cache_size" {
+        if has_arg { db.cache_size = arg_i }
+        rows.tags.push(SQLITE_INT); rows.vals.push(db.cache_size); rows.nrows = 1
+        return rows
+    }
+    if pn == "journal_size_limit" {
+        if has_arg { db.journal_size_limit = arg_i }
+        rows.tags.push(SQLITE_INT); rows.vals.push(db.journal_size_limit); rows.nrows = 1
+        return rows
     }
     db_set_err(mut db, SQLITE_ERROR, "unsupported PRAGMA: " + pn)
     rows

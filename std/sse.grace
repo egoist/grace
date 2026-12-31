@@ -335,6 +335,7 @@ pub struct SseStream {
     pub raw_rx: Bytes,
     pub parser: SseParser,
     pub status_code: i64,
+    pub resp_headers: str,
     pub chunked: bool,
     pub chunk_rem: i64,      // -1 = expecting chunk size line, -2 = expecting trailing \r\n after chunk
     pub content_rem: i64,    // >= 0 if Content-Length bounded, -1 if unbounded
@@ -351,6 +352,7 @@ fn sse_failed(status: i64, err: str) -> SseStream {
         raw_rx: Bytes.new(),
         parser: SseParser.new(),
         status_code: status,
+        resp_headers: "",
         chunked: false,
         chunk_rem: -1,
         content_rem: -1,
@@ -416,6 +418,64 @@ impl SseStream {
     pub fn last_event_id(self) -> str { str.concat(self.parser.last_id, "") }
     pub fn last_error(self) -> str { str.concat(self.err, "") }
 
+    /// Case-insensitive HTTP response header lookup (e.g. `"Content-Type"`, `"Mcp-Session-Id"`, `"Retry-After"`).
+    pub fn header(self, name: str) -> str {
+        if str.len(name) == 0 || str.len(self.resp_headers) == 0 { return "" }
+        let want = str.to_lower(name)
+        let lines = str.split(self.resp_headers, "\n")
+        var i: i64 = 1
+        while i < lines.len() {
+            let ln = str.trim(lines.get(i))
+            let col = str.find(ln, ":")
+            if col > 0 {
+                let k = str.to_lower(str.trim(str.slice(ln, 0, col)))
+                if str.eq(k, want) {
+                    return str.trim(str.slice(ln, col + 1, str.len(ln)))
+                }
+            }
+            i += 1
+        }
+        ""
+    }
+
+    /// Returns `true` if buffered bytes or socket data are ready within `timeout_ms` (enables cancellable SSE loops).
+    pub fn poll_readable(self, timeout_ms: i64) -> bool {
+        if self.raw_rx.len() > 0 || self.parser.buf.len() > 0 || self.eof { return true }
+        if self.is_tls {
+            if self.tls.rx_app.len() > 0 || self.tls.rx_wire.len() > 0 || self.tls.eof { return true }
+            return self.tls.sock.poll_readable(timeout_ms)
+        }
+        self.tcp.poll_readable(timeout_ms)
+    }
+
+    /// Drains the decoded HTTP response body (chunked or content-length) up to `max_bytes`.
+    /// Works for both non-2xx error bodies and non-SSE responses (e.g. JSON replies).
+    pub fn read_body(mut self, max_bytes: i64) -> Bytes {
+        let lim = if max_bytes > 0 { max_bytes } else { 1048576 }
+        var out = Bytes.with_capacity(if lim < 4096 { lim } else { 4096 })
+        while out.len() < lim {
+            sse_drain_wire_to_parser(mut self)
+            if self.parser.buf.len() > 0 {
+                var take_n = self.parser.buf.len()
+                if out.len() + take_n > lim { take_n = lim - out.len() }
+                if take_n > 0 {
+                    out.push_bytes_slice(self.parser.buf, 0, take_n)
+                    self.parser.buf.shift_front(take_n)
+                }
+                if out.len() >= lim { break }
+            }
+            if self.eof { break }
+            let n = sse_read_raw(mut self, 4096)
+            if n <= 0 { self.eof = true; break }
+        }
+        out
+    }
+
+    /// Drains the decoded HTTP response body as a UTF-8 string (up to `max_bytes`).
+    pub fn read_body_str(mut self, max_bytes: i64) -> str {
+        self.read_body(max_bytes).to_str()
+    }
+
     /// Blocks until the next Server-Sent Event arrives (or returns `!ev.ok` on stream EOF).
     pub fn next(mut self) -> SseEvent {
         if !self.ok { return sse_eof_event() }
@@ -472,12 +532,17 @@ pub fn request(method: str, url: str, body: str, headers_raw: str, tls_cfg: TlsC
     var sb = StringBuilder.with_capacity(512 + str.len(body))
     sb.push_str(method); sb.push_str(" "); sb.push_str(u.path); sb.push_str(" HTTP/1.1\r\n")
     sb.push_str("Host: "); sb.push_str(u.host_hdr); sb.push_str("\r\n")
-    sb.push_str("Accept: text/event-stream\r\n")
+    let lower_hdrs = str.to_lower(headers_raw)
+    if !str.contains(lower_hdrs, "accept:") {
+        sb.push_str("Accept: text/event-stream\r\n")
+    }
     sb.push_str("Cache-Control: no-cache\r\n")
-    sb.push_str("User-Agent: Grace/0.3.1\r\n")
+    if !str.contains(lower_hdrs, "user-agent:") {
+        sb.push_str("User-Agent: Grace/0.5.2\r\n")
+    }
     sb.push_str("Connection: close\r\n")
     if str.len(body) > 0 {
-        if !str.contains(str.to_lower(headers_raw), "content-type:") {
+        if !str.contains(lower_hdrs, "content-type:") {
             sb.push_str("Content-Type: application/json\r\n")
         }
         sb.push_str("Content-Length: "); sb.push_i64(str.len(body)); sb.push_str("\r\n")
@@ -507,6 +572,7 @@ pub fn request(method: str, url: str, body: str, headers_raw: str, tls_cfg: TlsC
 
     let hdrs = st.raw_rx.slice_str(0, hdr_end)
     st.raw_rx.shift_front(hdr_end + 4)
+    st.resp_headers = str.concat(hdrs, "")
 
     // Parse status code from `HTTP/1.1 200 OK`
     let sp1 = str.find(hdrs, " ")

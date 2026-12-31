@@ -59,6 +59,7 @@ pub struct SseStream {
     pub raw_rx: Bytes,
     pub parser: SseParser,
     pub status_code: i64,
+    pub resp_headers: str,
     pub chunked: bool,
     pub chunk_rem: i64,      // -1 = expecting chunk size line, -2 = expecting trailing \r\n after chunk
     pub content_rem: i64,    // >= 0 if Content-Length bounded, -1 if unbounded
@@ -70,7 +71,7 @@ pub struct SseStream {
 
 Live streaming SSE client over `http://` or pure-Grace TLS 1.3 `https://`.
 
-### `SseWriter` · [L563](https://github.com/egoist/grace/blob/master/std/sse.grace#L563)
+### `SseWriter` · [L629](https://github.com/egoist/grace/blob/master/std/sse.grace#L629)
 
 ```grace
 pub struct SseWriter {
@@ -85,7 +86,7 @@ Server-side Server-Sent Events writer (flushes every event immediately over TCP 
 
 ## Functions
 
-### `request` · [L451](https://github.com/egoist/grace/blob/master/std/sse.grace#L451)
+### `request` · [L511](https://github.com/egoist/grace/blob/master/std/sse.grace#L511)
 
 ```grace
 pub fn request(method: str, url: str, body: str, headers_raw: str, tls_cfg: TlsConfig) -> SseStream
@@ -93,7 +94,7 @@ pub fn request(method: str, url: str, body: str, headers_raw: str, tls_cfg: TlsC
 
 Opens an SSE stream with arbitrary HTTP method, body, custom headers, and `TlsConfig`.
 
-### `connect` · [L544](https://github.com/egoist/grace/blob/master/std/sse.grace#L544)
+### `connect` · [L610](https://github.com/egoist/grace/blob/master/std/sse.grace#L610)
 
 ```grace
 pub fn connect(url: str) -> SseStream
@@ -101,7 +102,7 @@ pub fn connect(url: str) -> SseStream
 
 Connects to a GET SSE endpoint (`http://` or `https://`).
 
-### `connect_with_headers` · [L549](https://github.com/egoist/grace/blob/master/std/sse.grace#L549)
+### `connect_with_headers` · [L615](https://github.com/egoist/grace/blob/master/std/sse.grace#L615)
 
 ```grace
 pub fn connect_with_headers(url: str, headers_raw: str) -> SseStream
@@ -109,7 +110,7 @@ pub fn connect_with_headers(url: str, headers_raw: str) -> SseStream
 
 Connects to a GET SSE endpoint with custom request headers.
 
-### `post_json` · [L554](https://github.com/egoist/grace/blob/master/std/sse.grace#L554)
+### `post_json` · [L620](https://github.com/egoist/grace/blob/master/std/sse.grace#L620)
 
 ```grace
 pub fn post_json(url: str, json_body: str, headers_raw: str) -> SseStream
@@ -168,31 +169,64 @@ pub fn next_event(mut self) -> SseEvent
 Parses and returns the next complete `SseEvent`, or an invalid (`!ev.ok`)
 event when more bytes must be fed.
 
-### `SseStream.is_valid` · [L414](https://github.com/egoist/grace/blob/master/std/sse.grace#L414)
+### `SseStream.is_valid` · [L416](https://github.com/egoist/grace/blob/master/std/sse.grace#L416)
 
 ```grace
 pub fn is_valid(self) -> bool
 ```
 
-### `SseStream.status` · [L415](https://github.com/egoist/grace/blob/master/std/sse.grace#L415)
+### `SseStream.status` · [L417](https://github.com/egoist/grace/blob/master/std/sse.grace#L417)
 
 ```grace
 pub fn status(self) -> i64
 ```
 
-### `SseStream.last_event_id` · [L416](https://github.com/egoist/grace/blob/master/std/sse.grace#L416)
+### `SseStream.last_event_id` · [L418](https://github.com/egoist/grace/blob/master/std/sse.grace#L418)
 
 ```grace
 pub fn last_event_id(self) -> str
 ```
 
-### `SseStream.last_error` · [L417](https://github.com/egoist/grace/blob/master/std/sse.grace#L417)
+### `SseStream.last_error` · [L419](https://github.com/egoist/grace/blob/master/std/sse.grace#L419)
 
 ```grace
 pub fn last_error(self) -> str
 ```
 
-### `SseStream.next` · [L420](https://github.com/egoist/grace/blob/master/std/sse.grace#L420)
+### `SseStream.header` · [L422](https://github.com/egoist/grace/blob/master/std/sse.grace#L422)
+
+```grace
+pub fn header(self, name: str) -> str
+```
+
+Case-insensitive HTTP response header lookup (e.g. `"Content-Type"`, `"Mcp-Session-Id"`, `"Retry-After"`).
+
+### `SseStream.poll_readable` · [L442](https://github.com/egoist/grace/blob/master/std/sse.grace#L442)
+
+```grace
+pub fn poll_readable(self, timeout_ms: i64) -> bool
+```
+
+Returns `true` if buffered bytes or socket data are ready within `timeout_ms` (enables cancellable SSE loops).
+
+### `SseStream.read_body` · [L453](https://github.com/egoist/grace/blob/master/std/sse.grace#L453)
+
+```grace
+pub fn read_body(mut self, max_bytes: i64) -> Bytes
+```
+
+Drains the decoded HTTP response body (chunked or content-length) up to `max_bytes`.
+Works for both non-2xx error bodies and non-SSE responses (e.g. JSON replies).
+
+### `SseStream.read_body_str` · [L475](https://github.com/egoist/grace/blob/master/std/sse.grace#L475)
+
+```grace
+pub fn read_body_str(mut self, max_bytes: i64) -> str
+```
+
+Drains the decoded HTTP response body as a UTF-8 string (up to `max_bytes`).
+
+### `SseStream.next` · [L480](https://github.com/egoist/grace/blob/master/std/sse.grace#L480)
 
 ```grace
 pub fn next(mut self) -> SseEvent
@@ -200,13 +234,13 @@ pub fn next(mut self) -> SseEvent
 
 Blocks until the next Server-Sent Event arrives (or returns `!ev.ok` on stream EOF).
 
-### `SseStream.close` · [L443](https://github.com/egoist/grace/blob/master/std/sse.grace#L443)
+### `SseStream.close` · [L503](https://github.com/egoist/grace/blob/master/std/sse.grace#L503)
 
 ```grace
 pub fn close(mut self)
 ```
 
-### `SseWriter.from_raw_fd` · [L600](https://github.com/egoist/grace/blob/master/std/sse.grace#L600)
+### `SseWriter.from_raw_fd` · [L666](https://github.com/egoist/grace/blob/master/std/sse.grace#L666)
 
 ```grace
 pub fn from_raw_fd(fd: i64) -> SseWriter
@@ -214,7 +248,7 @@ pub fn from_raw_fd(fd: i64) -> SseWriter
 
 Creates an `SseWriter` on a raw TCP fd and immediately emits the SSE HTTP response headers.
 
-### `SseWriter.from_tcp` · [L612](https://github.com/egoist/grace/blob/master/std/sse.grace#L612)
+### `SseWriter.from_tcp` · [L678](https://github.com/egoist/grace/blob/master/std/sse.grace#L678)
 
 ```grace
 pub fn from_tcp(sock: TcpStream) -> SseWriter
@@ -222,7 +256,7 @@ pub fn from_tcp(sock: TcpStream) -> SseWriter
 
 Creates an `SseWriter` on a `TcpStream` (emitting headers immediately).
 
-### `SseWriter.from_tls` · [L617](https://github.com/egoist/grace/blob/master/std/sse.grace#L617)
+### `SseWriter.from_tls` · [L683](https://github.com/egoist/grace/blob/master/std/sse.grace#L683)
 
 ```grace
 pub fn from_tls(take stream: TlsStream) -> SseWriter
@@ -230,13 +264,13 @@ pub fn from_tls(take stream: TlsStream) -> SseWriter
 
 Creates an `SseWriter` on an encrypted `TlsStream` (emitting headers immediately).
 
-### `SseWriter.is_open` · [L629](https://github.com/egoist/grace/blob/master/std/sse.grace#L629)
+### `SseWriter.is_open` · [L695](https://github.com/egoist/grace/blob/master/std/sse.grace#L695)
 
 ```grace
 pub fn is_open(self) -> bool
 ```
 
-### `SseWriter.send` · [L632](https://github.com/egoist/grace/blob/master/std/sse.grace#L632)
+### `SseWriter.send` · [L698](https://github.com/egoist/grace/blob/master/std/sse.grace#L698)
 
 ```grace
 pub fn send(mut self, data: str) -> bool
@@ -244,7 +278,7 @@ pub fn send(mut self, data: str) -> bool
 
 Emits a default `message` event with `data`.
 
-### `SseWriter.send_event` · [L640](https://github.com/egoist/grace/blob/master/std/sse.grace#L640)
+### `SseWriter.send_event` · [L706](https://github.com/egoist/grace/blob/master/std/sse.grace#L706)
 
 ```grace
 pub fn send_event(mut self, event: str, data: str) -> bool
@@ -252,7 +286,7 @@ pub fn send_event(mut self, event: str, data: str) -> bool
 
 Emits a named event (`event: <name>\ndata: <data>\n\n`).
 
-### `SseWriter.send_full` · [L649](https://github.com/egoist/grace/blob/master/std/sse.grace#L649)
+### `SseWriter.send_full` · [L715](https://github.com/egoist/grace/blob/master/std/sse.grace#L715)
 
 ```grace
 pub fn send_full(mut self, event: str, id: str, data: str) -> bool
@@ -260,7 +294,7 @@ pub fn send_full(mut self, event: str, id: str, data: str) -> bool
 
 Emits a full SSE frame with event name, event id, and data payload.
 
-### `SseWriter.send_retry` · [L659](https://github.com/egoist/grace/blob/master/std/sse.grace#L659)
+### `SseWriter.send_retry` · [L725](https://github.com/egoist/grace/blob/master/std/sse.grace#L725)
 
 ```grace
 pub fn send_retry(mut self, ms: i64) -> bool
@@ -268,7 +302,7 @@ pub fn send_retry(mut self, ms: i64) -> bool
 
 Sends a reconnect interval hint (`retry: <ms>\n\n`).
 
-### `SseWriter.comment` · [L666](https://github.com/egoist/grace/blob/master/std/sse.grace#L666)
+### `SseWriter.comment` · [L732](https://github.com/egoist/grace/blob/master/std/sse.grace#L732)
 
 ```grace
 pub fn comment(mut self, text: str) -> bool
@@ -276,7 +310,7 @@ pub fn comment(mut self, text: str) -> bool
 
 Sends an SSE keep-alive comment (`: <text>\n\n`).
 
-### `SseWriter.close` · [L673](https://github.com/egoist/grace/blob/master/std/sse.grace#L673)
+### `SseWriter.close` · [L739](https://github.com/egoist/grace/blob/master/std/sse.grace#L739)
 
 ```grace
 pub fn close(mut self)

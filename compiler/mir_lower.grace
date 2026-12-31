@@ -5524,6 +5524,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         }
         if rk == LK_HTTP_REQ || rk == LK_HTTP_CLIENT_RESP {
             if msym == SYM_JSON { ml.infer_owned = 1; return LK_JSON }
+            if str.eq(ml_sym_str(ml, msym), "body_bytes") { ml.infer_owned = 1; return LK_BYTES }
             ml.infer_owned = 0
             if msym == SYM_QUERY_I64 || msym == SYM_STATUS { return LK_SCALAR }
             if msym == SYM_OK { return LK_BOOL }

@@ -13,6 +13,7 @@
 
 use std.str
 use std.fs
+use std.compress
 use std.json.{JsonDoc}
 use std.net.{TcpStream}
 use std.tls.{TlsConfig, TlsServerConfig, TlsStream}
@@ -63,6 +64,10 @@ impl HttpServer {
     pub fn listen(mut self, port: i64) -> i64 with net.Listen
     /// Starts the server on a background async event-loop thread (`port = 0` picks an ephemeral port) and returns the bound port.
     pub fn start_bg(mut self, port: i64) -> i64 with net.Listen
+    /// Starts the server on a background async event-loop thread bound to `host:port` and returns the bound port.
+    pub fn start_bg_host(mut self, host: str, port: i64) -> i64 with net.Listen
+    /// Sets the maximum allowed request body size in bytes (default 16 MiB; returns `413 Payload Too Large` when exceeded).
+    pub fn max_body_bytes(mut self, max_bytes: i64)
     /// Returns the TCP port currently bound by this server.
     pub fn bound_port(self) -> i64
     /// Gracefully stops all async event-loop workers and waits for active connections to drain.
@@ -113,6 +118,8 @@ impl Request {
     pub fn raw_query(self) -> str
     /// Returns request body as UTF-8 string.
     pub fn body(self) -> str
+    /// Returns raw binary request body bytes (NUL-safe).
+    pub fn body_bytes(self) -> Bytes
     /// Returns client remote IP address.
     pub fn remote_addr(self) -> str
     /// Returns named route parameter `:name` or wildcard `*name`.
@@ -137,6 +144,8 @@ pub struct Response
 impl Response {
     /// Creates a response with HTTP `status`, `content_type`, and `body`.
     pub fn new(status: i64, content_type: str, body: str) -> Response
+    /// Creates a binary-safe response with HTTP `status`, `content_type`, and raw `Bytes` body.
+    pub fn bytes(status: i64, content_type: str, body: Bytes) -> Response
     /// Creates an HTML response (`Response.html(body)` defaults to 200, or `Response.html(status, body)`).
     pub fn html(status: i64, body: str) -> Response
     /// Creates a JSON response (`Response.json(body)` defaults to 200, or `Response.json(status, body)`).
@@ -165,6 +174,8 @@ impl HttpResp {
     pub fn ok(self) -> bool
     /// Returns decoded response body (handles HTTP/2 & HTTP/1.1 chunked transfer encoding automatically).
     pub fn body(self) -> str
+    /// Returns raw decoded response body bytes (NUL-safe).
+    pub fn body_bytes(self) -> Bytes
     /// Returns response header `name` (case-insensitive), or `""`.
     pub fn header(self, name: str) -> str
     /// Parses the response body into a `JsonDoc`.
@@ -576,17 +587,25 @@ pub struct HttpClient {
     pub default_headers: str,
     pub max_redirects: i64,
     pub use_http2: bool,
+    pub decompress: bool,
 }
 
 impl HttpClient {
-    /// Creates an `HttpClient` with OS Root CA verification, TLS 1.3 + HTTP/2 ALPN (`h2,http/1.1`), and 15s timeout.
+    /// Creates an `HttpClient` with OS Root CA verification, TLS 1.3 + HTTP/2 ALPN (`h2,http/1.1`), auto gzip/deflate decompression, and 15s timeout.
     pub fn new() -> HttpClient {
         HttpClient {
             tls_cfg: TlsConfig.with_alpn("h2,http/1.1"),
             default_headers: "",
             max_redirects: 0,
             use_http2: true,
+            decompress: true,
         }
+    }
+
+    /// Enables or disables automatic `Content-Encoding: gzip` / `deflate` response decompression.
+    pub fn with_decompress(take self, enabled: bool) -> HttpClient {
+        self.decompress = enabled
+        self
     }
 
     /// Sets connect/read timeout in milliseconds.
@@ -665,6 +684,23 @@ impl HttpClient {
                     }
                     hops += 1
                     continue
+                }
+            }
+            if self.decompress {
+                let enc = str.to_lower(str.trim(resp.header("Content-Encoding")))
+                if str.eq(enc, "gzip") || str.eq(enc, "x-gzip") {
+                    let raw_b = resp.body_bytes()
+                    let dec = compress.gzip_decompress_checked(raw_b)
+                    if dec.ok { __rt.http_cresp_set_body(resp, dec.data) }
+                } else if str.eq(enc, "deflate") {
+                    let raw_b = resp.body_bytes()
+                    let dec = compress.zlib_decompress_checked(raw_b)
+                    if dec.ok {
+                        __rt.http_cresp_set_body(resp, dec.data)
+                    } else {
+                        let dec2 = compress.deflate_decompress_checked(raw_b)
+                        if dec2.ok { __rt.http_cresp_set_body(resp, dec2.data) }
+                    }
                 }
             }
             return resp

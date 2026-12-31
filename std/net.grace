@@ -6,6 +6,7 @@
 //!   `TCP_NODELAY`, `SO_REUSEPORT`, and zero-copy `Bytes` I/O
 //! - `system_ca_pem()`: Cross-platform OS Root CA bundle loader
 
+use std.str
 use std.rt_net_http.{
     net_fd_local_addr, net_fd_peer_addr, net_is_ipv6_literal, net_parse_ipv4,
     net_dns_lookup_all, net_dns_lookup_type, DNS_QTYPE_AAAA,
@@ -32,6 +33,47 @@ pub fn dns_lookup(host: str) -> StrVec { net_dns_lookup_all(host) }
 
 /// Resolves `host` to IPv6 addresses (hosts file + DNS AAAA).
 pub fn dns_lookup_v6(host: str) -> StrVec { net_dns_lookup_type(host, DNS_QTYPE_AAAA) }
+
+/// Returns `true` if `ip` is a loopback, private (RFC 1918 / ULA), link-local,
+/// CGNAT (`100.64.0.0/10`), unspecified, multicast, or IPv4-mapped private IP address.
+/// Useful for SSRF defense after `dns_lookup`.
+pub fn is_private_ip(ip: str) -> bool {
+    var s = str.trim(ip)
+    if str.len(s) == 0 { return true }
+    if str.starts_with(s, "[") && str.ends_with(s, "]") && str.len(s) > 2 {
+        s = str.slice(s, 1, str.len(s) - 1)
+    }
+    let pct = str.find(s, "%")
+    if pct >= 0 { s = str.slice(s, 0, pct) }
+
+    let v4 = net_parse_ipv4(s)
+    if v4 >= 0 {
+        let a = v4 & 0xFF
+        let b = (v4 >> 8) & 0xFF
+        if a == 0 || a == 10 || a == 127 || a >= 224 { return true }
+        if a == 100 && b >= 64 && b <= 127 { return true } // CGNAT 100.64.0.0/10
+        if a == 169 && b == 254 { return true }            // link-local
+        if a == 172 && b >= 16 && b <= 31 { return true }  // RFC 1918
+        if a == 192 && b == 168 { return true }            // RFC 1918
+        return false
+    }
+
+    let low = str.to_lower(s)
+    if str.eq(low, "::") || str.eq(low, "::1") || str.eq(low, "0:0:0:0:0:0:0:1") || str.eq(low, "0:0:0:0:0:0:0:0") {
+        return true
+    }
+    if str.starts_with(low, "::ffff:") {
+        return is_private_ip(str.slice(low, 7, str.len(low)))
+    }
+    // IPv6 ULA (fc00::/7 -> fc.. / fd..), link-local (fe80::/10 -> fe8./fe9./fea./feb.), multicast (ff..)
+    if str.starts_with(low, "fc") || str.starts_with(low, "fd") || str.starts_with(low, "ff") ||
+       str.starts_with(low, "fe8") || str.starts_with(low, "fe9") ||
+       str.starts_with(low, "fea") || str.starts_with(low, "feb")
+    {
+        return true
+    }
+    false
+}
 
 /// OS-native async I/O event reactor (`io_uring` / `epoll` / `kqueue` / `WSAPoll`),
 /// automatically closed and reclaimed at scope exit.

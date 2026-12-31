@@ -233,7 +233,7 @@ pub fn rt_static_ctor_kind(tname: str, mth: str) -> i64 {
     if str.eq(tname, "Dict") && (str.eq(mth, "new") || str.eq(mth, "with_capacity")) { return LK_DICT }
     if str.eq(tname, "Regex") && str.eq(mth, "compile") { return LK_REGEX }
     if str.eq(tname, "Cli") && str.eq(mth, "new") { return LK_CLI }
-    if str.eq(tname, "Response") && (str.eq(mth, "new") || str.eq(mth, "html") || str.eq(mth, "json") || str.eq(mth, "text") || str.eq(mth, "empty") || str.eq(mth, "redirect")) { return LK_HTTP_RESP }
+    if str.eq(tname, "Response") && (str.eq(mth, "new") || str.eq(mth, "bytes") || str.eq(mth, "html") || str.eq(mth, "json") || str.eq(mth, "text") || str.eq(mth, "empty") || str.eq(mth, "redirect")) { return LK_HTTP_RESP }
     if str.eq(tname, "Rng") && str.eq(mth, "seeded") { return LK_RNG }
     if str.eq(tname, "AtomicI64") && str.eq(mth, "new") { return LK_ATOMIC }
     if str.eq(tname, "EventLoop") && (str.eq(mth, "new") || str.eq(mth, "with_backend")) { return LK_EVENT_LOOP }
@@ -282,12 +282,15 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "web_document") || str.eq(method, "web_islands_runtime_js") ||
         str.eq(method, "web_island_tag") || str.eq(method, "net_system_ca_pem") ||
         str.eq(method, "http_resp_get_ctype") || str.eq(method, "http_resp_get_extra_headers") ||
-        str.eq(method, "nui_default_backend")
+        str.eq(method, "nui_default_backend") ||
+        str.eq(method, "fs_readlink") || str.eq(method, "sys_self_exe") ||
+        str.eq(method, "sandbox_landlock_apply")
     {
         return LK_OWNED_STR
     }
     if str.eq(method, "str_split") || str.eq(method, "str_lines") ||
-        str.eq(method, "fs_list_dir") || str.eq(method, "fs_dir_list") || str.eq(method, "fs_walk_dir") || str.eq(method, "fs_read_lines")
+        str.eq(method, "fs_list_dir") || str.eq(method, "fs_dir_list") || str.eq(method, "fs_walk_dir") ||
+        str.eq(method, "fs_read_lines") || str.eq(method, "sys_env_entries")
     {
         return LK_STRVEC
     }
@@ -300,13 +303,15 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "crypto_x25519") || str.eq(method, "crypto_x25519_public_key") ||
         str.eq(method, "crypto_ed25519_public_key") || str.eq(method, "crypto_ed25519_sign") ||
         str.eq(method, "enc_hex_decode") || str.eq(method, "enc_base64_decode") ||
-        str.eq(method, "http_resp_get_body_bytes")
+        str.eq(method, "http_resp_get_body_bytes") ||
+        str.eq(method, "http_req_body_bytes") || str.eq(method, "http_cresp_body_bytes") ||
+        str.eq(method, "sys_fd_read")
     {
         return LK_BYTES
     }
     if str.eq(method, "json_parse") { return LK_JSON }
     if str.eq(method, "http_request") || str.eq(method, "http_cresp_from_parts") { return LK_HTTP_CLIENT_RESP }
-    if str.eq(method, "http_eval_raw") { return LK_HTTP_RESP }
+    if str.eq(method, "http_eval_raw") || str.eq(method, "http_resp_bytes") { return LK_HTTP_RESP }
     if str.eq(method, "str_parse_f64_or") ||
         str.eq(method, "math_sqrt_f64") || str.eq(method, "math_fabs_f64") ||
         str.eq(method, "math_floor_f64") || str.eq(method, "math_ceil_f64") || str.eq(method, "math_round_f64") ||

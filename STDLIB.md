@@ -82,10 +82,10 @@ SQLite allows one writer at a time. Clean handles refresh on a new SELECT. Use `
 
 | Module | Main interfaces |
 | --- | --- |
-| `std.net` | `TcpListener`, `TcpStream` and `EventLoop`. Linux offers io_uring and epoll, macOS uses kqueue and Windows uses WSAPoll. |
+| `std.net` | `TcpListener`, `TcpStream`, `EventLoop`, DNS resolution, and `is_private_ip` SSRF classification. Linux offers io_uring and epoll, macOS uses kqueue and Windows uses WSAPoll. |
 | `std.crypto`, `std.tls` | OS randomness, BLAKE3 (`blake3_raw`/`blake3_bytes`/`blake3_str`), SHA-2, MACs, key derivation, authenticated encryption, signatures, TLS 1.3 streams, certificate parsing and verification |
-| `std.http`, `std.h2` | HTTP clients and servers, routing, requests and responses, HTTP/2 connections and HPACK |
-| `std.ws`, `std.sse` | WebSocket connections and frames, server-sent event parsing, streaming and writing |
+| `std.http`, `std.h2` | HTTP clients and servers (`max_body_bytes`, `start_bg_host`, auto gzip/deflate decompression), routing, NUL-safe binary `Response.bytes`/`body_bytes`, HTTP/2 connections and HPACK |
+| `std.ws`, `std.sse` | WebSocket connections and frames, server-sent event parsing, cancellable streaming (`poll_readable`, response `header()`, error/JSON `read_body`), and writing |
 | `std.web`, `std.ui` | HTML generation, Markdown rendering, UI trees, windows, signals, routing and canvas drawing |
 | `std.ann`, `std.gguf` | HNSW and IVF-PQ vector indexes, GGUF readers and writers, quantization and model inference primitives |
 
