@@ -50,7 +50,7 @@ pub fn build_spec_article(st: i64, has_wv: bool, on_wv_msg: fn(str)) -> UiNode {
         "BENCHMARKS & OVERVIEW (STDLIB.md)"
     }
     let raw_md = spec_md(st)
-    let html_doc = wrap_editorial_html("SPEC", kicker, raw_md, "", "", "", "")
+    let html_doc = wrap_editorial_html("SPEC", kicker, raw_md, "", "", "", "", 3)
     if has_wv {
         return ui {
             WebView#spec-webview(

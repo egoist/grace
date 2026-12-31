@@ -144,7 +144,7 @@ pub fn build_doc_article(cur: i64, has_wv: bool, on_wv_msg: fn(str)) -> UiNode {
     let prev_label = if cur > 0 { doc_label(cur - 1) } else { "" }
     let next_href  = if cur + 1 < DOC_COUNT { doc_path(cur + 1) } else { "" }
     let next_label = if cur + 1 < DOC_COUNT { doc_label(cur + 1) } else { "" }
-    let html_doc = wrap_editorial_html("DOCS", kicker, raw_md, prev_href, prev_label, next_href, next_label)
+    let html_doc = wrap_editorial_html("DOCS", kicker, raw_md, prev_href, prev_label, next_href, next_label, 2)
 
     if has_wv {
         return ui {

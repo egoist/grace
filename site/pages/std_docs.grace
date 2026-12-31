@@ -202,7 +202,7 @@ fn rewrite_std_index_links(md: str) -> str {
 
 pub fn build_std_index_article(has_wv: bool, on_wv_msg: fn(str)) -> UiNode {
     let raw_md = rewrite_std_index_links(include_str("docs/std/INDEX.md"))
-    let html_doc = wrap_editorial_html("STDLIB", "STANDARD LIBRARY · API REFERENCE", raw_md, "", "", std_path(0), std_name(0))
+    let html_doc = wrap_editorial_html("STDLIB", "STANDARD LIBRARY · API REFERENCE", raw_md, "", "", std_path(0), std_name(0), 2)
     if has_wv {
         return ui {
             WebView#std-webview(
@@ -222,7 +222,7 @@ pub fn build_std_module_article(idx: i64, has_wv: bool, on_wv_msg: fn(str)) -> U
     let prev_label = if idx > 0 { std_name(idx - 1) } else { "All Modules" }
     let next_href  = if idx + 1 < STD_COUNT { std_path(idx + 1) } else { "" }
     let next_label = if idx + 1 < STD_COUNT { std_name(idx + 1) } else { "" }
-    let html_doc = wrap_editorial_html("STDLIB", str.to_upper(nm), raw_md, prev_href, prev_label, next_href, next_label)
+    let html_doc = wrap_editorial_html("STDLIB", str.to_upper(nm), raw_md, prev_href, prev_label, next_href, next_label, 2)
     if has_wv {
         return ui {
             WebView#std-webview(
