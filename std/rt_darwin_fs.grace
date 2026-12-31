@@ -1853,7 +1853,7 @@ static mut g_darwin_sigint_flag: i64 = 0
 
 fn darwin_sigint_handler(sig: i64) {
     let _ = sig
-    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 1)
+    __atomic.store(__mem.addr_of(g_darwin_sigint_flag), 1)
 }
 
 pub fn grace_fs_chmod(path: str, mode: i64) -> i64 {
@@ -1991,19 +1991,19 @@ pub fn grace_sys_suspend_self() {
 }
 
 pub fn grace_sys_sigint_enable() -> i64 {
-    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 0)
+    __atomic.store(__mem.addr_of(g_darwin_sigint_flag), 0)
     let fp: extern "C" fn(i64) = darwin_sigint_handler
     let _ = signal(2, fp as i64)
     1
 }
 
 pub fn grace_sys_sigint_poll() -> i64 {
-    if __atomic.swap_i64(__mem.addr_of(g_darwin_sigint_flag), 0) != 0 { 1 } else { 0 }
+    if __atomic.xchg(__mem.addr_of(g_darwin_sigint_flag), 0) != 0 { 1 } else { 0 }
 }
 
 pub fn grace_sys_sigint_disable() {
     let _ = signal(2, 0) // SIG_DFL = 0
-    __atomic.store_i64(__mem.addr_of(g_darwin_sigint_flag), 0)
+    __atomic.store(__mem.addr_of(g_darwin_sigint_flag), 0)
 }
 
 pub fn grace_sys_exec_replace(argv: StrVec) -> i64 {
