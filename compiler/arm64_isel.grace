@@ -75,11 +75,12 @@ fn arg_start(darwin: bool, var_start: i64) -> A64Args {
 }
 
 fn call_var_start(m: MirMod, iid: i64, darwin: bool) -> i64 {
-    if darwin && m.in_op[iid] == MOP_CALL_EXT && m.in_sub[iid] > 0 { m.in_sub[iid] - 1 } else { -1 }
+    let vsub = m.in_sub[iid] & 1023
+    if darwin && m.in_op[iid] == MOP_CALL_EXT && vsub > 0 { vsub - 1 } else { -1 }
 }
 
 // A negative return value encodes a stack argument at offset -1-result.
-fn arg_next(mut state: A64Args, ty: i64, idx: i64) -> i64 {
+fn arg_next(mut state: A64Args, ty: i64, idx: i64, pair_lo: bool) -> i64 {
     // Apple ARM64 variadic ABI: fixed args use x0..x7 / v0..v7 as usual,
     // every variadic arg is passed on the stack in an 8-byte-aligned slot.
     // Standard AAPCS64 (Linux/Windows) passes variadic args in registers like fixed args.
@@ -98,10 +99,15 @@ fn arg_next(mut state: A64Args, ty: i64, idx: i64) -> i64 {
             return r
         }
         state.nfp = 8
-    } else if state.ngp < 8 {
-        let r = state.ngp
-        state.ngp += 1
-        return r
+    } else {
+        // AAPCS64 composite non-splitting rule: a 9..16-byte integer composite
+        // cannot split across x7 and the stack; spill both halves onto the stack.
+        if pair_lo && state.ngp == 7 { state.ngp = 8 }
+        if state.ngp < 8 {
+            let r = state.ngp
+            state.ngp += 1
+            return r
+        }
     }
     let size = if state.darwin { mir_ty_size(ty) } else { slot_size(ty) }
     let alignment = if size > 16 { 16 } else { size }
@@ -120,7 +126,8 @@ fn arg_size(m: MirMod, iid: i64, darwin: bool) -> i64 {
     var args = arg_start(darwin, var_start)
     var i = 0
     while i < m.in_aux_len[iid] {
-        let _ = arg_next(mut args, m.vreg_ty[call_arg(m, iid, i)], i)
+        let pair_lo = m.aux_b[m.in_aux_start[iid] + i] != 0
+        let _ = arg_next(mut args, m.vreg_ty[call_arg(m, iid, i)], i, pair_lo)
         i += 1
     }
     align16(args.stack)
@@ -198,7 +205,8 @@ fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame 
     var i = 0
     while i < m.fn_nparams[cfg.fid] {
         let pv = m.fn_param_vregs[m.fn_param_vregs_start[cfg.fid] + i]
-        let _ = arg_next(mut incoming, if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 }, i)
+        let pair_lo = pv >= 0 && m.vreg_def[pv] >= 0 && m.in_sub[m.vreg_def[pv]] != 0
+        let _ = arg_next(mut incoming, if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 }, i, pair_lo)
         i += 1
     }
     let incoming_size = align16(incoming.stack)
@@ -418,7 +426,8 @@ fn emit_args(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, fid: i64) 
     while i < m.fn_nparams[fid] {
         let v = m.fn_param_vregs[m.fn_param_vregs_start[fid] + i]
         let ty = if v < 0 { MT_I64 } else { m.vreg_ty[v] }
-        let r = arg_next(mut args, ty, i)
+        let pair_lo = v >= 0 && m.vreg_def[v] >= 0 && m.in_sub[m.vreg_def[v]] != 0
+        let r = arg_next(mut args, ty, i, pair_lo)
         if v >= 0 && m.vreg_def[v] >= 0 && m.in_dead[m.vreg_def[v]] == 0 {
             if r >= 0 { commit_reg(mut a, m, ra, f, v, r) }
             else {
@@ -447,7 +456,8 @@ fn emit_call(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid: i64) 
         while i < m.in_aux_len[iid] {
             let v = call_arg(m, iid, i)
             let ty = m.vreg_ty[v]
-            let r = arg_next(mut args, ty, i)
+            let pair_lo = m.aux_b[m.in_aux_start[iid] + i] != 0
+            let r = arg_next(mut args, ty, i, pair_lo)
             if r < 0 && pass == 2 {
                 let src = source_const_direct(mut a, m, ra, f, v, 0)
                 a64_mem(mut a, true, arg_width(a.darwin, ty), src, if jump { 29 } else { 31 }, (if jump { 16 } else { 0 }) - 1 - r)
@@ -466,6 +476,19 @@ fn emit_call(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid: i64) 
         leave_frame(mut a, ra, f)
         a64_emit(mut a, 0xD65F03C0)
     } else if !tail {
+        if (m.in_sub[iid] & CALL_SUB_PAIR_RET) != 0 && m.in_b[iid] >= 0 {
+            let rslot = m.in_b[iid]
+            let rdef = m.vreg_def[rslot]
+            if rdef >= 0 && m.in_op[rdef] == MOP_ALLOCA && m.in_sub[rdef] <= 16 {
+                let roff = f.local_base + ra.offset[rslot]
+                a64_mem(mut a, true, MW_I64, 0, 31, roff)
+                a64_mem(mut a, true, MW_I64, 1, 31, roff + 8)
+            } else {
+                let base = source(mut a, m, ra, f, rslot, 16)
+                a64_mem(mut a, true, MW_I64, 0, base, 0)
+                a64_mem(mut a, true, MW_I64, 1, base, 8)
+            }
+        }
         commit_reg(mut a, m, ra, f, m.in_dst[iid], 0)
     }
 }
@@ -1192,7 +1215,19 @@ fn emit_terminator(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, cfg:
     let va = m.in_a[iid]
     let bb = m.in_bb[iid]
     if op == MOP_RET {
-        if va >= 0 { into_reg_const_direct(mut a, m, ra, f, va, 0) }
+        let vb = m.in_b[iid]
+        if vb >= 0 {
+            if ra.reg[vb] == 0 {
+                a64_mov(mut a, 16, 0)
+                if va >= 0 { into_reg_const_direct(mut a, m, ra, f, va, 0) }
+                a64_mov(mut a, 1, 16)
+            } else {
+                if va >= 0 { into_reg_const_direct(mut a, m, ra, f, va, 0) }
+                into_reg_const_direct(mut a, m, ra, f, vb, 1)
+            }
+        } else if va >= 0 {
+            into_reg_const_direct(mut a, m, ra, f, va, 0)
+        }
         if f.epilogue_lbl >= 0 {
             if next >= 0 { a64_branch(mut a, 0x14000000, f.epilogue_lbl) }
         } else {
@@ -1769,7 +1804,8 @@ fn find_incoming_gpr_arg(m: MirMod, fid: i64, darwin: bool, v: i64) -> i64 {
     while i < m.fn_nparams[fid] {
         let pv = m.fn_param_vregs[base + i]
         let ty = if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 }
-        let r = arg_next(mut args, ty, i)
+        let pair_lo = pv >= 0 && m.vreg_def[pv] >= 0 && m.in_sub[m.vreg_def[pv]] != 0
+        let r = arg_next(mut args, ty, i, pair_lo)
         if pv == v && r >= 0 && !fp_reg(ty) { return r }
         i += 1
     }
@@ -1860,7 +1896,7 @@ fn try_emit_shrinkwrap_fast_ret(mut a: Arm64Asm, m: MirMod, fid: i64, cfg: MirCf
     while side < 2 && !found {
         let cbb = if side == 0 { tbb } else { fbb }
         let cterm = m.bb_last[cbb]
-        if cterm >= 0 && m.in_op[cterm] == MOP_RET {
+        if cterm >= 0 && m.in_op[cterm] == MOP_RET && m.in_b[cterm] < 0 {
             let rv = m.in_a[cterm]
             var pure = true
             var add_iid = -1

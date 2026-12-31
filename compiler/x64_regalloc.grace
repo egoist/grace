@@ -726,13 +726,24 @@ fn x64_tailcall_spills_stack(m: MirMod, iid: i64) -> bool {
     if ln <= 6 { return false }
     var ic: i64 = 0
     var fc: i64 = 0
+    var spills = false
+    var pair_spill = false
     var k: i64 = 0
     while k < ln {
         let av = m.aux_a[st + k]
-        if av >= 0 && x64_ty_is_xmm(m.vreg_ty[av]) { fc += 1 } else { ic += 1 }
+        if av >= 0 && x64_ty_is_xmm(m.vreg_ty[av]) { fc += 1 }
+        else if pair_spill {
+            pair_spill = false
+            spills = true
+        } else if m.aux_b[st + k] != 0 && ic == 5 {
+            pair_spill = true
+            spills = true
+        } else {
+            ic += 1
+        }
         k += 1
     }
-    ic > 6 || fc > 8
+    spills || ic > 6 || fc > 8
 }
 
 // Returns `true` if `reg` is permitted for GPR interval `lv`.
@@ -2243,7 +2254,9 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
             let full_mask = res.op_mask_tbl[op]
             var op_mask = full_mask
             if full_mask == 3 {
-                if (op == MOP_VSHL || op == MOP_VSHR) && x64_vsplat_const_shift(m, iid) {
+                if op == MOP_RET {
+                    op_mask = 3
+                } else if (op == MOP_VSHL || op == MOP_VSHR) && x64_vsplat_const_shift(m, iid) {
                     op_mask = 1
                 } else if op == MOP_LEA {
                     let lscale = m.in_c[iid]
@@ -2289,8 +2302,9 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
                     if blv < 0 { blv = intern_lv_slow(mut res, m, vb) }
                     res.vreg_uses[vb] = res.vreg_uses[vb] + 1
                     if (op_mask & 2) != 0 {
+                        let use_end = if (flags & 16) != 0 && (op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT) { p + 2 } else { p }
                         if p < res.iv_start[blv] { res.iv_start[blv] = p }
-                        if p > res.iv_end[blv] { res.iv_end[blv] = p }
+                        if use_end > res.iv_end[blv] { res.iv_end[blv] = use_end }
                         res.iv_weight[blv] = res.iv_weight[blv] + lw
                         if !single_block && res.lv_def_rpo[blv] != r {
                             let bglv = mark_glv_res(mut res, blv)
@@ -2330,6 +2344,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
                 let ln = m.in_aux_len[iid]
                 var c_int: i64 = 0
                 var c_flt: i64 = 0
+                var c_pair_spill = false
                 var k: i64 = 0
                 while k < ln {
                     let av = m.aux_a[st + k]
@@ -2366,10 +2381,16 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
                                     }
                                     c_flt += 1
                                 } else {
-                                    if c_int < 6 && res.iv_hint[alv] < 0 && !skip_const {
-                                        res.iv_hint[alv] = x64_sysv_int_reg(c_int)
+                                    if c_pair_spill {
+                                        c_pair_spill = false
+                                    } else if m.aux_b[st + k] != 0 && c_int == 5 {
+                                        c_pair_spill = true
+                                    } else {
+                                        if c_int < 6 && res.iv_hint[alv] < 0 && !skip_const {
+                                            res.iv_hint[alv] = x64_sysv_int_reg(c_int)
+                                        }
+                                        c_int += 1
                                     }
-                                    c_int += 1
                                 }
                             } else if is_call_like {
                                 if res.lv_is_flt[alv] != 0 {

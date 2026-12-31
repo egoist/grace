@@ -349,15 +349,22 @@ fn find_param_gpr(m: MirMod, fid: i64, v: i64) -> i64 {
     let nparams = m.fn_nparams[fid]
     let pbase = m.fn_param_vregs_start[fid]
     var int_idx: i64 = 0
+    var pair_spill = false
     var pi: i64 = 0
     while pi < nparams {
         let pv = m.fn_param_vregs[pbase + pi]
         let pty = if pv >= 0 && pv < m.vreg_ty.len() { m.vreg_ty[pv] } else { MT_I64 }
         if !x64_ty_is_xmm(pty) {
-            if pv == v && int_idx < 6 {
-                return x64_sysv_int_reg(int_idx)
+            if pair_spill {
+                pair_spill = false
+            } else if pv >= 0 && m.vreg_def[pv] >= 0 && m.in_sub[m.vreg_def[pv]] != 0 && int_idx == 5 {
+                pair_spill = true
+            } else {
+                if pv == v && int_idx < 6 {
+                    return x64_sysv_int_reg(int_idx)
+                }
+                int_idx += 1
             }
-            int_idx += 1
         }
         pi += 1
     }
@@ -370,7 +377,7 @@ fn find_param_gpr(m: MirMod, fid: i64, v: i64) -> i64 {
 fn sw_check_const_ret(m: MirMod, cbb: i64, from_bb: i64, hdr_bb: i64, mut ra: RegAllocResult) -> i64 {
     let cterm = m.bb_last[cbb]
     if cterm < 0 { return 0 }
-    if m.in_op[cterm] == MOP_RET {
+    if m.in_op[cterm] == MOP_RET && m.in_b[cterm] < 0 {
         let rv = m.in_a[cterm]
         var ci = m.bb_first[cbb]
         while ci >= 0 && ci != cterm {
@@ -956,7 +963,7 @@ fn try_emit_shrinkwrap_fast_ret(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegA
         let cbb = if side == 0 { tbb } else { fbb }
         let obb = if side == 0 { fbb } else { tbb }
         let cterm = m.bb_last[cbb]
-        if cterm >= 0 && m.in_op[cterm] == MOP_RET {
+        if cterm >= 0 && m.in_op[cterm] == MOP_RET && m.in_b[cterm] < 0 {
             let rv = m.in_a[cterm]
             var pure_ret = true
             var add_iid: i64 = -1
@@ -1057,7 +1064,7 @@ fn try_emit_shrinkwrap_fast_ret(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegA
             if pure_jmp {
                 let jbb = m.in_imm[cterm]
                 let jterm = m.bb_last[jbb]
-                if jterm >= 0 && m.in_op[jterm] == MOP_RET {
+                if jterm >= 0 && m.in_op[jterm] == MOP_RET && m.in_b[jterm] < 0 {
                     var pure_jret = true
                     var ji = m.bb_first[jbb]
                     while ji >= 0 && ji != jterm {
@@ -1182,6 +1189,7 @@ fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
         var int_idx: i64 = 0
         var flt_idx: i64 = 0
         var stk_off: i64 = 0
+        var pair_spill = false
         var pi: i64 = 0
         while pi < nparams {
             let pv = m.fn_param_vregs[pbase + pi]
@@ -1215,7 +1223,15 @@ fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
                     stk_off += ssz
                 }
             } else {
-                if int_idx < 6 {
+                var on_stack = false
+                if pair_spill {
+                    pair_spill = false
+                    on_stack = true
+                } else if pv >= 0 && m.vreg_def[pv] >= 0 && m.in_sub[m.vreg_def[pv]] != 0 && int_idx == 5 {
+                    pair_spill = true
+                    on_stack = true
+                }
+                if !on_stack && int_idx < 6 {
                     sk = PC_GPR
                     sv = x64_sysv_int_reg(int_idx)
                     int_idx += 1
@@ -2748,6 +2764,7 @@ fn tail_args_fit(m: MirMod, fid: i64, bytes: i64, needs_ymm: bool) -> bool {
     var vectors = 0
     var size = 0
     var aligned_ymm = false
+    var pair_spill = false
     var i = 0
     while i < m.fn_nparams[fid] {
         let v = m.fn_param_vregs[start + i]
@@ -2760,8 +2777,16 @@ fn tail_args_fit(m: MirMod, fid: i64, bytes: i64, needs_ymm: bool) -> bool {
                 size = align_up(size, width) + width
             }
         } else {
-            ints += 1
-            if ints > 6 { size += 8 }
+            if pair_spill {
+                pair_spill = false
+                size += 8
+            } else if v >= 0 && m.vreg_def[v] >= 0 && m.in_sub[m.vreg_def[v]] != 0 && ints == 5 {
+                pair_spill = true
+                size += 8
+            } else {
+                ints += 1
+                if ints > 6 { size += 8 }
+            }
         }
         i += 1
     }
@@ -2784,6 +2809,7 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
     var stk_bytes: i64 = 0
     var stack_ymm = false
     var register_ymm = false
+    var pair_spill = false
 
     var k: i64 = 0
     while k < ln {
@@ -2807,7 +2833,15 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
                 stk_bytes += ssz
             }
         } else {
-            if int_idx < 6 {
+            var on_stack = false
+            if pair_spill {
+                pair_spill = false
+                on_stack = true
+            } else if m.aux_b[st + k] != 0 && int_idx == 5 {
+                pair_spill = true
+                on_stack = true
+            }
+            if !on_stack && int_idx < 6 {
                 pc_add(mut ra.pc, PC_GPR, x64_sysv_int_reg(int_idx), sk, sv)
                 int_idx += 1
             } else {
@@ -2894,7 +2928,7 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
     } else if op == MOP_CALL || op == MOP_TAILCALL {
         call_fn(mut a, m.in_imm[iid])
     } else {
-        if op == MOP_CALL_IND && m.in_sub[iid] != 0 {
+        if op == MOP_CALL_IND && (m.in_sub[iid] & 1) != 0 {
             if ra.uses_ymm && !register_ymm { vzeroupper(mut a) }
             mov_ri64(mut a, RAX, flt_idx)
         }
@@ -2912,6 +2946,20 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
         emit_epilogue_teardown(mut a, ra)
         ret(mut a)
         return
+    }
+
+    if (m.in_sub[iid] & CALL_SUB_PAIR_RET) != 0 && m.in_b[iid] >= 0 {
+        let rslot = m.in_b[iid]
+        let rdef = m.vreg_def[rslot]
+        if rdef >= 0 && m.in_op[rdef] == MOP_ALLOCA && m.in_sub[rdef] <= 16 && ra.alloca_off[rdef] != 0 {
+            let roff = ra.alloca_off[rdef]
+            mov_mr(mut a, RBP, roff, RAX)
+            mov_mr(mut a, RBP, roff + 8, RDX)
+        } else {
+            let sr = load_gpr(mut a, ra, rslot, SCRATCH_GPR)
+            mov_mr(mut a, sr, 0, RAX)
+            mov_mr(mut a, sr, 8, RDX)
+        }
     }
 
     if dst >= 0 {
@@ -4992,7 +5040,15 @@ fn isel_terminator(
 
     if op == MOP_RET {
         let rv = m.in_a[iid]
-        if rv >= 0 {
+        let rv2 = m.in_b[iid]
+        if rv2 >= 0 {
+            pc_clear(mut ra.pc)
+            if rv >= 0 {
+                pc_add(mut ra.pc, PC_GPR, RAX, pc_vreg_kind(m, ra, rv), pc_vreg_val(ra, rv))
+            }
+            pc_add(mut ra.pc, PC_GPR, RDX, pc_vreg_kind(m, ra, rv2), pc_vreg_val(ra, rv2))
+            x64_emit_parallel_copies_mut(mut a, mut ra.pc)
+        } else if rv >= 0 {
             if x64_ty_is_xmm(m.vreg_ty[rv]) {
                 load_xmm_into(mut a, m, ra, rv, XMM0)
             } else {

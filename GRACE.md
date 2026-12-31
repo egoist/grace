@@ -333,7 +333,8 @@ StaticDecl   ::= 'static' [ 'mut' ] IDENT [ ':' Type ] '=' Expr Sep
 (* v0.4.4 C FFI + proposed two-tier sandboxed FFI *)
 ExternDecl   ::= 'extern' [ STR_LIT ] 'struct' IDENT '{' [ FieldDeclList ] '}'   (* v0.4.4 C-layout struct *)
                | 'extern' [ STR_LIT ] '{' { ExternItem } '}'                     (* v0.4.4 native C ABI *)
-               | 'extern' [ STR_LIT ] ExternItem                                 (* v0.4.4 single fn *)
+               | 'extern' [ STR_LIT ] ExternItem                                 (* v0.4.4 single extern fn decl *)
+               | 'extern' [ STR_LIT ] [ Visibility ] 'fn' IDENT '(' [ ParamList ] ')' [ '->' Type ] Block  (* defined C ABI fn *)
                | 'extern' FfiTier IDENT '{' { ExternItem } '}'                   (* proposed two-tier FFI *)
 FfiTier      ::= '(' 'sandbox' ':' 'wasm' ')'
                | '(' 'trusted' ':' 'native' ')'
@@ -937,7 +938,7 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
 > **v0.5.2 Status (Modules, Visibility, Packages & FFI):**
 > - **Modules & visibility (intentional v0.5.2 model):** Each `.grace` file is its own module (`foo/bar.grace` or `foo/bar/mod.grace`), top-level items default to **file-private** (`pub` exports across modules), wildcard imports (`use mod.*`) are supported, and **struct field visibility (`pub`, `pub(read)`, private) is statically enforced** across modules (`error[private_field]`). Folder-as-module and package-private defaults remain post-v0.5.
 > - **Packages, workspaces & attenuated capabilities:** `workspace.grace` (`grace new --workspace`), `package.grace` (`path`/`github`/`git` deps, BLAKE3 `grace.lock` via `grace pkg lock|update|why`, `libs: [...]`, `ffi:` policy, per-dep grants, and enforced `caps`/`test_caps` -> `error[undeclared_capability]`), plus **non-escalatable attenuated runtime handlers** (`with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, `with net.allow_hosts([...])`, trapping `capability_denied` with intersection semantics across nested frames) and `std.memfs.MemFs`.
-> - **Two-tier FFI & Safe ABI:** `extern (sandbox: wasm)` + pure-Grace bounds-checked **`std.wasm_sandbox.WasmSandbox`** SFI runtime, `extern (trusted: native)` and `extern "C"` direct C ABI (`extern struct`, `@packed`, varargs, `@link`, `-l`), enforced against `package.grace` `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` (`error[ffi_policy_denied]`), audited by `grace audit`, and paired with **`std.ffi`** (`NonNullPtr[T]`, `NonNullMut[T]`, `CStr`, linear `must PinnedBuf`).
+> - **Two-tier FFI & Safe ABI:** `extern (sandbox: wasm)` + pure-Grace bounds-checked **`std.wasm_sandbox.WasmSandbox`** SFI runtime, `extern (trusted: native)` and `extern "C"` direct C ABI (`extern struct`, `@packed`, 1..16-byte integer C structs passed and returned by value across `extern "C" { fn ... }`, defined `extern "C" fn ... { ... }`, and indirect `extern "C" fn(...)` callbacks on SysV AMD64 & AAPCS64, varargs, `@link`, `-l`), enforced against `package.grace` `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` (`error[ffi_policy_denied]`), audited by `grace audit`, and paired with **`std.ffi`** (`NonNullPtr[T]`, `NonNullMut[T]`, `CStr`, linear `must PinnedBuf`).
 
 ---
 

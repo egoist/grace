@@ -53,6 +53,7 @@ pub const FN_HAS_REQ: i64    = 2048
 pub const FN_HAS_ENS: i64    = 4096
 pub const FN_ABORT: i64      = 8192
 pub const FN_VARIADIC: i64   = 16384
+pub const FN_C_ABI: i64      = 32768 // defined Grace fn using C ABI (`extern "C" fn ... { ... }`)
 pub const FN_CTL: i64        = 32768
 
 // Callable type qualifier bitmask (NK_TY_FN.i3)

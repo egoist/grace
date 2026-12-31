@@ -118,6 +118,27 @@ fn main() -> i64 {
 
 Run `grace audit app.grace` to list external declarations and effects. A user module with an `extern` block is ineligible for `--supercompile`.
 
+### C ABI Struct Pass-by-Value & Defined `extern "C" fn`
+
+Integer-only `extern "C" struct` values up to 16 bytes (including `@packed` and nested inline `extern "C" struct` / `[u8; N]` integer fields) are passed and returned by value in registers according to the platform C ABI (SysV AMD64 `RAX`/`RDX` and GPR argument packing with `R9` non-splitting; AAPCS64 `X0`/`X1` and `X7` non-splitting) across:
+
+- Imported `extern "C" { fn ... }` declarations (e.g. libc `div` / `ldiv`, QuickJS `JSValue`)
+- Defined Grace functions written with `extern "C" fn name(...) -> Struct { ... }` (usable directly or passed to C as callbacks)
+- Indirect `extern "C" fn(...) -> Struct` function pointers and struct callback fields
+
+```grace
+extern "C" struct DivT { quot: i32, rem: i32 }
+extern "C" struct JSValue { u: i64, tag: i64 }
+
+extern "C" {
+    fn div(numer: i32, denom: i32) -> DivT
+}
+
+extern "C" fn js_add_tag(v: JSValue, delta: i64) -> JSValue {
+    JSValue { u: v.u, tag: v.tag + delta }
+}
+```
+
 ### Two-Tier FFI Isolation & Safe ABI (`std.ffi`, `std.wasm_sandbox`)
 
 Grace supports two explicit FFI isolation tiers enforced by `package.grace`'s `ffi:` policy (`.Deny`, `.SandboxWasm`, `.TrustedNative([...])`, failing with `error[ffi_policy_denied]` on violation):

@@ -394,7 +394,15 @@ fn collect_uses(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, mut iv: LiveRanges) {
                         note_use(mut iv, ra, va, r, pos, call, weight, depth)
                     }
                 }
-                if (mask & 2) != 0 { note_use(mut iv, ra, m.in_b[iid], r, pos, call, weight, depth) }
+                if (mask & 2) != 0 {
+                    let vb = m.in_b[iid]
+                    if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT {
+                        // Pair-return destination pointer must survive across the call.
+                        note_use(mut iv, ra, vb, r, pos + 1, pos, weight, depth)
+                    } else if !(op == MOP_RET && arm64_const_inst(m, vb) >= 0) {
+                        note_use(mut iv, ra, vb, r, pos, call, weight, depth)
+                    }
+                }
                 if (mask & 4) != 0 { note_use(mut iv, ra, m.in_c[iid], r, pos, call, weight, depth) }
                 if (mask & 8) != 0 {
                     while k < stop {

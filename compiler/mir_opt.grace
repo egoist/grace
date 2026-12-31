@@ -4334,9 +4334,10 @@ pub fn opt_tco_to_loop(mut m: MirMod, fid: i64) -> i64 {
                 if top == MOP_TAILCALL && m.in_imm[term] == fid && m.in_aux_len[term] == nparams {
                     maybe_tco = true
                     break
-                } else if top == MOP_RET {
+                } else if top == MOP_RET && m.in_b[term] < 0 {
                     let prev = m.in_prev[term]
                     if prev >= 0 && m.in_op[prev] == MOP_CALL &&
+                       m.in_b[prev] < 0 && (m.in_sub[prev] & CALL_SUB_PAIR_RET) == 0 &&
                        m.in_imm[prev] == fid && m.in_aux_len[prev] == nparams
                     {
                         maybe_tco = true
@@ -4588,10 +4589,17 @@ fn inline_remap_v(vmap: HashMap, v: i64) -> i64 {
 // Inlines `callee_fid` at `call_iid` (inside `call_bb` of `caller_fid`).
 // Returns true on success.
 fn inline_call_site(mut m: MirMod, caller_fid: i64, call_bb: i64, call_iid: i64, callee_fid: i64) -> bool {
+    if (m.in_sub[call_iid] & CALL_SUB_PAIR_RET) != 0 || m.in_b[call_iid] >= 0 { return false }
     let nparams = m.fn_nparams[callee_fid]
     if m.in_aux_len[call_iid] != nparams { return false }
     let callee_bbs = mir_fn_bbs(m, callee_fid)
     if callee_bbs.len() == 0 { return false }
+    var cbi: i64 = 0
+    while cbi < callee_bbs.len() {
+        let ct = m.bb_last[callee_bbs[cbi]]
+        if ct >= 0 && m.in_op[ct] == MOP_RET && m.in_b[ct] >= 0 { return false }
+        cbi += 1
+    }
 
     let call_dst = m.in_dst[call_iid]
     let call_ty = m.in_ty[call_iid]
@@ -4727,7 +4735,14 @@ fn inline_call_site(mut m: MirMod, caller_fid: i64, call_bb: i64, call_iid: i64,
                     tv = mir_new_vreg(mut m, call_ty)
                 }
                 let cty = if call_dst >= 0 { call_ty } else { MT_VOID }
-                let _ = mir_emit_call(mut m, new_bb, lowered_op, cty, tv, na, imm, nargs)
+                let cloned_tc = mir_emit_call(mut m, new_bb, lowered_op, cty, tv, na, imm, nargs)
+                m.in_sub[cloned_tc] = sub
+                let cst_tc = m.in_aux_start[cloned_tc]
+                k = 0
+                while k < ln {
+                    m.aux_b[cst_tc + k] = m.aux_b[st + k]
+                    k += 1
+                }
                 ret_bbs.push(new_bb)
                 ret_vals.push(tv)
                 let _ = mir_emit(mut m, new_bb, MOP_JMP, MT_VOID, 0, -1, -1, -1, -1, cont_bb)
@@ -4759,8 +4774,17 @@ fn inline_call_site(mut m: MirMod, caller_fid: i64, call_bb: i64, call_iid: i64,
                 let mask = mir_op_vreg_mask(op)
                 let na = if (mask & 1) != 0 { inline_remap_v(vreg_map, m.in_a[iid]) } else { -1 }
                 let cloned = mir_emit_call(mut m, new_bb, op, ty, new_dst, na, imm, nargs)
-                // Preserve the clone trampoline marker on MOP_SYSCALL.
+                // Preserve the clone trampoline marker, pair-return slot, and C-ABI pair-arg flags.
                 m.in_sub[cloned] = sub
+                if (mask & 2) != 0 && m.in_b[iid] >= 0 {
+                    m.in_b[cloned] = inline_remap_v(vreg_map, m.in_b[iid])
+                }
+                let cst_c = m.in_aux_start[cloned]
+                k = 0
+                while k < ln {
+                    m.aux_b[cst_c + k] = m.aux_b[st + k]
+                    k += 1
+                }
             } else {
                 let mask = mir_op_vreg_mask(op)
                 let na = if (mask & 1) != 0 { inline_remap_v(vreg_map, m.in_a[iid]) } else { m.in_a[iid] }
@@ -4823,10 +4847,17 @@ fn inline_call_site_from(
     cm: MirMod,
     callee_fid: i64
 ) -> bool {
+    if (m.in_sub[call_iid] & CALL_SUB_PAIR_RET) != 0 || m.in_b[call_iid] >= 0 { return false }
     let nparams = cm.fn_nparams[callee_fid]
     if m.in_aux_len[call_iid] != nparams { return false }
     let callee_bbs = mir_fn_bbs(cm, callee_fid)
     if callee_bbs.len() == 0 { return false }
+    var cbi: i64 = 0
+    while cbi < callee_bbs.len() {
+        let ct = cm.bb_last[callee_bbs[cbi]]
+        if ct >= 0 && cm.in_op[ct] == MOP_RET && cm.in_b[ct] >= 0 { return false }
+        cbi += 1
+    }
 
     let call_dst = m.in_dst[call_iid]
     let call_ty = m.in_ty[call_iid]
@@ -4952,7 +4983,14 @@ fn inline_call_site_from(
                     tv = mir_new_vreg(mut m, call_ty)
                 }
                 let cty = if call_dst >= 0 { call_ty } else { MT_VOID }
-                let _ = mir_emit_call(mut m, new_bb, lowered_op, cty, tv, na, imm, nargs)
+                let cloned_tc = mir_emit_call(mut m, new_bb, lowered_op, cty, tv, na, imm, nargs)
+                m.in_sub[cloned_tc] = sub
+                let cst_tc = m.in_aux_start[cloned_tc]
+                k = 0
+                while k < ln {
+                    m.aux_b[cst_tc + k] = cm.aux_b[st + k]
+                    k += 1
+                }
                 ret_bbs.push(new_bb)
                 ret_vals.push(tv)
                 let _ = mir_emit(mut m, new_bb, MOP_JMP, MT_VOID, 0, -1, -1, -1, -1, cont_bb)
@@ -4985,6 +5023,15 @@ fn inline_call_site_from(
                 let na = if (mask & 1) != 0 { inline_remap_v(vreg_map, cm.in_a[iid]) } else { -1 }
                 let cloned = mir_emit_call(mut m, new_bb, op, ty, new_dst, na, imm, nargs)
                 m.in_sub[cloned] = sub
+                if (mask & 2) != 0 && cm.in_b[iid] >= 0 {
+                    m.in_b[cloned] = inline_remap_v(vreg_map, cm.in_b[iid])
+                }
+                let cst_c = m.in_aux_start[cloned]
+                k = 0
+                while k < ln {
+                    m.aux_b[cst_c + k] = cm.aux_b[st + k]
+                    k += 1
+                }
             } else {
                 let mask = mir_op_vreg_mask(op)
                 let na = if (mask & 1) != 0 { inline_remap_v(vreg_map, cm.in_a[iid]) } else { cm.in_a[iid] }
@@ -9372,7 +9419,7 @@ pub fn opt_accum_tco(mut m: MirMod, fid: i64) -> i64 {
         if term >= 0 {
             var cand_val: i64 = -1
             var ret_phi: i64 = -1
-            if m.in_op[term] == MOP_RET {
+            if m.in_op[term] == MOP_RET && m.in_b[term] < 0 {
                 cand_val = m.in_a[term]
             } else if m.in_op[term] == MOP_JMP {
                 let rbb = m.in_imm[term]
@@ -9380,7 +9427,7 @@ pub fn opt_accum_tco(mut m: MirMod, fid: i64) -> i64 {
                 let rlast = m.bb_last[rbb]
                 if rfirst >= 0 && rlast >= 0 && m.in_op[rfirst] == MOP_PHI &&
                    m.in_next[rfirst] == rlast && m.in_op[rlast] == MOP_RET &&
-                   m.in_a[rlast] == m.in_dst[rfirst]
+                   m.in_b[rlast] < 0 && m.in_a[rlast] == m.in_dst[rfirst]
                 {
                     cand_val = phi_find_val(m, rfirst, bb)
                     ret_phi = rfirst
@@ -22106,12 +22153,13 @@ fn inline_tiny_1bb_from(
     op_mask: Bytes,
     mut sc: MirScratch
 ) -> bool {
+    if (m.in_sub[call_iid] & CALL_SUB_PAIR_RET) != 0 || m.in_b[call_iid] >= 0 { return false }
     let nparams = cm.fn_nparams[callee_fid]
     if m.in_aux_len[call_iid] != nparams { return false }
     let cbb = cm.fn_entry_bb[callee_fid]
     if cbb < 0 { return false }
     let ret_iid = cm.bb_last[cbb]
-    if ret_iid < 0 || cm.in_op[ret_iid] != MOP_RET { return false }
+    if ret_iid < 0 || cm.in_op[ret_iid] != MOP_RET || cm.in_b[ret_iid] >= 0 { return false }
     let call_dst = m.in_dst[call_iid]
     let call_ty = m.in_ty[call_iid]
     let orig_rv = cm.in_a[ret_iid]

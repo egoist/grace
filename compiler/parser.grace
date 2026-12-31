@@ -4353,8 +4353,13 @@ fn parse_item(mut p: ParseCtx) -> i64 {
             }
             p_expect(mut p, TK_RBRACE, "`}`")
         } else if p_at(p, TK_FN) {
-            let _pk = parse_fn_item(mut p, FN_EXTERN | is_pub, 0)
-            p.kid_stk.push(_pk)
+            let fn_id = parse_fn_item(mut p, FN_EXTERN | flags, 0)
+            if g_n_i2[fn_id] >= 0 {
+                // Defined Grace function with C calling convention (`extern "C" fn foo(...) { ... }`)
+                g_n_i0[fn_id] = (g_n_i0[fn_id] & (-1 ^ FN_EXTERN)) | FN_C_ABI
+                return fn_id
+            }
+            p.kid_stk.push(fn_id)
         }
         let id = p_new_sym(mut p, NK_EXTERN, st, p_prev_end(p), ext_tier, 0, 0, 0, abi_sym, link_sym)
         p_commit_kids(mut p, id, mark)

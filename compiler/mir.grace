@@ -196,9 +196,10 @@ pub const MOP_TRAP: i64         = 96  // imm=ro_id (or -1)
 pub const MOP_UNREACHABLE: i64  = 97
 
 // Calls (100..102)
-pub const MOP_CALL: i64         = 100 // imm=fn_id, args in aux_a
-pub const MOP_CALL_IND: i64     = 101 // a=fn_ptr, args in aux_a
-pub const MOP_CALL_EXT: i64     = 102 // imm=ext_sym_id, args in aux_a
+pub const MOP_CALL: i64         = 100 // imm=fn_id, args in aux_a (aux_b[k]=1 marks pair-lo), b=pair_ret_slot or -1
+pub const MOP_CALL_IND: i64     = 101 // a=fn_ptr, args in aux_a, b=pair_ret_slot or -1
+pub const MOP_CALL_EXT: i64     = 102 // imm=ext_sym_id, args in aux_a, b=pair_ret_slot or -1
+pub const CALL_SUB_PAIR_RET: i64 = 1024 // in_sub flag: 2-reg (9..16B) C struct return written into [in_b+0..16]
 
 // Syscalls / Atomics / Hardware Intrinsics (110..134)
 pub const MOP_SYSCALL: i64      = 110 // a=nr, args in aux_a (0..6), sub=1 for clone trampoline
@@ -607,10 +608,12 @@ pub fn mir_op_vreg_mask(op: i64) -> i64 {
         return 7
     }
     if op < 110 {
-        if op == MOP_BR_ICMP { return 3 }
-        if op == MOP_BR || op == MOP_RET { return 1 }
-        if op == MOP_CALL || op == MOP_CALL_EXT || op == MOP_TAILCALL { return 8 }
-        if op == MOP_CALL_IND || op == MOP_TAILCALL_IND { return 9 }
+        if op == MOP_BR_ICMP || op == MOP_RET { return 3 }
+        if op == MOP_BR { return 1 }
+        if op == MOP_CALL || op == MOP_CALL_EXT { return 10 }
+        if op == MOP_CALL_IND { return 11 }
+        if op == MOP_TAILCALL { return 8 }
+        if op == MOP_TAILCALL_IND { return 9 }
         return 0
     }
     if op < 140 {
@@ -5273,7 +5276,8 @@ fn mir_verify_slow(m: MirMod) -> str {
                             if !mir_verify_use_1bb_fast(m, inst_ord, entry, use_ord, b) {
                                 return mir_verify_use_1bb_err(m, inst_ord, fid, entry, iid, b)
                             }
-                        } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID {
+                        } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID &&
+                                  op != MOP_RET && op != MOP_CALL && op != MOP_CALL_IND && op != MOP_CALL_EXT {
                             return mir_verr(m.fn_names.get(fid), entry, iid, "missing required operand b")
                         }
                     }
@@ -5378,7 +5382,8 @@ fn mir_verify_slow(m: MirMod) -> str {
                                     if !mir_verify_use_fast(m, fcfg, sc, inst_ord, rbb, use_pre, use_ord, b) {
                                         return mir_verify_use_err(m, fcfg, sc, inst_ord, fid, rbb, r, iid, b)
                                     }
-                                } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID {
+                                } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID &&
+                                          op != MOP_RET && op != MOP_CALL && op != MOP_CALL_IND && op != MOP_CALL_EXT {
                                     return mir_verr(m.fn_names.get(fid), rbb, iid, "missing required operand b")
                                 }
                             }
@@ -5531,7 +5536,8 @@ fn mir_verify_fn_1bb(
             let b = in_b[iid]
             if b >= 0 {
                 if b >= n_vregs || def_rpo[b] != fn_base { return false }
-            } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID {
+            } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID &&
+                      op != MOP_RET && op != MOP_CALL && op != MOP_CALL_IND && op != MOP_CALL_EXT {
                 return false
             }
         }
@@ -5759,7 +5765,8 @@ fn mir_verify_fn_fused_loop(
                                 if dom_pre[dr] > use_pre || use_pre >= dom_end[dr] { return -1 }
                             }
                         }
-                    } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID { return -1 }
+                    } else if op != MOP_LEA && op != MOP_VSHUF && op != MOP_CPUID &&
+                              op != MOP_RET && op != MOP_CALL && op != MOP_CALL_IND && op != MOP_CALL_EXT { return -1 }
                 }
                 if (mask & 4) != 0 {
                     let c = in_c[iid]
@@ -6467,6 +6474,10 @@ fn mir_dump_inst_into(mut sb: StringBuilder, m: MirMod, iid: i64) {
         if a >= 0 {
             sb.push_byte(32)
             sb_push_vreg(mut sb, a)
+            if b >= 0 {
+                sb.push_str(", ")
+                sb_push_vreg(mut sb, b)
+            }
         }
     } else if op == MOP_CALL || op == MOP_TAILCALL {
         sb.push_str(" @")
@@ -6476,6 +6487,11 @@ fn mir_dump_inst_into(mut sb: StringBuilder, m: MirMod, iid: i64) {
             sb.push_i64(imm)
         }
         sb_push_call_args(mut sb, m, iid)
+        if b >= 0 {
+            sb.push_str(" -> [")
+            sb_push_vreg(mut sb, b)
+            sb.push_byte(93)
+        }
     } else if op == MOP_CALL_EXT {
         sb.push_str(" @")
         if imm >= 0 && imm < m.ext_syms.len() {
@@ -6484,10 +6500,20 @@ fn mir_dump_inst_into(mut sb: StringBuilder, m: MirMod, iid: i64) {
             sb.push_i64(imm)
         }
         sb_push_call_args(mut sb, m, iid)
+        if b >= 0 {
+            sb.push_str(" -> [")
+            sb_push_vreg(mut sb, b)
+            sb.push_byte(93)
+        }
     } else if op == MOP_CALL_IND || op == MOP_TAILCALL_IND {
         sb.push_byte(32)
         sb_push_vreg(mut sb, a)
         sb_push_call_args(mut sb, m, iid)
+        if b >= 0 {
+            sb.push_str(" -> [")
+            sb_push_vreg(mut sb, b)
+            sb.push_byte(93)
+        }
     } else if op == MOP_SYSCALL {
         if sub == 1 { sb.push_str(".clone") }
         sb.push_byte(32)
