@@ -193,7 +193,7 @@ test "C varargs, qsort callback, extern fn pointers, and @link libm work end-to-
     let c = cos(0.0)
     assert c > 0.99 && c < 1.01
 
-    // Variadic C call (`snprintf`) with int, str, and float args
+    // Variadic C call (`snprintf`) with int, str, and float args.
     let buf = __mem.stack_alloc(128)
     let n = snprintf(buf, 128, "n=%d s=%s f=%.1f", 7, "ok", 3.5)
     assert n == 14
@@ -366,9 +366,9 @@ fn check_cli_linking_and_diags() with fs.Read + fs.Write {
     assert rc1 == 0
     var r1 = StrVec.new(); r1.push(bin_l)
     assert sys.exec_capture(r1) == 42
-    // Also verify packed binary size < 4096 bytes!
+    // Also verify packed binary size (Mach-O headers are larger than ELF).
     let bdata = fs.read_bytes(bin_l)
-    assert bdata.len() < 4096
+    assert bdata.len() < if sys.os() == "macos" { 65536 } else { 4096 }
 
     // 5b. `package.grace` `libs: ["libm.so.6"]`
     let pdir = fs.path_join(dir, "pkg_libs")

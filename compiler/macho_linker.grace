@@ -367,6 +367,14 @@ fn mach_symbols(mut hdr: Bytes, mut image: Bytes, imports: StrVec, flat_lookup: 
 
 fn mach_normalize_lib(name: str) -> str {
     if str.contains(name, "/") || str.contains(name, ".dylib") || str.contains(name, ".framework") { return str.concat(name, "") }
+    // Linux versioned shared objects (e.g. `libm.so.6`) have no versioned
+    // `.dylib` on Darwin; map the stem to the system dylib (`libm.dylib`).
+    let dot_so = str.find(name, ".so.")
+    if dot_so > 0 {
+        let stem = str.slice(name, 0, dot_so)
+        if str.starts_with(stem, "lib") { return str.concat(stem, ".dylib") }
+        return str.concat("lib", str.concat(stem, ".dylib"))
+    }
     if str.starts_with(name, "lib") { return str.concat(name, ".dylib") }
     str.concat("lib", str.concat(name, ".dylib"))
 }

@@ -8356,7 +8356,8 @@ fn ml_emit_direct_fn_call_sym(mut ml: MlCtx, mut m: MirMod, ms: i64, vals: Vec[i
             let _ = mir_emit_call(mut m, ml.cur_bb, MOP_CALL, ret_mty, dst, -1, fid, vals)
         } else {
             let eid = ml_add_ext_sym(mut ml, mut m, ml_sym_str(ml, ms))
-            let _ = mir_emit_call(mut m, ml.cur_bb, MOP_CALL_EXT, ret_mty, dst, -1, eid, vals)
+            let ciid = mir_emit_call(mut m, ml.cur_bb, MOP_CALL_EXT, ret_mty, dst, -1, eid, vals)
+            if is_ext_var { m.in_sub[ciid] = pcnt + 1 }
         }
     } else {
         ml.coerced_args.clear()
@@ -8382,7 +8383,8 @@ fn ml_emit_direct_fn_call_sym(mut ml: MlCtx, mut m: MirMod, ms: i64, vals: Vec[i
             let _ = mir_emit_call(mut m, ml.cur_bb, MOP_CALL, ret_mty, dst, -1, fid, ml.coerced_args)
         } else {
             let eid = ml_add_ext_sym(mut ml, mut m, ml_sym_str(ml, ms))
-            let _ = mir_emit_call(mut m, ml.cur_bb, MOP_CALL_EXT, ret_mty, dst, -1, eid, ml.coerced_args)
+            let ciid = mir_emit_call(mut m, ml.cur_bb, MOP_CALL_EXT, ret_mty, dst, -1, eid, ml.coerced_args)
+            if is_ext_var { m.in_sub[ciid] = pcnt + 1 }
         }
     }
 

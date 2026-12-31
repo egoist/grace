@@ -67,14 +67,28 @@ struct A64Args {
     nfp: i64,
     stack: i64,
     darwin: bool,
+    var_start: i64, // first variadic argument index, or -1 for non-variadic calls
 }
 
-fn arg_start(darwin: bool) -> A64Args {
-    A64Args { ngp: 0, nfp: 0, stack: 0, darwin: darwin }
+fn arg_start(darwin: bool, var_start: i64) -> A64Args {
+    A64Args { ngp: 0, nfp: 0, stack: 0, darwin: darwin, var_start: var_start }
+}
+
+fn call_var_start(m: MirMod, iid: i64) -> i64 {
+    if m.in_op[iid] == MOP_CALL_EXT && m.in_sub[iid] > 0 { m.in_sub[iid] - 1 } else { -1 }
 }
 
 // A negative return value encodes a stack argument at offset -1-result.
-fn arg_next(mut state: A64Args, ty: i64) -> i64 {
+fn arg_next(mut state: A64Args, ty: i64, idx: i64) -> i64 {
+    // Apple ARM64 variadic ABI: fixed args use x0..x7 / v0..v7 as usual,
+    // every variadic arg is passed on the stack in an 8-byte-aligned slot.
+    if state.var_start >= 0 && idx >= state.var_start {
+        let size = slot_size(ty)
+        let alignment = if size > 16 { 16 } else { 8 }
+        let off = (state.stack + alignment - 1) & -alignment
+        state.stack = off + size
+        return -1 - off
+    }
     if fp_reg(ty) {
         let width = if ty == MT_V256 { 2 } else { 1 }
         if state.nfp + width <= 8 {
@@ -100,11 +114,12 @@ fn call_arg(m: MirMod, iid: i64, i: i64) -> i64 {
 }
 
 fn arg_size(m: MirMod, iid: i64, darwin: bool) -> i64 {
-    if m.in_aux_len[iid] <= 4 { return 0 }
-    var args = arg_start(darwin)
+    let var_start = call_var_start(m, iid)
+    if m.in_aux_len[iid] <= 4 && var_start < 0 { return 0 }
+    var args = arg_start(darwin, var_start)
     var i = 0
     while i < m.in_aux_len[iid] {
-        let _ = arg_next(mut args, m.vreg_ty[call_arg(m, iid, i)])
+        let _ = arg_next(mut args, m.vreg_ty[call_arg(m, iid, i)], i)
         i += 1
     }
     align16(args.stack)
@@ -178,11 +193,11 @@ fn block_needs_phi_scratch(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, r: i64) -> bo
 // Layout at increasing addresses: outgoing arguments, register saves, locals,
 // parallel-copy scratch, previous FP + LR, incoming stack arguments.
 fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame {
-    var incoming = arg_start(darwin)
+    var incoming = arg_start(darwin, -1)
     var i = 0
     while i < m.fn_nparams[cfg.fid] {
         let pv = m.fn_param_vregs[m.fn_param_vregs_start[cfg.fid] + i]
-        let _ = arg_next(mut incoming, if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 })
+        let _ = arg_next(mut incoming, if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 }, i)
         i += 1
     }
     let incoming_size = align16(incoming.stack)
@@ -397,12 +412,12 @@ fn commit_reg(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, v: i64, r
 }
 
 fn emit_args(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, fid: i64) {
-    var args = arg_start(a.darwin)
+    var args = arg_start(a.darwin, -1)
     var i = 0
     while i < m.fn_nparams[fid] {
         let v = m.fn_param_vregs[m.fn_param_vregs_start[fid] + i]
         let ty = if v < 0 { MT_I64 } else { m.vreg_ty[v] }
-        let r = arg_next(mut args, ty)
+        let r = arg_next(mut args, ty, i)
         if v >= 0 && m.vreg_def[v] >= 0 && m.in_dead[m.vreg_def[v]] == 0 {
             if r >= 0 { commit_reg(mut a, m, ra, f, v, r) }
             else {
@@ -417,20 +432,21 @@ fn emit_args(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, fid: i64) 
 
 fn emit_call(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid: i64) {
     let op = m.in_op[iid]
+    let var_start = call_var_start(m, iid)
     let tail = op == MOP_TAILCALL || op == MOP_TAILCALL_IND
     let jump = tail && arg_size(m, iid, a.darwin) <= f.incoming
     let indirect = op == MOP_CALL_IND || op == MOP_TAILCALL_IND
     // Stack arguments first. This leaves x0..x7 and v0..v7 available for
     // assembling spilled pairs without disturbing already assigned arguments.
-    let passes = if m.in_aux_len[iid] <= 4 { 1 } else { 2 }
+    let passes = if m.in_aux_len[iid] <= 4 && var_start < 0 { 1 } else { 2 }
     var pass = passes
     while pass > 0 {
-        var args = arg_start(a.darwin)
+        var args = arg_start(a.darwin, var_start)
         var i = 0
         while i < m.in_aux_len[iid] {
             let v = call_arg(m, iid, i)
             let ty = m.vreg_ty[v]
-            let r = arg_next(mut args, ty)
+            let r = arg_next(mut args, ty, i)
             if r < 0 && pass == 2 {
                 let src = source_const_direct(mut a, m, ra, f, v, 0)
                 a64_mem(mut a, true, arg_width(a.darwin, ty), src, if jump { 29 } else { 31 }, (if jump { 16 } else { 0 }) - 1 - r)
@@ -1541,7 +1557,19 @@ fn emit_instruction(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid
         } else if sub == 21 {
             emit_arm64_b64_decode_neon(mut a, m, ra, f, iid)
         } else {
-            a.error = "CPUID is an x86 instruction and cannot be emitted on AArch64"
+            // CPUID is x86-only. Report leaf 0 (no CPUID leaves) on AArch64 so
+            // ARCH_X64-guarded software fallbacks stay selected, and clear the
+            // optional 16-byte output buffer instead of leaving it uninitialized.
+            let vc = m.in_c[iid]
+            if vc >= 0 {
+                let base = source(mut a, m, ra, f, vc, 8)
+                a64_mem(mut a, true, MW_I32, 31, base, 0)
+                a64_mem(mut a, true, MW_I32, 31, base, 4)
+                a64_mem(mut a, true, MW_I32, 31, base, 8)
+                a64_mem(mut a, true, MW_I32, 31, base, 12)
+            }
+            a64_mov_imm(mut a, d, 0)
+            commit_reg(mut a, m, ra, f, dst, d)
         }
     } else { a.error = "unrecognized AArch64 MIR instruction" }
 }
@@ -1724,13 +1752,13 @@ fn emit_arm64_b64_decode_neon(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64
 
 fn find_incoming_gpr_arg(m: MirMod, fid: i64, darwin: bool, v: i64) -> i64 {
     if v < 0 { return -1 }
-    var args = arg_start(darwin)
+    var args = arg_start(darwin, -1)
     let base = m.fn_param_vregs_start[fid]
     var i = 0
     while i < m.fn_nparams[fid] {
         let pv = m.fn_param_vregs[base + i]
         let ty = if pv >= 0 { m.vreg_ty[pv] } else { MT_I64 }
-        let r = arg_next(mut args, ty)
+        let r = arg_next(mut args, ty, i)
         if pv == v && r >= 0 && !fp_reg(ty) { return r }
         i += 1
     }
