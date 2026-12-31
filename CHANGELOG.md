@@ -59,6 +59,11 @@ All notable changes to Grace are listed here. Upstream releases are tagged
 - Implemented the Apple ARM64 variadic C ABI: fixed args in x0..x7 / v0..v7,
   variadic args in 8-byte-aligned stack slots (`compiler/mir_lower.grace`,
   `compiler/arm64_isel.grace`, `tests/ffi_darwin_varargs_tests.grace`).
+- Added SHA-256 verification for all six bootstrap stage0 seeds
+  (`bootstrap/SHA256SUMS`, `bootstrap/build.sh`).
+- Added `.github/workflows/ci.yml` running platform `--verify`, quality checks
+  (`tools/ci_check.sh`: fmt/lint/strict-ffi audit/diff-fuzz) and target-side
+  execution (`tools/verify_target_run.sh`) on every push and pull request.
 
 ## 0.3.x (self-hosted native backend)
 

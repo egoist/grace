@@ -3,7 +3,8 @@
 #
 # This checks that the compiler emits well-formed ELF, Mach-O, PE, Wasm and web
 # bundles for every supported target. It does NOT execute foreign binaries;
-# running them still requires the target OS/architecture or an emulator.
+# Some targets are executed for real by verify_target_run.sh; the rest still
+# require the target OS/architecture or an emulator.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -61,4 +62,4 @@ if [ ! -x "$OUT/web-app/server" ] || [ ! -d "$OUT/web-app/public" ]; then
 fi
 echo "ok: web bundle -> server + public/"
 
-echo "==> All cross-target artifacts verified (target-side execution not tested)"
+echo "==> All cross-target artifacts verified (see verify_target_run.sh for target-side execution)"

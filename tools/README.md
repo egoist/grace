@@ -87,9 +87,10 @@ Compiles a Grace audit binary at both `-O0` and `--release` and runs 80 randomiz
 
 ## `verify_cross.sh` — Cross-target artifact verification
 
-Builds the self-hosted compiler for all six native targets plus `wasm32` and the
-`web` bundle, then checks each output with `file` for the expected ELF / Mach-O /
-PE / WebAssembly format. Target-side execution is not tested.
+Builds the self-hosted compiler for all twelve native targets plus `wasm32` and
+the `web` bundle, then checks each output with `file` for the expected ELF /
+Mach-O / PE / WebAssembly format. Target-side execution is covered by
+`verify_target_run.sh`.
 
 ```sh
 sh tools/verify_cross.sh
@@ -103,4 +104,27 @@ Starts `grace lsp` over stdio and verifies `initialize` capabilities,
 
 ```sh
 python3 tools/lsp_smoke.py
+```
+
+## `verify_target_run.sh` — Target-side execution checks
+
+Compiles a small probe program (`fn main() -> i64 { 42 }`) for each executable
+target and verifies its exit status on a real runtime: native on Apple Silicon,
+Docker (`--platform linux/amd64` and `linux/arm64`), and `xcrun simctl spawn` on
+a booted iOS Simulator. Missing runtimes are reported as `skipped`. Windows,
+Android and physical iOS arm64 still require dedicated runners.
+
+```sh
+sh tools/verify_target_run.sh
+```
+
+## `ci_check.sh` — Quality gate
+
+Runs `fmt --check` (with an explicit exemption list for upstream-unformatted
+baseline files), `lint`, `audit --strict-ffi` (excluding the trusted `std/rt_*`
+platform runtimes), and `diff_fuzz.py`. Used by `.github/workflows/ci.yml` on
+every push and pull request.
+
+```sh
+FUZZ_COUNT=200 sh tools/ci_check.sh
 ```

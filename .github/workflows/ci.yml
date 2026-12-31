@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Self-Hosted Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap and verify (includes SHA-256 seed check)
+        shell: bash
+        run: sh bootstrap/build.sh --verify
+
+  quality:
+    name: Quality Gate (fmt, lint, audit, diff-fuzz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap compiler
+        run: sh bootstrap/build.sh
+      - name: Run quality checks
+        run: sh tools/ci_check.sh
+        env:
+          FUZZ_COUNT: "200"
+
+  target-runtime:
+    name: Target Execution (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap compiler
+        run: sh bootstrap/build.sh
+      - name: Execute cross-target binaries
+        run: sh tools/verify_target_run.sh

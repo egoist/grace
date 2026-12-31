@@ -33,11 +33,35 @@ case "$(uname -m)" in
 esac
 host=$os-$arch
 seed=bootstrap/grace_stage0.$host.gz
+seed_sums=bootstrap/SHA256SUMS
 stage0=build/grace-stage0$ext
 stage1=build/grace$ext
 stage2=build/grace-stage2$ext
 mkdir -p build
 echo "==> Bootstrapping Grace for $host"
+if [ ! -f "$seed_sums" ]; then
+    echo "error: missing $seed_sums; refusing to execute unverified bootstrap seed" >&2
+    exit 1
+fi
+seed_base=$(basename "$seed")
+expected=$(awk -v name="$seed_base" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-f]/ { print $1 }' "$seed_sums")
+if [ -z "$expected" ]; then
+    echo "error: no SHA-256 checksum for $seed_base in $seed_sums" >&2
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$seed" | awk '{ print $1 }')
+elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$seed" | awk '{ print $1 }')
+else
+    echo "error: neither sha256sum nor shasum found; cannot verify bootstrap seed" >&2
+    exit 1
+fi
+if [ "$actual" != "$expected" ]; then
+    echo "error: bootstrap seed checksum mismatch for $seed_base (expected $expected, got $actual)" >&2
+    exit 1
+fi
+echo "==> Verified bootstrap seed SHA-256"
 trap 'rm -f "$stage0.new"' EXIT
 gzip -dc "$seed" > "$stage0.new"
 chmod +x "$stage0.new"
