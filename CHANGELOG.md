@@ -76,6 +76,9 @@ All notable changes to Grace are listed here. Upstream releases are tagged
 - Extended `tools/verify_target_run.sh` to execute `macos-x64` (Rosetta 2) and
   `android-arm64` (Docker), bringing real target-side execution coverage to six
   targets.
+- Fixed CTFE rewriting of `NK_CONST` initializers and demoted evaluated custom
+  tagged literals to `NK_LIT_STR`, so `const PREFIX = upper"api"` and
+  `comptime fn`-generated integer tables work at compile time.
 
 ## 0.3.x (self-hosted native backend)
 

@@ -92,6 +92,12 @@ work; exceeding it emits `ctfe_budget_exceeded`. Unknown tags emit
 literals. Host I/O, foreign calls, and mutable globals are unavailable at
 compile time.
 
+Custom handlers also work inside `const` declarations and compile-time tables:
+`const PREFIX = upper"api"` and `const ROUTE_IDS = [route_id(1), route_id(2)]`
+(where `route_id` is a `comptime fn` returning `i64`) are folded before MIR
+lowering. `const` arrays currently support integer/byte elements only; string
+tables should use a `b"...\0..."` byte blob.
+
 ## 3. Compile-Time Validated Tagged Literals (`re"..."` & `sql"..."`)
 
 Grace supports tagged string literals that are **checked statically by the compiler** before your program ever runs:

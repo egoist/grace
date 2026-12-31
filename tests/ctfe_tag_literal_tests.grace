@@ -54,6 +54,12 @@ pub comptime fn shout_tag(s: str) -> str {
     return wrap(s)
 }
 
+comptime fn route_id(n: i64) -> i64 { n * 16 }
+
+const CONST_UPPER = upper"compile time"
+const CONST_WRAP = shout"const"
+const ROUTE_IDS = [route_id(1), route_id(2), route_id(3)]
+
 test "custom tag literals are evaluated at compile time" {
     assert upper"hello grace" == "HELLO GRACE"
     assert repeat"ab" == "aabb"
@@ -61,6 +67,14 @@ test "custom tag literals are evaluated at compile time" {
     assert shout"hello" == "[HELLO!]"
     // Built-in tagged literals still work alongside custom ones.
     assert re"^grace-[0-9]+$" == "^grace-[0-9]+$"
+}
+
+test "custom comptime values feed const declarations and compile-time tables" {
+    assert CONST_UPPER == "COMPILE TIME"
+    assert CONST_WRAP == "[CONST!]"
+    assert ROUTE_IDS[0] == 16
+    assert ROUTE_IDS[1] == 32
+    assert ROUTE_IDS[2] == 48
 }
 
 test "CTFE budget exhaustion and unknown tags are diagnosed" {

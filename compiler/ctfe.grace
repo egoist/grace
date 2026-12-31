@@ -543,11 +543,15 @@ fn ctfe_rewrite_node(node: i64) {
            g_tag_literal_tag_idx.contains(tag) {
             let out = ctfe_eval_tag_literal(tag, ast_str0(node), g_n_start[node], g_n_end[node])
             ast_set_lit0(node, out)
+            g_n_kind[node] = NK_LIT_STR
+            g_n_sym1[node] = 0
         }
     }
     // Node-id fields carrying expressions, blocks or statements.
     if k == NK_TEST {
         ctfe_rewrite_node(g_n_i0[node])
+    } else if k == NK_CONST {
+        ctfe_rewrite_node(g_n_i1[node])
     } else if k == NK_FN {
         ctfe_rewrite_node(g_n_i2[node])
     } else if k == NK_BLOCK {
