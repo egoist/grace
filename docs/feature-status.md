@@ -56,7 +56,8 @@ Status values:
 | HTTP/1.1, TLS 1.3, HTTP/2, WebSocket, SSE | Implemented | `tests/tls_net_tests.grace`, `examples/https_ai_stream_and_ws.grace -- --self-test` |
 | Native desktop UI (GTK 4 / AppKit) | Limited | Linux and macOS only; Windows desktop UI is deferred (`docs/guide-native-ui.md`) |
 | Browser UI DSL and HTML SSR | Implemented | `compiler/view_dsl.grace`, `tests/view_dsl_tests.grace` |
-| Developer toolchain (`check`, `test`, `run`, `build`, `web`, `doc`, `fmt`, `lint`, `audit`, `repl`, `lsp`) | Implemented | `grace --help`, `docs/guide-testing.md`, `docs/guide-cli.md`; `grace test --filter SUBSTR` compiles only matching test blocks with isolated cache entries |
+| Developer toolchain (`check`, `test`, `run`, `build`, `web`, `doc`, `fmt`, `lint`, `audit`, `repl`, `lsp`, `pkg`) | Implemented | `grace --help`, `docs/guide-testing.md`, `docs/guide-cli.md`; `grace test --filter SUBSTR` compiles only matching test blocks with isolated cache entries |
+| Lockfile integrity (`grace.lock` v2 `sha256:` digests, `grace pkg verify`) | Implemented | `compiler/pkg.grace`: pins git revs plus SHA-256 digests of `.grace` sources for path/git dependencies; `grace pkg verify` detects tampering and `grace pkg install` refuses to re-sign modified dependencies (`tests/pkg_lock_integrity_tests.grace`). No central package registry yet |
 
 ## Platform-gated tests
 

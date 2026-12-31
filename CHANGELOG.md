@@ -69,6 +69,10 @@ All notable changes to Grace are listed here. Upstream releases are tagged
   TOCTOU redirection; `close()` releases the fd; Windows/Web retain lexical
   checks (`tests/std_dir_cap_symlink_tests.grace`).
 - `@platform(...)` now accepts comma-separated target lists.
+- Added `grace.lock` v2 content digests (`sha256:` column) and `grace pkg verify`
+  in `compiler/pkg.grace`; `grace pkg install` refuses to re-sign a lockfile
+  when a locked dependency was modified (`tests/pkg_lock_integrity_tests.grace`).
+  `pkg install` and `pkg verify` also accept an optional target directory.
 
 ## 0.3.x (self-hosted native backend)
 
