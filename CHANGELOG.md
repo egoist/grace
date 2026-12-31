@@ -73,6 +73,9 @@ All notable changes to Grace are listed here. Upstream releases are tagged
   in `compiler/pkg.grace`; `grace pkg install` refuses to re-sign a lockfile
   when a locked dependency was modified (`tests/pkg_lock_integrity_tests.grace`).
   `pkg install` and `pkg verify` also accept an optional target directory.
+- Extended `tools/verify_target_run.sh` to execute `macos-x64` (Rosetta 2) and
+  `android-arm64` (Docker), bringing real target-side execution coverage to six
+  targets.
 
 ## 0.3.x (self-hosted native backend)
 

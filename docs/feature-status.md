@@ -58,6 +58,7 @@ Status values:
 | Browser UI DSL and HTML SSR | Implemented | `compiler/view_dsl.grace`, `tests/view_dsl_tests.grace` |
 | Developer toolchain (`check`, `test`, `run`, `build`, `web`, `doc`, `fmt`, `lint`, `audit`, `repl`, `lsp`, `pkg`) | Implemented | `grace --help`, `docs/guide-testing.md`, `docs/guide-cli.md`; `grace test --filter SUBSTR` compiles only matching test blocks with isolated cache entries |
 | Lockfile integrity (`grace.lock` v2 `sha256:` digests, `grace pkg verify`) | Implemented | `compiler/pkg.grace`: pins git revs plus SHA-256 digests of `.grace` sources for path/git dependencies; `grace pkg verify` detects tampering and `grace pkg install` refuses to re-sign modified dependencies (`tests/pkg_lock_integrity_tests.grace`). No central package registry yet |
+| Target-side execution verification | Limited | `tools/verify_target_run.sh` executes probe binaries on `macos-arm64` (native), `macos-x64` (Rosetta 2), `linux-x64` / `linux-arm64` / `android-arm64` (Docker), and `ios-sim` (simctl); Windows and physical iOS arm64 require dedicated runners |
 
 ## Platform-gated tests
 

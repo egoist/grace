@@ -2,11 +2,13 @@
 # Execute Grace-built binaries on real target environments and verify exit status.
 #
 # Covers the targets that can be executed without dedicated device runners:
-#   - macos-arm64 : native execution on an Apple Silicon Mac
+#   - macos-arm64  : native execution on an Apple Silicon Mac
+#   - macos-x64    : Rosetta 2 on an Apple Silicon Mac
 #   - linux-x64 / linux-arm64 : Docker with --platform (static ELF, alpine base)
-#   - ios-sim     : xcrun simctl spawn on a booted iOS Simulator (macOS only)
+#   - android-arm64: Docker --platform linux/arm64 (static PIE ELF)
+#   - ios-sim      : xcrun simctl spawn on a booted iOS Simulator (macOS only)
 # Missing runtimes are reported as `skipped` rather than failing the script.
-# Windows, Android and physical iOS arm64 still require dedicated CI runners.
+# Windows and physical iOS arm64 still require dedicated CI runners.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -60,12 +62,14 @@ host_arch="$(uname -m)"
 if [ "$host_os" = Darwin ] && [ "$host_arch" = arm64 ]; then
     bin="$(build_target macos-arm64)"
     check_exit "macos-arm64 (native)" "$bin"
+    bin="$(build_target macos-x64)"
+    check_exit "macos-x64 (rosetta)" "$bin"
 else
-    echo "skipped: macos-arm64 (requires Apple Silicon host)"
+    echo "skipped: macos-arm64 / macos-x64 (requires Apple Silicon host)"
 fi
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    for spec in "linux-x64:linux/amd64" "linux-arm64:linux/arm64"; do
+    for spec in "linux-x64:linux/amd64" "linux-arm64:linux/arm64" "android-arm64:linux/arm64"; do
         target="${spec%%:*}"
         platform="${spec##*:}"
         bin="$(build_target "$target")"
@@ -95,4 +99,4 @@ else
     echo "skipped: ios-sim (requires macOS + Xcode simctl)"
 fi
 
-echo "==> All available target-side executions passed (windows/android/ios-arm64 not covered)"
+echo "==> All available target-side executions passed (windows/ios-arm64 not covered)"

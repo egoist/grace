@@ -109,10 +109,11 @@ python3 tools/lsp_smoke.py
 ## `verify_target_run.sh` — Target-side execution checks
 
 Compiles a small probe program (`fn main() -> i64 { 42 }`) for each executable
-target and verifies its exit status on a real runtime: native on Apple Silicon,
-Docker (`--platform linux/amd64` and `linux/arm64`), and `xcrun simctl spawn` on
-a booted iOS Simulator. Missing runtimes are reported as `skipped`. Windows,
-Android and physical iOS arm64 still require dedicated runners.
+target and verifies its exit status on a real runtime: native `macos-arm64`,
+`macos-x64` via Rosetta 2, `linux-x64` / `linux-arm64` / `android-arm64` via
+Docker `--platform`, and `ios-sim` via `xcrun simctl spawn` on a booted iOS
+Simulator. Missing runtimes are reported as `skipped`. Windows and physical iOS
+arm64 still require dedicated runners.
 
 ```sh
 sh tools/verify_target_run.sh
