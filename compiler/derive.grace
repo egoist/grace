@@ -11,6 +11,7 @@
 use std.str
 use std.collections.{HashMap, HashSet}
 use compiler.ast.*
+use compiler.ctfe.{ctfe_expand_tag_literals}
 
 // ---------------------------------------------------------------------------
 // Derive Trait Bitmasks
@@ -2624,9 +2625,12 @@ fn er_rewrite_module(mod_node: i64) {
 
 pub fn expand_derives_and_comptime(mod_node: i64) {
     // Fast-path O(1) exit: zero compile-time overhead when unused!
-    if g_ast_has_derive == 0 && g_ast_has_comptime_for == 0 { return }
+    if g_ast_has_derive == 0 && g_ast_has_comptime_for == 0 && g_ast_has_tag_literal == 0 { return }
     if mod_node < 0 { return }
     drv_init()
+
+    // 0. Evaluate user-defined `@tag_literal` handlers with bounded CTFE.
+    ctfe_expand_tag_literals(mod_node)
 
     // 1. Expand `comptime for` struct-field reflection across all existing items
     if g_ast_has_comptime_for != 0 {

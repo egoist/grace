@@ -47,7 +47,7 @@ fn print_help() {
     println("  remove <alias>           Remove a dependency from `package.grace` & `grace.lock`")
     println("  pkg <add|install|rm|ls>  Manage package dependencies")
     println("  check [file] [--target T] Parse, type/borrow/effect check & DBM verify")
-    println("  test <file>              Compile & run all `test \"...\"` blocks natively")
+    println("  test <file> [--filter S] Compile & run `test \"...\"` blocks natively (filter by name)")
     println("  run [file] [flags]       Compile & run a Grace program natively (or `--target web`)")
     println("  build [file] [flags]     Compile to native binary, web bundle, cross-target, MIR, or Wasm32")
     println("    --backend native         Use the built-in code generator (default)")
@@ -77,7 +77,7 @@ fn print_help() {
     println("    --serve [--port N]       Serve generated HTML docs locally")
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
-    println("  audit <file>             Audit effects, capabilities & extern FFI blocks")
+    println("  audit <file> [--strict-ffi] Audit effects, capabilities & extern FFI blocks")
     println("  repl                     Interactive native-compiled Grace REPL")
     println("  lsp                      Start Language Server Protocol (JSON-RPC 2.0)")
     println("  --version, -V            Print version")
@@ -155,20 +155,61 @@ fn valid_backend(name: str) -> bool {
     false
 }
 
+// Returns a human-readable skip reason when a test file declares an
+// incompatible `// @platform(os)` or `// @platform(os-arch)` directive in its
+// header, otherwise an empty string. Directives are matched only in the first
+// 4096 bytes so unrelated source text cannot trigger a skip.
+fn test_platform_skip_reason(path: str) -> str with fs.Read {
+    let src = fs.read_text(path)
+    let n = str.len(src)
+    var limit = 4096
+    if limit > n { limit = n }
+    let head = str.slice(src, 0, limit)
+    let marker = str.find(head, "@platform(")
+    if marker < 0 { return "" }
+    let rest = str.slice(head, marker + 10, limit)
+    let close = str.find(rest, ")")
+    if close < 0 { return "" }
+    let spec = str.trim(str.slice(rest, 0, close))
+    let dash = str.find(spec, "-")
+    var want_os = spec
+    var want_arch: str = ""
+    if dash >= 0 {
+        want_os = str.slice(spec, 0, dash)
+        want_arch = str.slice(spec, dash + 1, str.len(spec))
+    }
+    let host_os = sys.os()
+    let host_arch = sys.arch()
+    var arch_ok = true
+    if str.len(want_arch) > 0 {
+        arch_ok = str.eq(want_arch, host_arch) ||
+            (str.eq(want_arch, "arm64") && str.eq(host_arch, "aarch64")) ||
+            (str.eq(want_arch, "aarch64") && str.eq(host_arch, "arm64")) ||
+            (str.eq(want_arch, "x64") && str.eq(host_arch, "x86_64")) ||
+            (str.eq(want_arch, "x86_64") && str.eq(host_arch, "x64"))
+    }
+    if str.eq(want_os, host_os) && arch_ok { return "" }
+    str.concat("requires ", str.concat(spec, str.concat("; host ", str.concat(host_os, str.concat("-", host_arch)))))
+}
+
 fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
     native_clear_link_libs()
     var path: str = ""
     var backend: str = "native"
     var level = 0
     var checked = false
+    var filter: str = ""
     var i = 2
     while i < argc {
         let a = sys.arg(i)
-        if str.eq(a, "--backend") {
+        if str.eq(a, "--backend") || str.eq(a, "--filter") {
+            let opt = a
             i += 1
-            if i >= argc { io.eprintln("error: missing backend"); return 1 }
-            backend = sys.arg(i)
+            if i >= argc { io.eprintln(str.concat("error: missing value for ", opt)); return 1 }
+            if str.eq(opt, "--backend") { backend = sys.arg(i) }
+            else { filter = sys.arg(i) }
         } else if str.starts_with(a, "--backend=") { backend = str.slice(a, 10, str.len(a)) }
+        else if str.starts_with(a, "--filter=") { filter = str.slice(a, 9, str.len(a)) }
         else if str.eq(a, "--native") { backend = "native" }
         else if str.eq(a, "--release") || str.eq(a, "-O3") { level = 3 }
         else if str.eq(a, "--dev") || str.eq(a, "-O0") { level = 0 }
@@ -189,12 +230,20 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         i += 1
     }
     if !valid_backend(backend) { return 1 }
-    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [--release] [--checked-arith]"); return 1 }
+    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [--release] [--checked-arith] [--filter SUBSTR]"); return 1 }
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
     }
-    native_run(path, bp_cache_dir(), level, checked, true, StrVec.new())
+    let skip_reason = test_platform_skip_reason(path)
+    if str.len(skip_reason) > 0 {
+        println(str.concat("skipped: ", str.concat(path, str.concat(" (", str.concat(skip_reason, ")")))))
+        return 0
+    }
+    g_ast_test_filter = filter
+    let status = native_run(path, bp_cache_dir(), level, checked, true, StrVec.new())
+    g_ast_test_filter = ""
+    status
 }
 
 fn web_compile_native_server_bin(entry_path: str, opt_level: i64, checked_arith: bool) -> str with fs.Read + fs.Write {
@@ -1156,8 +1205,18 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         return cmd_lint(sys.arg(2))
     }
     if str.eq(cmd, "audit") {
-        if argc < 3 { io.eprintln("usage: grace audit <file>"); return 1 }
-        return cmd_audit(sys.arg(2))
+        var strict = false
+        var fpath: str = ""
+        var i = 2
+        while i < argc {
+            let a = sys.arg(i)
+            if str.eq(a, "--strict-ffi") { strict = true }
+            else if str.len(fpath) == 0 { fpath = a }
+            else { io.eprintln(str.concat("error: unexpected audit argument ", a)); return 1 }
+            i += 1
+        }
+        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi]"); return 1 }
+        return cmd_audit(fpath, strict)
     }
     if str.eq(cmd, "repl") { return cmd_repl() }
     if str.eq(cmd, "lsp") { return cmd_lsp() }

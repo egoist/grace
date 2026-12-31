@@ -129,7 +129,7 @@ pub fn cmd_lint(path: str) -> i64 with fs.Read {
 // ---------------------------------------------------------------------------
 // `grace audit` — Effect & Capability Security Audit
 // ---------------------------------------------------------------------------
-pub fn cmd_audit(path: str) -> i64 with fs.Read {
+pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read ", path))
         return 1
@@ -141,6 +141,7 @@ pub fn cmd_audit(path: str) -> i64 with fs.Read {
     var pure_fns: i64 = 0
     var eff_fns: i64 = 0
     var ext_blocks: i64 = 0
+    var unannotated: i64 = 0
 
     println(str.concat("Grace Capability Audit: ", path))
     let n = ast_clen(mod_node)
@@ -175,11 +176,17 @@ pub fn cmd_audit(path: str) -> i64 with fs.Read {
             }
         } else if k == NK_EXTERN {
             ext_blocks += 1
-            println(str.concat("  [FFI] extern \"", str.concat(g_n_s0.get(it), "\" block")))
+            let tier = sym_str(g_n_i3[it])
+            if str.len(tier) == 0 {
+                unannotated += 1
+                println(str.concat("  [FFI] extern \"", str.concat(g_n_s0.get(it), "\" block (unannotated; implicitly trusted: native)")))
+            } else {
+                println(str.concat("  [FFI] extern \"", str.concat(g_n_s0.get(it), str.concat("\" block (", str.concat(tier, ")")))))
+            }
         }
         i += 1
     }
-    var sum = StringBuilder.with_capacity(96)
+    var sum = StringBuilder.with_capacity(128)
     sum.push_str("summary: ")
     sum.push_i64(pure_fns)
     sum.push_str(" pure fn(s), ")
@@ -187,7 +194,16 @@ pub fn cmd_audit(path: str) -> i64 with fs.Read {
     sum.push_str(" effectful fn(s), ")
     sum.push_i64(ext_blocks)
     sum.push_str(" extern block(s)")
+    if unannotated > 0 {
+        sum.push_str(", ")
+        sum.push_i64(unannotated)
+        sum.push_str(" unannotated")
+    }
     println(sum.finish())
+    if strict_ffi && unannotated > 0 {
+        io.eprintln(str.concat("error: ", str.concat(str.from_i64(unannotated), " unannotated extern block(s); mark trusted native FFI with `extern (trusted: native)`")))
+        return 1
+    }
     0
 }
 

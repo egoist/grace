@@ -116,11 +116,19 @@ fn main() -> i64 {
 }
 ```
 
-Run `grace audit app.grace` to list external declarations and effects. A user module with an `extern` block is ineligible for `--supercompile`.
+Run `grace audit app.grace` to list external declarations and effects. Native FFI can be annotated explicitly:
+
+```grace
+extern (trusted: native) "C" {
+    fn abs(x: i32) -> i32
+}
+```
+
+Plain `extern "C"` remains valid for compatibility but is reported as `unannotated` (implicitly `trusted: native`). `grace audit app.grace --strict-ffi` exits non-zero when any unannotated `extern` block is present. A user module with an `extern` block is ineligible for `--supercompile`.
 
 ### Two-Tier FFI Isolation (Language Spec)
 
-The [Grace Architecture Spec](../spec.html) and [language specification](../grammar.html) describe proposed sandboxed WebAssembly and trusted native FFI tiers. The current `extern "C"` interface calls native code in the program’s process. It provides no sandbox isolation.
+The [Grace Architecture Spec](../spec.html) and [language specification](../grammar.html) describe proposed sandboxed WebAssembly and trusted native FFI tiers. Today only `trusted: native` is implemented: `extern "C"` calls native code in the program’s process with no sandbox isolation. Writing `extern (sandbox: wasm) "C" { ... }` is parsed but explicitly rejected with `unsupported_ffi_sandbox` rather than silently downgraded to native execution. Actual Wasm/RLBox SFI isolation remains a roadmap feature.
 
 ## 5. Standalone WebAssembly (`--target wasm32`)
 

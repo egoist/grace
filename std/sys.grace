@@ -3,6 +3,13 @@
 //! Cross-platform process execution (POSIX & Win32), parallel worker pool (`exec_parallel`),
 //! CLI argument access, environment variables, working directory, and raw stdin streaming.
 
+/// POSIX signal: interrupt.
+pub const SIGINT: i64 = 2
+/// POSIX signal: kill (cannot be caught or ignored).
+pub const SIGKILL: i64 = 9
+/// POSIX signal: termination request.
+pub const SIGTERM: i64 = 15
+
 /// Returns total command-line argument count (including program name at index 0).
 pub fn argc() -> i64 {
     __rt.sys_argc()
@@ -36,6 +43,12 @@ pub fn unset_env(name: str) -> bool {
 /// Returns the current operating system process ID.
 pub fn pid() -> i64 {
     __rt.sys_pid()
+}
+
+/// Sends POSIX signal `sig` (e.g. `sys.SIGTERM`) to process `pid`.
+/// Returns `false` on unsupported platforms (Windows/Web) or invalid `pid`.
+pub fn kill(pid: i64, sig: i64) -> bool {
+    __rt.sys_kill(pid, sig)
 }
 
 /// Returns the host CPU architecture (`"x86_64"` or `"aarch64"`).

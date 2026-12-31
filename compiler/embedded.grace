@@ -20,6 +20,7 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "bytes")       { return include_str("std/bytes.grace") }
     if str.eq(name, "str")         { return include_str("std/str.grace") }
     if str.eq(name, "collections") { return include_str("std/collections.grace") }
+    if str.eq(name, "iter")        { return include_str("std/iter.grace") }
     if str.eq(name, "sort")        { return include_str("std/sort.grace") }
     if str.eq(name, "hash")        { return include_str("std/hash.grace") }
     if str.eq(name, "crypto")      { return include_str("std/crypto.grace") }

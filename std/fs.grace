@@ -3,6 +3,8 @@
 //! All host filesystem access is statically capability-gated (`with fs.Read`, `with fs.Write`)
 //! and seamlessly mockable in tests with `with fs.memory(...)`.
 
+use std.str
+
 /// Atomically creates a private directory under the system temporary directory.
 /// Returns the path, or an empty string if creation fails. The caller owns
 /// the directory and can release it with `remove_all`.
@@ -138,4 +140,102 @@ pub fn path_ext(path: str) -> str {
 /// Joins two path segments.
 pub fn path_join(a: str, b: str) -> str {
     __rt.fs_path_join(a, b)
+}
+
+/// Acquires a non-blocking advisory file lock, creating `path` if needed.
+/// Returns a descriptor `>= 0` on success or `-1` when the lock is held or
+/// unsupported (Windows/Web). Release with `unlock_file(fd)`.
+pub fn lock_file(path: str, exclusive: bool) -> i64 with fs.Read + fs.Write {
+    __rt.fs_open_lock(path, exclusive)
+}
+
+/// Releases a file lock and closes the descriptor returned by `lock_file`.
+pub fn unlock_file(fd: i64) with fs.Write {
+    __rt.fs_unlock_lock(fd)
+}
+
+/// A filesystem capability attenuated to a single directory subtree.
+///
+/// `DirCap` rejects absolute paths, Windows drive prefixes and `..` segments
+/// before any host call. This prevents lexical path traversal; it does not
+/// resolve symlinks inside the root (OS-level `openat` enforcement is a
+/// separate future capability).
+pub struct DirCap {
+    root: str
+}
+
+/// Returns a directory-scoped capability rooted at `root`.
+pub fn dir(root: str) -> DirCap with fs.Read {
+    var abs = abs_path(root)
+    while str.len(abs) > 1 && str.ends_with(abs, "/") {
+        abs = str.slice(abs, 0, str.len(abs) - 1)
+    }
+    DirCap { root: abs }
+}
+
+impl DirCap {
+    /// Resolves `rel` inside this capability, or returns `""` if it escapes.
+    pub fn resolve(self, rel: str) -> str with fs.Read {
+        if str.len(self.root) == 0 || str.len(rel) == 0 { return "" }
+        if str.starts_with(rel, "/") || str.starts_with(rel, "\\") { return "" }
+        if str.len(rel) >= 2 && str.byte_at(rel, 1) == 58 { return "" }
+        let parts = str.split(rel, "/")
+        var i = 0
+        while i < parts.len() {
+            if str.eq(parts.get(i), "..") { return "" }
+            i += 1
+        }
+        let resolved = abs_path(path_join(self.root, rel))
+        let prefix = if str.eq(self.root, "/") { "/" } else { self.root + "/" }
+        if !str.starts_with(resolved, prefix) { return "" }
+        resolved
+    }
+
+    /// Reads a UTF-8 file relative to this capability root.
+    pub fn read_text(self, rel: str) -> str with fs.Read {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return "" }
+        read_text(p)
+    }
+
+    /// Reads raw bytes relative to this capability root.
+    pub fn read_bytes(self, rel: str) -> Bytes with fs.Read {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return Bytes.new() }
+        read_bytes(p)
+    }
+
+    /// Returns `true` if `rel` exists inside this capability root.
+    pub fn exists(self, rel: str) -> bool with fs.Read {
+        let p = self.resolve(rel)
+        str.len(p) > 0 && exists(p)
+    }
+
+    /// Writes UTF-8 `content` to `rel`; returns `false` if `rel` escapes.
+    pub fn write_text(self, rel: str, content: str) -> bool with fs.Read + fs.Write {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return false }
+        write_text(p, content)
+    }
+
+    /// Creates a directory (and missing parents) relative to this capability root.
+    pub fn mkdir(self, rel: str) -> bool with fs.Read + fs.Write {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return false }
+        mkdir_all(p)
+    }
+
+    /// Lists a directory relative to this capability root.
+    pub fn list_dir(self, rel: str) -> StrVec with fs.Read {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return StrVec.new() }
+        list_dir(p)
+    }
+
+    /// Removes a file relative to this capability root.
+    pub fn remove(self, rel: str) -> bool with fs.Read + fs.Write {
+        let p = self.resolve(rel)
+        if str.len(p) == 0 { return false }
+        remove(p)
+    }
 }

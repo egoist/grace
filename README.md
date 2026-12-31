@@ -56,9 +56,10 @@ grace test tests/stdlib_tests.grace
 grace test tests/db_tests.grace
 grace test tests/native_thread_tests.grace --release
 GRACE_TEST_BIN="$PWD/build/grace" grace test tests/day_to_day_tests.grace
+grace test tests/stdlib_tests.grace --filter "crypto"
 ```
 
-The database suite uses loopback sockets. It adds SQLite CLI interoperability checks when `sqlite3` is installed and live PostgreSQL tests when `GRACE_DB_TEST_URL` points to a test database. The day-to-day suite launches the compiler and uses Git for package tests.
+The database suite uses loopback sockets. It adds SQLite CLI interoperability checks when `sqlite3` is installed and live PostgreSQL tests when `GRACE_DB_TEST_URL` points to a test database. The day-to-day suite launches the compiler and uses Git for package tests. Tests guarded by a `// @platform(os)` or `// @platform(os-arch)` header directive are reported as `skipped` on other hosts.
 
 ## Choose an output
 
@@ -81,7 +82,8 @@ Use `grace test` on the host. For a cross-build, run the generated test executab
 | Compile-time checks | [Constants and embedded files](docs/comptime.md), [contracts and static verification](docs/verification.md) |
 | Data and tools | [Standard library](STDLIB.md), [data formats](docs/guide-data.md), [databases](docs/guide-databases.md), [CLI tools](docs/guide-cli.md) |
 | Applications | [HTTP](docs/guide-http.md), [HTML and browser UI](docs/guide-web-ui.md), [desktop UI](docs/guide-native-ui.md) |
-| Development | [Testing and API docs](docs/guide-testing.md), [builds, cache and cross-compilation](docs/guide-build.md), [grammar](GRACE.md) |
+| Development | [Testing and API docs](docs/guide-testing.md), [editor integration](docs/guide-editor.md), [builds, cache and cross-compilation](docs/guide-build.md), [grammar](GRACE.md), [changelog](CHANGELOG.md) |
+| Status | [Feature status matrix](docs/feature-status.md), [benchmark provenance](docs/guide-benchmarks.md) |
 
 ## Compiler architecture
 

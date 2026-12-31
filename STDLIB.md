@@ -32,6 +32,7 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 | `std.str` | UTF-8 validation, byte offsets, slices, search, splitting, formatting and parsing. Use `StringBuilder` for incremental text and `StrVec` for lists of strings. |
 | `std.bytes` | Search, count, compare or fill bytes. The built-in `Bytes` type also has endian-aware integer reads and writes, `copy_from` and `slice_copy`. |
 | `std.collections` | `HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque` and `BinaryHeap`. Use `Vec[T]` for indexed sequences. |
+| `std.iter` | Generic `Vec[T]` combinators that borrow their source (`ref Vec[T]`): `map`, `filter`, `fold`, `for_each`, `any`, `all`, `count`, `sum_i64` and explicit `clone_vec`. Zero-allocation lazy cursors: `iter`, `filter_lazy`, `map_lazy`, `filter_map_lazy` (`Iter[T]`, `FilterIter[T]`, `MappedIter[T, U]`, `FilteredMappedIter[T, U]`) with chaining `iter(v).filter(p).map(f)`, `has_next`, `next`, read-only `fold`/`collect`. For string vectors use `StrVec`. |
 | `std.collections_ext` | `BTreeMap`, `BTreeSet`, `LruCache`, `RingBuf`, `BloomFilter` and `DynBitSet` |
 | `std.sort` | Ascending and descending integer, float and string sorts, comparator sorting, selection, binary search and lower and upper bounds |
 | `std.mem`, `std.bits` | Alignment and padding, integer rotations, byte swaps, wrapping arithmetic, carry and borrow, variable-length integers and `BitSet` |
@@ -56,13 +57,13 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 
 | Module | Main interfaces |
 | --- | --- |
-| `std.io`, `std.fs` | Standard streams, text and binary file I/O, directory traversal, path helpers and file operations |
-| `std.sys`, `std.cli` | Arguments, environment, process execution, captured output, CLI parsing, prompts and terminal styling |
+| `std.io`, `std.fs` | Standard streams, text and binary file I/O, directory traversal, path helpers, `fs.dir(root)` directory-scoped capability (`DirCap`), and non-blocking advisory `fs.lock_file` / `fs.unlock_file` (POSIX only) |
+| `std.sys`, `std.cli` | Arguments, environment, process execution, captured output, `sys.kill(pid, sig)` with `SIGINT`/`SIGKILL`/`SIGTERM` (POSIX only), CLI parsing, prompts and terminal styling |
 | `std.log`, `std.test` | Text and JSON logging with levels, assertion helpers for strings, bytes, numbers and approximate float comparisons |
 | `std.thread` | `thread.spawn`, `Thread.join`, thread IDs, yielding, sleeping and a bounded `ThreadPool` |
 | `std.sync`, `std.sync_ext` | `AtomicI64`, `Mutex`, atomic bitwise operations, `RwLock`, `Condvar`, `Barrier`, `Once`, `Semaphore` and `Channel` |
 
-Filesystem APIs declare their capabilities. For example, a function that reads and writes a file declares `with fs.Read + fs.Write`. When using native threads, keep shared handles alive through `join()` or `pool.wait()` and synchronize concurrent mutations. Check `worker.is_valid()` after spawning and the return value of `pool.submit(...)`.
+Filesystem APIs declare their capabilities. For example, a function that reads and writes a file declares `with fs.Read + fs.Write`. `fs.dir(root)` returns a `DirCap` whose methods reject absolute paths, drive prefixes and `..` traversal; it enforces lexical path containment only (symlinks inside the root are not resolved). `fs.lock_file(path, exclusive)` returns a descriptor `>= 0` or `-1` if the non-blocking advisory lock is held or unsupported (Windows/Web); pass the descriptor to `fs.unlock_file(fd)` to release it. When using native threads, keep shared handles alive through `join()` or `pool.wait()` and synchronize concurrent mutations. Check `worker.is_valid()` after spawning and the return value of `pool.submit(...)`.
 
 ## Databases
 

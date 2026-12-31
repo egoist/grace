@@ -3171,3 +3171,27 @@ pub fn grace_time_sleep_ms(ms: i64) {
 pub fn grace_time_sleep_ns(ns: i64) {
     let _ = linux_sleep_ns(ns)
 }
+
+pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 {
+    let fd = sys_openat_str(path, O_RDWR | O_CREAT | O_CLOEXEC, MODE_FILE_DEFAULT)
+    if fd < 0 { return -1 }
+    var op = if exclusive { LOCK_EX } else { LOCK_SH }
+    op = op | LOCK_NB
+    var r = __sys.call2(SYS_FLOCK, fd, op)
+    while r == -EINTR { r = __sys.call2(SYS_FLOCK, fd, op) }
+    if r != 0 {
+        let _ = sys_close(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn grace_fs_unlock_lock(fd: i64) {
+    if fd < 0 { return }
+    let _ = __sys.call2(SYS_FLOCK, fd, LOCK_UN)
+    let _ = sys_close(fd)
+}
+
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
+    pid > 0 && __sys.call2(SYS_KILL, pid, sig) == 0
+}

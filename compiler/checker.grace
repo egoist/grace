@@ -8280,6 +8280,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let body = ast_str0(e)
         if tsym == SYM_RE { check_regex_literal(mut c, body, g_n_start[e], g_n_end[e]) }
         else if tsym == SYM_SQL { check_sql_literal(mut c, body, g_n_i0[e], g_n_start[e], g_n_end[e]) }
+        else {
+            let tname = sym_str(tsym)
+            if !g_tag_literal_tag_idx.contains(tname) {
+                diag_error("unknown_tag_literal", str.concat("no @tag_literal handler for tag ", tname), g_n_start[e], g_n_end[e], "")
+            } else if g_n_i0[e] != 0 {
+                diag_error("tag_literal_interp", "custom tagged literals do not support string interpolation", g_n_start[e], g_n_end[e], "")
+            }
+        }
         c.last_tn = 0
         return TY_STR
     }

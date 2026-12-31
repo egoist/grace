@@ -189,6 +189,9 @@ fn program_cache_path(
     key.push_u64_le(level)
     key.push(if checked { 1 } else { 0 })
     key.push(if tests { 1 } else { 0 })
+    // Test runners can be compiled with `--filter SUBSTR`; keep their cached
+    // executables separate from unfiltered and differently filtered runs.
+    if tests { key_field(mut key, g_ast_test_filter) }
     if !check_only && str.len(g_cache_link_libs) > 0 {
         key_field(mut key, g_cache_link_libs)
     }
@@ -361,6 +364,7 @@ fn fast_manifest_path(
     key.push_u64_le(level)
     key.push(if checked { 1 } else { 0 })
     key.push(if tests { 1 } else { 0 })
+    if tests { key_field(mut key, g_ast_test_filter) }
     if !check_only && str.len(g_cache_link_libs) > 0 {
         key_field(mut key, g_cache_link_libs)
     }
