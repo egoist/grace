@@ -28,7 +28,7 @@ Status values:
 
 | Feature | Status | Evidence / notes |
 |---|---|---|
-| Ownership, `ref T of(...)`, split borrows, `Arena`, `copy struct`, `must` | Implemented | `compiler/checker.grace`, `compiler/mir_own.grace`, `tests/type_soundness_tests.grace`, `docs/ownership.md` |
+| Ownership, `ref T of(...)`, split borrows, `Arena`, `copy struct`, `must` | Implemented | `compiler/checker.grace`, `compiler/mir_own.grace`, `tests/type_soundness_tests.grace`, `docs/ownership.md`; first-class `Arena` values support `Arena.new()` / `alloc` with RAII release; `std.arena.Budget` adds an explicit cumulative byte cap with `arena_budget_exceeded` trap (`tests/std_arena_budget_tests.grace`). `collect_in(mut arena)` and `of(arena)`-parameterized container types remain Proposed |
 | Explicit capabilities (`with fs.Read`, `package.grace caps`) | Implemented | `compiler/effects_lower.grace`, `compiler/pkg.grace`, `grace audit`, `tests/compiler_tests.grace` |
 | `throws` / `try` / `catch` | Implemented | `tests/compiler_tests.grace` |
 | DBM / Octagon static verifier (`requires`, `ensures`, bounds & div0 elimination) | Implemented | `docs/verification.md`; `grace check` reports proof counts; `tests/type_soundness_tests.grace` |

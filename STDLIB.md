@@ -36,6 +36,7 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 | `std.collections_ext` | `BTreeMap`, `BTreeSet`, `LruCache`, `RingBuf`, `BloomFilter` and `DynBitSet` |
 | `std.sort` | Ascending and descending integer, float and string sorts, comparator sorting, selection, binary search and lower and upper bounds |
 | `std.mem`, `std.bits` | Alignment and padding, integer rotations, byte swaps, wrapping arithmetic, carry and borrow, variable-length integers and `BitSet` |
+| `std.arena` | Explicit cumulative byte-budgeted arena capability (`arena.with_capacity(limit)`, `alloc`, `used`, `budget`), trapping with `arena_budget_exceeded` on overflow; the underlying first-class `Arena` is released by RAII at scope exit |
 | `std.math`, `std.bigint` | Integer and floating-point math, conversions, transcendental functions and arbitrary-precision `BigInt` arithmetic |
 | `std.simd`, `std.hint` | Vector operations, masks, reductions, prefetch and branch hints. Check instruction requirements on the deployment CPU. |
 | `std.hash`, `std.rand` | WyHash, CRC-32C, SipHash and FNV-1a. Seed `Rng` for repeatable sampling and shuffling. |

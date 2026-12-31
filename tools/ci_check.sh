@@ -60,6 +60,26 @@ for f in compiler/*.grace std/*.grace; do
     fi
 done
 
+echo "==> arena budget trap"
+arena_tmp="$(mktemp -d)"
+trap 'rm -rf "$arena_tmp"' EXIT
+cat > "$arena_tmp/over.grace" <<'GRACE'
+use std.arena
+fn main() {
+    var a = arena.with_capacity(16)
+    let _ = a.alloc(16)
+    let _ = a.alloc(8)
+}
+GRACE
+if arena_out="$("$GRACE" run "$arena_tmp/over.grace" 2>&1)"; then
+    echo "FAIL: arena budget overrun did not trap" >&2
+    exit 1
+fi
+case "$arena_out" in
+    *arena_budget_exceeded*) ;;
+    *) echo "FAIL: unexpected arena budget output: $arena_out" >&2; exit 1 ;;
+esac
+
 echo "==> diff_fuzz (--count $FUZZ_COUNT)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed 42 --jobs 4
 echo "==> All quality checks passed"

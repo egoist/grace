@@ -84,6 +84,9 @@ All notable changes to Grace are listed here. Upstream releases are tagged
   Grace source and splice declarations into the AST before checking. CTFE gained
   `str.find`, `str.find_from` and `str.byte_at` (`tests/ast_macro_tests.grace`,
   `docs/comptime.md`).
+- Added `std.arena.Budget`: an explicit cumulative byte budget layered on a
+  first-class RAII `Arena`, trapping with `arena_budget_exceeded` on overflow
+  (`tests/std_arena_budget_tests.grace`, `tools/ci_check.sh`).
 
 ## 0.3.x (self-hosted native backend)
 

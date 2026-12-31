@@ -13,6 +13,7 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "effects_rt")  { return include_str("std/effects_rt.grace") }
     if str.eq(name, "memfs")       { return include_str("std/memfs.grace") }
     if str.eq(name, "mem")         { return include_str("std/mem.grace") }
+    if str.eq(name, "arena")       { return include_str("std/arena.grace") }
     if str.eq(name, "hint")        { return include_str("std/hint.grace") }
     if str.eq(name, "simd")        { return include_str("std/simd.grace") }
     if str.eq(name, "math")        { return include_str("std/math.grace") }
