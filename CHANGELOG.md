@@ -87,6 +87,9 @@ All notable changes to Grace are listed here. Upstream releases are tagged
 - Added `std.arena.Budget`: an explicit cumulative byte budget layered on a
   first-class RAII `Arena`, trapping with `arena_budget_exceeded` on overflow
   (`tests/std_arena_budget_tests.grace`, `tools/ci_check.sh`).
+- Documented and added regression coverage for integer refinement types and
+  `requires`/`ensures` call-site proving (`tests/refined_types_contracts_tests.grace`,
+  `docs/feature-status.md`).
 
 ## 0.3.x (self-hosted native backend)
 
