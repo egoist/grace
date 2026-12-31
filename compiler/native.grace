@@ -22,6 +22,7 @@ use compiler.mir_lower.*
 use compiler.mir_own.*
 use compiler.mir_opt.*
 use compiler.x64_isel.*
+use compiler.elf_obj.{elf_is_static_path}
 
 use compiler.native_target.*
 use compiler.arm64_elf.*
@@ -95,13 +96,45 @@ fn native_collect_link_libs(path: str) -> StrVec with fs.Read {
     out
 }
 
-fn native_libs_cache_key(libs: StrVec) -> str {
+fn native_resolve_static_path(entry_path: str, pkg_root: str, lib: str) -> str with fs.Read {
+    if fs.is_file(lib) { return str.concat(lib, "") }
+    if !str.starts_with(lib, "/") {
+        let ep = fs.path_parent(entry_path)
+        if str.len(ep) > 0 {
+            let cand = fs.path_join(ep, lib)
+            if fs.is_file(cand) { return cand }
+        }
+        if str.len(pkg_root) > 0 {
+            let cand = fs.path_join(pkg_root, lib)
+            if fs.is_file(cand) { return cand }
+        }
+    }
+    str.concat(lib, "")
+}
+
+fn native_basename(path: str) -> str {
+    let slash = str.rfind(path, "/")
+    if slash >= 0 { return str.slice(path, slash + 1, str.len(path)) }
+    str.concat(path, "")
+}
+
+fn native_libs_cache_key(entry_path: str, libs: StrVec) -> str with fs.Read {
     if libs.len() == 0 { return "" }
+    let root = if !str.eq(entry_path, "<repl>") { pkg_find_root(fs.path_parent(entry_path)) } else { "" }
     var sb = StringBuilder.with_capacity(64)
     var i: i64 = 0
     while i < libs.len() {
         if i > 0 { sb.push_byte(44) }
-        sb.push_str(libs.get(i))
+        let lib = libs.get(i)
+        sb.push_str(lib)
+        if elf_is_static_path(lib) {
+            let resolved = native_resolve_static_path(entry_path, root, lib)
+            if fs.is_file(resolved) {
+                let raw = fs.read_bytes(resolved)
+                sb.push_byte(61)
+                sb.push_str(crypto.sha256_bytes(raw))
+            }
+        }
         i += 1
     }
     sb.finish()
@@ -152,14 +185,22 @@ pub fn native_compile(
     path: str, src: str, out: str, level: i64, checked: bool,
     tests: bool, emit_mir: bool, supercompile: bool, target: i64, triple: str,
 ) -> bool with fs.Read + fs.Write {
+    native_compile_ex(path, src, out, level, checked, tests, emit_mir, supercompile, false, target, triple)
+}
+
+pub fn native_compile_ex(
+    path: str, src: str, out: str, level: i64, checked: bool,
+    tests: bool, emit_mir: bool, supercompile: bool, emit_shared: bool, target: i64, triple: str,
+) -> bool with fs.Read + fs.Write {
     let prof = sys.has_env("GRACE_PROFILE")
     let t_start = if prof { time.now_ns() } else { 0 }
     g_native_last_server_fns = 0
     let extra_libs = native_collect_link_libs(path)
-    native_cache_set_link_libs(native_libs_cache_key(extra_libs))
+    native_cache_set_link_libs(native_libs_cache_key(path, extra_libs))
+    let cache_triple = if emit_shared { str.concat(triple, "-shared") } else { triple }
     if !emit_mir && !supercompile && !str.eq(path, "<repl>") {
         var fast_hit = NativeFastHit { srv_fns: 0 }
-        if native_cache_fast_restore(path, src, out, level, checked, tests, target, triple, mut fast_hit) {
+        if native_cache_fast_restore(path, src, out, level, checked, tests, target, cache_triple, mut fast_hit) {
             g_native_last_server_fns = fast_hit.srv_fns
             return true
         }
@@ -188,9 +229,9 @@ pub fn native_compile(
     if cold_cache && diag_error_count() == 0 {
         native_cache_prefetch_identity()
     } else if !emit_mir && !supercompile && !str.eq(path, "<repl>") && diag_error_count() == 0 {
-        cache = native_cache_path(path, level, checked, tests, target, triple)
+        cache = native_cache_path(path, level, checked, tests, target, cache_triple)
         if native_cache_restore_ex(cache, out, target != NATIVE_WEB) {
-            native_cache_fast_store(path, level, checked, tests, target, triple, cache, srv_fns)
+            native_cache_fast_store(path, level, checked, tests, target, cache_triple, cache, srv_fns)
             return true
         }
     }
@@ -291,7 +332,7 @@ pub fn native_compile(
         let ow = sowner[init]
         ow >= 0 && shards[ow].fn_entry_bb[init] >= 0
     } else { m.fn_entry_bb[init] >= 0 }
-    if !entry_ok {
+    if !emit_shared && !entry_ok {
         io.eprintln("error: native executable requires a main function")
         return false
     }
@@ -299,6 +340,48 @@ pub fn native_compile(
         io.eprintln("error: missing native runtime entry grace_rt_init")
         return false
     }
+    if emit_shared && target != NATIVE_LINUX_X64 {
+        io.eprintln("error: --emit shared currently supports linux-x64 and linux-x64-musl targets")
+        return false
+    }
+
+    // Load any static `.o` object or GNU `ar` `.a` archive inputs referenced via `-l`, `@link`, or `package.grace`
+    var static_data = Bytes.new()
+    var static_offs = Vec[i64].new()
+    var static_lens = Vec[i64].new()
+    var has_inline_static = false
+    var sl_i: i64 = 0
+    while sl_i < m.link_libs.len() {
+        let lpath = m.link_libs.get(sl_i)
+        if elf_is_static_path(lpath) {
+            if target != NATIVE_LINUX_X64 {
+                io.eprintln(str.concat("error: direct static `.o`/`.a` linking currently supports linux-x64 targets (`", str.concat(lpath, "`)")))
+                return false
+            }
+            var in_extra = false
+            var ei_chk: i64 = 0
+            while ei_chk < extra_libs.len() {
+                if str.eq(extra_libs.get(ei_chk), lpath) { in_extra = true; break }
+                ei_chk += 1
+            }
+            if !in_extra { has_inline_static = true }
+            let resolved = native_resolve_static_path(path, pkg_root_c, lpath)
+            if !fs.is_file(resolved) {
+                io.eprintln(str.concat("error: cannot read static object/archive `", str.concat(lpath, "`")))
+                return false
+            }
+            let blob = fs.read_bytes(resolved)
+            if blob.len() == 0 {
+                io.eprintln(str.concat("error: empty static object/archive `", str.concat(lpath, "`")))
+                return false
+            }
+            static_offs.push(static_data.len())
+            static_lens.push(blob.len())
+            static_data.push_bytes(blob)
+        }
+        sl_i += 1
+    }
+    let soname = if emit_shared { native_basename(out) } else { "" }
     let dir = fs.path_parent(out)
     if str.len(dir) > 0 && !fs.mkdir_all(dir) {
         io.eprintln(str.concat("error: cannot create output directory ", dir))
@@ -325,8 +408,10 @@ pub fn native_compile(
             t_ver2_0 = if prof { time.now_ns() } else { 0 }
             t_cg0 = t_ver2_0
             if target == NATIVE_LINUX_X64 {
-                ok = x64_codegen_shards_module_ex(
-                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, true, str.ends_with(triple, "-musl"), level == 0
+                ok = x64_codegen_shards_module_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, true,
+                    str.ends_with(triple, "-musl"), level == 0,
+                    emit_shared, soname, static_data, static_offs, static_lens,
                 ) > 0
             } else if target == NATIVE_MAC_ARM64 {
                 ok = macho_codegen_shards_module(m, shards, sfids, sstarts, slens, entry, init, tmp) > 0
@@ -369,7 +454,10 @@ pub fn native_compile(
         } else if target == NATIVE_LINUX_ARM64 {
             ok = arm64_elf_codegen_module_ex(m, entry, init, tmp, str.ends_with(triple, "-musl")) > 0
         } else if target == NATIVE_LINUX_X64 {
-            ok = x64_codegen_module_ex(m, entry, init, tmp, true, str.ends_with(triple, "-musl")) > 0
+            ok = x64_codegen_module_link(
+                m, entry, init, tmp, true, str.ends_with(triple, "-musl"),
+                emit_shared, soname, static_data, static_offs, static_lens,
+            ) > 0
         }
     }
     let t_cg1 = if prof { time.now_ns() } else { 0 }
@@ -387,13 +475,13 @@ pub fn native_compile(
             }
         }
     }
-    if ok && cold_cache {
+    if ok && !has_inline_static && cold_cache {
         native_cache_await_identity()
-        cache = native_cache_path(path, level, checked, tests, target, triple)
+        cache = native_cache_path(path, level, checked, tests, target, cache_triple)
     }
-    if ok && str.len(cache) > 0 {
+    if ok && !has_inline_static && str.len(cache) > 0 {
         native_cache_store(cache, tmp)
-        native_cache_fast_store(path, level, checked, tests, target, triple, cache, srv_fns)
+        native_cache_fast_store(path, level, checked, tests, target, cache_triple, cache, srv_fns)
     }
     if !ok || !fs.rename(tmp, out) {
         let _ = fs.remove(tmp)

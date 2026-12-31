@@ -49,7 +49,7 @@ fn print_help() {
     println("  bench [path] [-k STR]    Run benchmarks with warmup & median timing")
     println("  profile <file> [--alloc] Profile compilation and execution phases")
     println("  test <file> [-k STR] [--seed N] [--replay N]  Run tests with filter/replay")
-    println("  build <file> [--emit exe|wasm|component|mir]  Build native or Wasm Component")
+    println("  build <file> [--emit exe|shared|wasm|component|mir]  Build native or Wasm")
     println("  lint [--fix] <file>      Static lints with optional auto-fix")
     println("  install                  Install & lock all dependencies from `package.grace`")
     println("  remove <alias>           Remove a dependency from `package.grace` & `grace.lock`")
@@ -663,6 +663,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
     var opt_level: i64 = 0
     var emit_mir = false
     var emit_component = false
+    var emit_shared = false
     var tests = false
     var checked_arith = false
     var supercompile = false
@@ -684,13 +685,17 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
             if str.eq(ek, "mir") || str.eq(ek, "ir") { emit_mir = true }
             else if str.eq(ek, "component") { emit_component = true; raw_target = "wasm32" }
             else if str.eq(ek, "wasm") { raw_target = "wasm32" }
-            else if str.eq(ek, "exe") || str.eq(ek, "cdylib") || str.eq(ek, "staticlib") { }
+            else if str.eq(ek, "shared") || str.eq(ek, "cdylib") { emit_shared = true }
+            else if str.eq(ek, "exe") || str.eq(ek, "staticlib") { }
             else { io.eprintln(str.concat("error: unknown --emit kind `", str.concat(ek, "`"))); return 1 }
         } else if str.starts_with(a, "--emit=") {
             let ek = str.slice(a, 7, str.len(a))
             if str.eq(ek, "mir") || str.eq(ek, "ir") { emit_mir = true }
             else if str.eq(ek, "component") { emit_component = true; raw_target = "wasm32" }
             else if str.eq(ek, "wasm") { raw_target = "wasm32" }
+            else if str.eq(ek, "shared") || str.eq(ek, "cdylib") { emit_shared = true }
+            else if str.eq(ek, "exe") || str.eq(ek, "staticlib") { }
+            else { io.eprintln(str.concat("error: unknown --emit kind `", str.concat(ek, "`"))); return 1 }
         }
         else if str.eq(a, "--test-runner") || str.eq(a, "--test") { tests = true }
         else if str.eq(a, "--checked-arith") { checked_arith = true }
@@ -763,23 +768,30 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
             io.eprintln("error: no direct native backend for this target")
             return 1
         }
-        if supercompile && (emit_mir || tests) {
+        if supercompile && (emit_mir || emit_shared || tests) {
             io.eprintln("error: incompatible output or toolchain flags for native build")
             return 1
         }
+        if emit_shared && (emit_mir || tests) {
+            io.eprintln("error: --emit shared cannot be combined with --emit-mir or --test")
+            return 1
+        }
         if str.len(out_path) == 0 {
-            out_path = fs.path_stem(path)
-            if emit_mir { out_path = str.concat(out_path, ".mir") }
+            let stem = fs.path_stem(path)
+            if emit_mir { out_path = str.concat(stem, ".mir") }
+            else if emit_shared {
+                out_path = if str.starts_with(stem, "lib") { str.concat(stem, ".so") } else { str.concat("lib", str.concat(stem, ".so")) }
+            } else { out_path = stem }
         }
         let target = native_target(norm_target)
-        if !emit_mir && target_windows(target) && !str.ends_with(out_path, ".exe") {
+        if !emit_mir && !emit_shared && target_windows(target) && !str.ends_with(out_path, ".exe") {
             out_path = str.concat(out_path, ".exe")
         }
         if supercompile && (target != NATIVE_LINUX_X64 || target != native_host()) {
             io.eprintln("error: --supercompile requires a Linux x86-64 host and target")
             return 1
         }
-        if !native_compile(path, fs.read_text(path), out_path, opt_level, checked_arith, tests, emit_mir, supercompile, target, norm_target) { return 1 }
+        if !native_compile_ex(path, fs.read_text(path), out_path, opt_level, checked_arith, tests, emit_mir, supercompile, emit_shared, target, norm_target) { return 1 }
         var report = StringBuilder.with_capacity(128)
         if emit_mir { report.push_str("emitted MIR ") } else { report.push_str("built ") }
         report.push_str(out_path)

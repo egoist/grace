@@ -40,6 +40,8 @@ grace build main.grace --release --emit-mir -o app.mir
 | `--release` or `-O3` | Highest standard optimization level |
 | `--checked-arith` | Enable signed integer overflow traps |
 | `--emit-mir` or `--emit-ir` | Write the compiler's verified intermediate representation as text and stop before linking |
+| `--emit shared` or `--emit cdylib` | Emit a Linux x86-64 `ET_DYN` shared library (`.so`) exporting `@export` functions with `DT_INIT` runtime initialization |
+| `-l <lib>` or `--link-lib <lib>` | Link a shared library (`DT_NEEDED` / `LC_LOAD_DYLIB`) or, on Linux x86-64, statically link an ELF-64 `.o` object or GNU `ar` `.a` archive directly |
 | `--test-runner` | Build an executable for the source file's test blocks |
 | `--backend native` | Select the built-in backend explicitly. This is already the default. |
 
@@ -91,7 +93,7 @@ grace build main.grace --release --target android-arm64 -o build/app-android
 grace build main.grace --release --target windows-x64 -o build/app.exe
 ```
 
-Linux programs without live external calls use a static ELF image and direct system calls. A musl target by itself does not guarantee static linking. Dynamic programs can also require additional system libraries, such as GTK 4 for Linux desktop windows. The compiler accepts matching target triples such as `aarch64-unknown-linux-musl`. Arbitrary triples and arbitrary foreign-library link flags are unsupported.
+Linux programs without live external calls use a static ELF image and direct system calls. On Linux x86-64, `-l path/to/lib.a`, `-l path/to/obj.o`, `@link("...")`, and `package.grace` `libs: [...]` also directly link ELF-64 `.o` objects and GNU `ar` `.a` static archives (with selective archive member extraction and GOT/PLT relocation resolution) into either executables or `--emit shared` (`ET_DYN` `.so`) shared libraries. A musl target by itself does not guarantee static linking. Dynamic programs can also require additional system libraries, such as GTK 4 for Linux desktop windows. The compiler accepts matching target triples such as `aarch64-unknown-linux-musl`. Arbitrary triples and arbitrary foreign-library link flags are unsupported.
 
 ## Run tests on another architecture
 

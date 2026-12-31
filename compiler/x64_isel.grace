@@ -7182,14 +7182,64 @@ pub fn x64_codegen_shards_module_ex(
     musl: bool,
     fast_o0: bool
 ) -> i64 with fs.Write {
+    x64_codegen_shards_module_link(
+        m, shards, fids, starts, lens, owner, entry_fn, init_fn, out_path,
+        use_ret_as_exit, musl, fast_o0, false, "", Bytes.new(), Vec.new(), Vec.new(),
+    )
+}
+
+pub fn x64_codegen_shards_module_link(
+    m: MirMod,
+    shards: Vec[MirMod],
+    fids: Vec[i64],
+    starts: Vec[i64],
+    lens: Vec[i64],
+    owner: Vec[i64],
+    entry_fn: i64,
+    init_fn: i64,
+    out_path: str,
+    use_ret_as_exit: bool,
+    musl: bool,
+    fast_o0: bool,
+    shared: bool,
+    soname: str,
+    static_data: Bytes,
+    static_offs: Vec[i64],
+    static_lens: Vec[i64],
+) -> i64 with fs.Write {
     var inp = elf_input_new(entry_fn, init_fn)
     inp.musl = musl
+    inp.shared = shared
+    inp.soname = soname
     inp.pthread_create_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_create", -1)
     inp.pthread_join_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_join", -1)
     let t0 = if sys.has_env("GRACE_PROFILE") { time.now_ns() } else { 0 }
     x64_codegen_from_shards_into(shards, fids, starts, lens, owner, m.fn_entry_bb.len(), fast_o0, mut inp.asm)
     if str.len(inp.asm.error) != 0 { return 0 }
     let t1 = if t0 != 0 { time.now_ns() } else { 0 }
+
+    if shared || static_offs.len() > 0 {
+        var efid: i64 = 0
+        let nfns = m.fn_names.len()
+        while efid < nfns {
+            let ow = if efid < owner.len() { owner[efid] } else { -1 }
+            let ff = if ow >= 0 && ow < shards.len() { m.fn_flags[efid] | shards[ow].fn_flags[efid] } else { m.fn_flags[efid] }
+            if (ff & MF_EXPORT) != 0 && efid < inp.asm.fn_offs.len() && inp.asm.fn_offs[efid] >= 0 {
+                inp.export_names.push(m.fn_names.get(efid))
+                inp.export_fids.push(efid)
+            }
+            efid += 1
+        }
+    }
+    if static_offs.len() > 0 {
+        inp.static_data.push_bytes(static_data)
+        var si: i64 = 0
+        while si < static_offs.len() {
+            inp.static_offs.push(static_offs[si])
+            inp.static_lens.push(static_lens[si])
+            si += 1
+        }
+    }
 
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
@@ -7387,15 +7437,30 @@ pub fn x64_codegen_module_ex(
     m: MirMod, entry_fn: i64, init_fn: i64, out_path: str,
     use_ret_as_exit: bool, musl: bool,
 ) -> i64 with fs.Write {
+    x64_codegen_module_link(
+        m, entry_fn, init_fn, out_path, use_ret_as_exit, musl,
+        false, "", Bytes.new(), Vec.new(), Vec.new(),
+    )
+}
+
+pub fn x64_codegen_module_link(
+    m: MirMod, entry_fn: i64, init_fn: i64, out_path: str,
+    use_ret_as_exit: bool, musl: bool,
+    shared: bool, soname: str,
+    static_data: Bytes, static_offs: Vec[i64], static_lens: Vec[i64],
+) -> i64 with fs.Write {
     let nfns = m.fn_entry_bb.len()
     var fn_live = Bytes.zeroed(if nfns > 0 { nfns } else { 1 })
-    let eff_init = x64_compute_live_and_init(m, entry_fn, init_fn, mut fn_live)
+    let eff_init = if shared || static_offs.len() > 0 { init_fn }
+        else { x64_compute_live_and_init(m, entry_fn, init_fn, mut fn_live) }
     var inp = elf_input_new(entry_fn, eff_init)
     inp.musl = musl
+    inp.shared = shared
+    inp.soname = soname
     inp.pthread_create_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_create", -1)
     inp.pthread_join_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_join", -1)
     let t0 = if sys.has_env("GRACE_PROFILE") { time.now_ns() } else { 0 }
-    if eff_init < 0 {
+    if !shared && static_offs.len() == 0 && eff_init < 0 {
         var ra = x64_regalloc_new_worker(m)
         var fid: i64 = 0
         while fid < nfns {
@@ -7410,6 +7475,26 @@ pub fn x64_codegen_module_ex(
         if str.len(inp.asm.error) != 0 { return 0 }
     }
     let t1 = if t0 != 0 { time.now_ns() } else { 0 }
+
+    if shared || static_offs.len() > 0 {
+        var efid: i64 = 0
+        while efid < m.fn_names.len() {
+            if (m.fn_flags[efid] & MF_EXPORT) != 0 && efid < inp.asm.fn_offs.len() && inp.asm.fn_offs[efid] >= 0 {
+                inp.export_names.push(m.fn_names.get(efid))
+                inp.export_fids.push(efid)
+            }
+            efid += 1
+        }
+    }
+    if static_offs.len() > 0 {
+        inp.static_data.push_bytes(static_data)
+        var si: i64 = 0
+        while si < static_offs.len() {
+            inp.static_offs.push(static_offs[si])
+            inp.static_lens.push(static_lens[si])
+            si += 1
+        }
+    }
 
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)

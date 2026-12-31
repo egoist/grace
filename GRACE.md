@@ -1003,7 +1003,7 @@ grace pkg <add|install|remove|list|lock|verify|update|why>
 grace check [FILE] [--target TARGET]
 grace test <FILE> [-k|--filter SUBSTR] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [-l LIB]
 grace run [FILE] [--target web] [--port N] [--server] [--release|--dev] [--checked-arith] [-l LIB] [-- ARGS...]
-grace build [FILE] [--dev|--release|-O0..-O3] [--target TARGET] [--emit exe|wasm|component|mir|cdylib|staticlib]
+grace build [FILE] [--dev|--release|-O0..-O3] [--target TARGET] [--emit exe|shared|cdylib|wasm|component|mir|staticlib]
                    [--emit-mir] [--test-runner] [--supercompile] [--checked-arith] [-l LIB] [--no-ssr] [--server] [-o PATH]
 grace bench [FILE_OR_DIR] [-k SUBSTR] [-n N | --iters N]
 grace profile <FILE>
