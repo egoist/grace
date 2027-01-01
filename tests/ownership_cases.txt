@@ -4,6 +4,7 @@
 //   ok, or the error ## statements (`pb`, `mut ps` and `pw` are parameters) ## declarations (optional)
 use std.str
 use std.prelude.{Option}
+use std.collections.{Map}
 struct D { id: i64, p: i64 }
 static mut g_made: i64 = 0
 static mut g_n: i64 = 0
@@ -415,3 +416,56 @@ ok ## let c = tr_952(6)\nlet d = T_952.K(T_952.K(T_952.Lf)) ## enum T_952 { Lf, 
 ok ## var c = N_953 { d: mk(0), nx: 0 as N_953 }\nfor i in 1..200000 { c = N_953 { d: mk(i), nx: c } } ## struct N_953 { d: D, nx: N_953 }
 ok ## var h: Option[N_954] = Option.None\nfor i in 0..200000 { h = Option.Some(N_954 { a: Option.None, d: mk(i), b: h }) } ## struct N_954 { a: Option[N_954], d: D, b: Option[N_954] }
 ok ## let c = o_955(5) ## struct O_955 { a: Option[O_955], d: D, b: Option[O_955] }\n@noinline fn o_955(k: i64) -> O_955 { if k == 0 { O_955 { a: Option.None, d: mk(0), b: Option.None } } else { O_955 { a: Option.Some(o_955(k - 1)), d: mk(0), b: Option.Some(o_955(k - 1)) } } }
+error[use_after_move] ## s_1001 = [mk(1)]; let y = s_1001[0]; s_1001.clear(); rd(y) ## static mut s_1001: Vec[D] = 0
+error[use_after_move] ## s_1002 = [mk(1)]; let y = s_1002[0]; k_1002(); rd(y) ## static mut s_1002: Vec[D] = 0\n@noinline fn k_1002() { s_1002.clear() }
+error[use_after_move] ## s_1003 = [mk(1)]; let y = s_1003[0]; k2_1003(); rd(y) ## static mut s_1003: Vec[D] = 0\n@noinline fn k_1003() { s_1003.clear() }\n@noinline fn k2_1003() { k_1003() }
+error[use_after_move] ## s_1004 = [mk(1)]; h_1004(s_1004) ## static mut s_1004: Vec[D] = 0\n@noinline fn k_1004() { s_1004.clear() }\n@noinline fn h_1004(v: Vec[D]) { k_1004()\n rd(v[0]) }
+error[use_after_move] ## s_1005 = [mk(1)]; h_1005(s_1005[0]) ## static mut s_1005: Vec[D] = 0\n@noinline fn k_1005() { s_1005.clear() }\n@noinline fn h_1005(v: D) { k_1005()\n rd(v) }
+error[use_after_move] ## s_1006 = [mk(1)]; for y in s_1006 { k_1006(); rd(y) } ## static mut s_1006: Vec[D] = 0\n@noinline fn k_1006() { s_1006.clear() }
+ok ## s_1007 = [mk(1)]; s_1007 = [] ## static mut s_1007: Vec[D] = 0
+error[use_after_move] ## s_1008 = [mk(1)]; let y = s_1008; s_1008 = []; rd(y[0]) ## static mut s_1008: Vec[D] = 0
+error[use_after_move] ## s_1009 = mk(1); let y = s_1009; s_1009 = mk(2); rd(y) ## static mut s_1009: D = 0
+error[use_after_move] ## s_1010 = [mk(1)]; let y = s_1010; k_1010(); rd(y[0]) ## static mut s_1010: Vec[D] = 0\n@noinline fn k_1010() { s_1010 = [] }
+ok ## s_1011 = [mk(1)]; s_1011[0] = mk(2); s_1011.clear() ## static mut s_1011: Vec[D] = 0
+ok ## s_1012 = [mk(1), mk(2)]; eat(s_1012.pop()); s_1012.clear() ## static mut s_1012: Vec[D] = 0
+ok ## m_1013 = Map.new(); m_1013.insert("a", mk(1)); m_1013.insert("a", mk(2)); m_1013.clear() ## static mut m_1013: Map[str, D] = 0
+error[use_after_move] ## o_1014 = Option.Some(mk(1)); if o_1014 is .Some(y) { o_1014 = Option.None; rd(y) } ## static mut o_1014: Option[D] = 0
+ok ## s_1015 = [mk(1)]; s_1015 = [] ## static mut s_1015: Vec[D] = 0
+ok ## s_1016 = [mk(1)]; s_1016 = [mk(2)]; s_1016 = 0 as Vec[D] ## static mut s_1016: Vec[D] = 0
+ok ## d_1017 = mk(1); d_1017 = mk(2); d_1017 = 0 as D ## static mut d_1017: D = 0
+ok ## w_1018 = V { d: mk(1), e: mk(2) }; w_1018.d = mk(3); w_1018 = 0 as V ## static mut w_1018: V = 0
+ok ## o_1019 = Option.Some(mk(1)); o_1019 = Option.Some(mk(2)); o_1019 = Option.None ## static mut o_1019: Option[D] = 0
+ok ## let v = mk(3); d_1020 = v; d_1020 = 0 as D ## static mut d_1020: D = 0
+ok ## let v = mk(3); if acc < 0 { d_1021 = v }; d_1021 = 0 as D ## static mut d_1021: D = 0
+ok ## let v = [mk(3), mk(4)]; if acc < 0 { s_1022 = v } else { s_1022 = [mk(5)] }; s_1022 = 0 as Vec[D] ## static mut s_1022: Vec[D] = 0
+ok ## for i in 0..4 { d_1023 = mk(i) }; d_1023 = 0 as D ## static mut d_1023: D = 0
+ok ## for i in 0..4 { let t = mk(i); d_1024 = if i % 2 == 0 { t } else { mk(9) } }; d_1024 = 0 as D ## static mut d_1024: D = 0
+ok ## t_1025 = (mk(1), 2); t_1025 = (mk(2), 3); t_1025 = 0 as (D, i64) ## static mut t_1025: (D, i64) = 0
+ok ## m_1026 = Map.new(); m_1026.insert("a", mk(1)); m_1026 = Map.new(); m_1026.insert("b", mk(3)); m_1026 = Map.new() ## static mut m_1026: Map[str, D] = 0
+ok ## s_1027 = gg_1027(mk(2)); s_1027 = 0 as Vec[D] ## static mut s_1027: Vec[D] = 0\n@noinline fn gg_1027(take d: D) -> Vec[D] { [d] }
+ok ## o_1029 = Option.Some(mk(1)); o_1029 = Option.Some(mk(2)); o_1029 = Option.None ## static mut o_1029: Option[D] = 0
+ok ## t_1030 = (mk(1), 2); t_1030 = (mk(2), 3); t_1030 = 0 as (D, i64) ## static mut t_1030: (D, i64) = 0
+ok ## t_1031 = (mk(1), [mk(3)]); t_1031 = (mk(2), []); t_1031 = 0 as (D, Vec[D]) ## static mut t_1031: (D, Vec[D]) = 0
+ok ## o_1032 = Option.Some(mk(1)); if o_1032 is .Some(y) { rd(y) }; o_1032 = Option.None ## static mut o_1032: Option[D] = 0
+ok ## e_1033 = E_1033.N(E_1033.L, mk(1)); e_1033 = E_1033.N(E_1033.N(E_1033.L, mk(3)), mk(2)); e_1033 = E_1033.L ## enum E_1033 { L, N(E_1033, D) }\nstatic mut e_1033: E_1033 = 0
+ok ## let v = mk(3); d_1034 = v; rd(v); d_1034 = 0 as D ## static mut d_1034: D = 0
+ok ## let v = [mk(3)]; s_1035 = v; rd(v[0]); s_1035 = [] ## static mut s_1035: Vec[D] = 0
+error[use_after_move] ## let v = [mk(3)]; s_1036 = v; s_1036 = []; rd(v[0]) ## static mut s_1036: Vec[D] = 0
+error[use_after_move] ## let v = [mk(3)]; s_1037 = v; k_1037(); rd(v[0]) ## static mut s_1037: Vec[D] = 0\n@noinline fn k_1037() { s_1037 = [] }
+error[cannot_move_borrowed] ## let v = [mk(3)]; s_1038 = v; eatv_1038(v) ## static mut s_1038: Vec[D] = 0\n@noinline fn eatv_1038(take v: Vec[D]) { }
+ok ## let v = [mk(3)]; s_1039 = v; let w = V { d: mk(1), e: mk(2) }; if acc < 0 { s_1039 = [] }; s_1039 = [] ## static mut s_1039: Vec[D] = 0
+ok ## k_1040(mk(2)); d_1040 = 0 as D ## static mut d_1040: D = 0\n@noinline fn k_1040(take v: D) { d_1040 = v }
+ok ## s_1041 = [mk(1)]; let w = Q_1041 { v: s_1041 }; rd(w.v[0]); s_1041 = [] ## static mut s_1041: Vec[D] = 0\nstruct Q_1041 { v: Vec[D] }
+error[use_after_move] ## s_1042 = [mk(1)]; let w = Q_1042 { v: s_1042 }; s_1042 = []; rd(w.v[0]) ## static mut s_1042: Vec[D] = 0\nstruct Q_1042 { v: Vec[D] }
+error[cannot_move_borrowed] ## s_1043 = [mk(1)]; let o = Option.Some(s_1043); s_1043 = [] ## static mut s_1043: Vec[D] = 0
+error[use_after_move] ## s_1044 = [mk(1)]; let o = fst_1044(s_1044); s_1044 = []; rd(o) ## static mut s_1044: Vec[D] = 0\n@noinline fn fst_1044(v: Vec[D]) -> D of(v) { v[0] }
+error[use_after_move] ## s_1045 = [mk(1)]; let o = fst_1045(s_1045); k_1045(); rd(o) ## static mut s_1045: Vec[D] = 0\n@noinline fn fst_1045(v: Vec[D]) -> D of(v) { v[0] }\n@noinline fn k_1045() { s_1045 = [] }
+error[borrowed_value_escape] ## s_1046 = [mk(1)]; rd(get_1046()) ## static mut s_1046: Vec[D] = 0\n@noinline fn get_1046() -> D { s_1046[0] }
+error[borrow_conflict] ## s_1047 = [mk(1)]; let &e = s_1047; s_1047 = []; rd(e[0]) ## static mut s_1047: Vec[D] = 0
+error[use_after_move] ## s_1048 = [mk(1)]; let &e = s_1048[0]; k_1048(); rd(e) ## static mut s_1048: Vec[D] = 0\n@noinline fn k_1048() { s_1048 = [] }
+ok ## s_1049 = [mk(1)]; let g2 = || s_1049[0].id; s_1049 = [mk(2)]; acc += g2(); s_1049 = [] ## static mut s_1049: Vec[D] = 0
+ok ## let ts = [(mk(1), 2)]; for (a, b) in ts { rd(a) }
+ok ## let ts = [(mk(1), 2), (mk(3), 4)]; for take (a, b) in ts { eat(a) }
+ok ## let ts = [((mk(1), mk(2)), 2)]; for ((a, c), b) in ts { rd(a); rd(c) }
+error[cannot_move_borrowed] ## let ts = [(mk(1), 2)]; for (a, b) in ts { eat(a) }
+error[expected_pattern] ## let ts = [(1, 2)]; for .Some(x) in ts { }

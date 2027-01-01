@@ -8,7 +8,24 @@ use std.rt_calendar.{grace_time_format_iso8601, grace_time_format_http_date}
 use std.str
 use std.fs
 use std.sys
+use std.term
 use std.time
+
+test "term.is_tty_fd distinguishes a pseudoterminal from a wrapped descriptor" {
+    var master = File.open("/dev/ptmx")
+    if master.fd >= 0 {
+        assert term.is_tty_fd(master.fd)
+        assert !term.is_tty_fd(master.fd + 4294967296)
+        master.close()
+    }
+}
+
+test "term.is_tty_fd rejects a non-terminal device" {
+    var file = File.open("/dev/null")
+    assert file.fd >= 0
+    assert !term.is_tty_fd(file.fd)
+    file.close()
+}
 
 test "standard modules resolve the native runtime entry points" {
     assert sys.argc() == grace_sys_argc()

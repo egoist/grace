@@ -3112,7 +3112,7 @@ fn parse_for_expr(mut p: ParseCtx) -> i64 {
     let st = p_start(p)
     p_expect(mut p, TK_FOR, "`for`")
     let is_take = p_eat(mut p, TK_TAKE)
-    let pat = parse_pattern(mut p)
+    var pat = parse_pattern(mut p)
     var vsym: i64 = SYM_UNDERSCORE
     if g_n_kind[pat] == NK_PAT_IDENT { vsym = g_n_sym0[pat] }
     var pat2: i64 = -1
@@ -3126,7 +3126,23 @@ fn parse_for_expr(mut p: ParseCtx) -> i64 {
     p.no_struct = 1
     let iter = parse_expr(mut p)
     p.no_struct = saved
-    let body = parse_block(mut p)
+    var body = parse_block(mut p)
+    if pat2 < 0 && g_n_kind[pat] == NK_PAT_TUPLE {
+        // `for (a, b) in v { .. }` is `for it in v { let (a, b) = it; .. }`
+        let it = p_intern_str(mut p, "__item")
+        let en: i64 = g_n_end[pat]
+        let init = p_new_sym(mut p, NK_PATH, g_n_start[pat], en, 0, 0, 0, 0, it, it)
+        let bind = p_new_sym(mut p, NK_STMT_LET, g_n_start[pat], en, -1, init, 0, pat, 0, 0)
+        let mark = p.kid_stk.len()
+        p.kid_stk.push(bind)
+        let inner = p_new_sym(mut p, NK_BLOCK, g_n_start[body], g_n_end[body], body, 0, 0, 0, 0, 0)
+        p_commit_kids(mut p, inner, mark)
+        pat = p_new_sym(mut p, NK_PAT_IDENT, g_n_start[pat], en, 0, 0, 0, 0, it, 0)
+        vsym = it
+        body = inner
+    } else if g_n_kind[pat] != NK_PAT_IDENT && g_n_kind[pat] != NK_PAT_WILD {
+        p_diag_error(mut p, "expected_pattern", "`for` takes a name or a tuple of names", g_n_start[pat], g_n_end[pat], "match on the item inside the loop")
+    }
     let fid = p_new_sym(mut p, NK_FOR, st, p_prev_end(p), iter, body, pat, pat2, vsym, vsym2)
     if is_take { p.for_take_nodes.push(fid) }
     fid

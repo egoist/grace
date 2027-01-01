@@ -7,6 +7,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 ### Changed
 - **Storing a value moves it:** a struct field, tuple, array literal, `push` or assignment now takes its value over like an enum payload does, and using the name afterwards is `error[use_after_move]`. Use `.clone()` to keep both.
 - **Names of parts end with the part:** reading an element, field, loop item or pattern payload after its container was changed is an error instead of a read of freed memory.
+- **Element types:** a `Vec[i64]` is no longer accepted as a `Vec[str]`, nor in tuples, fields, arguments and results. `grace check` reports it, and calls of methods that a struct or enum does not have (`undefined_method`).
 - **New errors:** `mixed_ownership`, `cannot_replace_borrowed`, `not_iterable`, and `dangling_ref_escape` for blocks whose value borrows from a local of the block.
 
 ### Added
@@ -14,6 +15,10 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 
 ### Fixed
 - **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
+- **Statics:** assigning to a `static mut` drops its old value, and using a part of one after it may have been replaced is an error.
+- **Loops:** `for (a, b) in pairs` binds the names. It parsed before, but they were undefined.
+- **Plain structs and tuples** that functions return are freed when only the caller has them.
+- **Maps:** text that a `for_each` closure stores is copied, as the map frees its own, and `with_get_mut` may assign a literal.
 - **References and patterns:** `let &e = v` no longer stops `v` from being dropped, and `let (a, b) = t; f(take a)` no longer drops the value twice.
 - **Destructors:** elements of `Vec`s, tuples, generic structs, temporaries, replaced values, captures of local closures and the fields of structs with their own `__drop` are dropped exactly once, on every path.
 - **Text:** `str` variables free what they replace, and text built by a function is freed by its caller.

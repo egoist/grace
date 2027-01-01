@@ -575,7 +575,7 @@ fn rp_classify_mem(s: str) -> i64 {
     if str.eq(s, "store_i64") { return RPI_STORE }
     if str.eq(s, "eq_val") || str.eq(s, "hash_val") { return RPI_EQ }
     // `drop_*` run destructors, which `g_rp_implicit` accounts for
-    if rp_has_prefix(s, ["store_", "drop_", "mem", "stack_alloc", "str_from_ptr", "dup_if_str", "foreign_", "prefetch", "closure_size"]) { return 0 }
+    if rp_has_prefix(s, ["store_", "drop_", "mem", "stack_alloc", "str_from_ptr", "dup_if_str", "own_if_str", "foreign_", "prefetch", "closure_size"]) { return 0 }
     2
 }
 
@@ -1302,10 +1302,10 @@ fn rp_f_store(mut c: RpCtx, sym: i64, val: i64) {
 // ---------------------------------------------------------------------------
 pub const RW_ELEM: i64 = -1
 // Kinds of change, as masks
-const RW_SET: i64 = 1 // a new value
+pub const RW_SET: i64 = 1 // a new value
 const RW_PUT: i64 = 2 // a new value for an element
-const RW_DROP: i64 = 4 // elements go
-const RW_ADD: i64 = 8 // elements are added, which may move the others
+pub const RW_DROP: i64 = 4 // elements go
+pub const RW_ADD: i64 = 8 // elements are added, which may move the others
 pub const RW_ALL: i64 = 15
 pub const RW_VIEW: i64 = 11 // what a name for an element without anything to free does not survive
 

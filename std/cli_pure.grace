@@ -646,8 +646,8 @@ impl PureCli {
 // 3. Environment-Aware Terminal Capabilities & Interactive Prompts
 // ===========================================================================
 
-/// Returns `true` if stdout appears to be attached to a capable terminal
-/// (checks `TERM` and Windows terminal environment variables via `std.sys.env`).
+/// Estimates terminal capabilities from environment variables only.
+/// For actual descriptor checks, use `std.term.is_tty_fd(fd)`.
 pub fn is_tty() -> bool {
     let term = sys.env("TERM")
     if str.len(term) > 0 && !str.eq(term, "dumb") {

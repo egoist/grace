@@ -732,6 +732,7 @@ Computed automatically from fields (cannot be hand-implemented, except via trust
 - **Giving a value away:** storing a value that owns memory moves it, as `take v` does: an enum constructor (`B.Full(v)`), struct literal, tuple, array literal, `push(v)`, field or element assignment, and an argument for a `take` parameter. `let w = v` is a second name for the value `v` owns. Borrowed parameters, container elements, second names, statics and values inside a map cannot be moved (`cannot_move_borrowed`).
 - **Names of parts:** a name for an element, a field, a loop item, a pattern payload or an `of(...)` result may not be used once its container was changed, or a call could have changed it (`use_after_move`). `let old = x.f; x.f = new` and a pattern name whose matched variable is assigned take the old value over.
 - **Structs that borrow:** a struct literal given a borrowed parameter borrows that field and owns the rest. It may be returned as `of(param)`. The borrowed field cannot be assigned (`cannot_replace_borrowed`), every returned struct has to borrow the same fields, and it cannot be stored where it would be owned (`mixed_ownership`).
+- **Statics:** the same rules hold for parts of a `static mut`, across every function that is called in between. Assigning to one drops its old value.
 - **Blocks:** the value of a block may not borrow from a local of that block (`dangling_ref_escape`).
 - **No silent copy-on-mutate:** `let r = rows[i]` has type `ref Row`. Writing `r.n = 5` is a compile error (`cannot_mutate_ref`).
 

@@ -1587,6 +1587,11 @@ pub fn grace_str_dup(s: i64) -> i64 {
     rt_str_dup_n_clean(s, rt_str_len(s))
 }
 
+/// `s` itself when it was allocated, else a copy.
+pub fn grace_str_own(s: i64) -> i64 {
+    if rt_is_alloc(s) { s } else { grace_str_dup(s) }
+}
+
 pub fn grace_str_len(s: i64) -> i64 {
     rt_str_len(s)
 }

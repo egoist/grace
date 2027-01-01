@@ -70,6 +70,28 @@ impl JsonDoc {
     pub fn obj_get_bool(self, obj_idx: i64, key: str) -> bool
     /// Returns unescaped string value for `key` inside object at `obj_idx` (or `""`).
     pub fn obj_get_str(self, obj_idx: i64, key: str) -> str
+    /// Returns a human-readable syntax error message, or `""` if valid.
+    pub fn error_msg(self) -> str
+    /// Returns the 0-based byte offset where parsing failed, or `-1` if valid.
+    pub fn error_offset(self) -> i64
+    /// Returns all top-level object keys in document order (or empty `StrVec`).
+    pub fn keys(self) -> StrVec
+    /// Returns `true` if dot/index path (e.g. `"users.0.name"`) exists.
+    pub fn has_path(self, path: str) -> bool
+    /// Resolves dot/index path as an `f64`, or `0.0`.
+    pub fn get_path_f64(self, path: str) -> f64
+    /// Resolves dot/index path as a `bool`.
+    pub fn get_path_bool(self, path: str) -> bool
+    /// Returns number of children of the object or array at `path` (or `0`).
+    pub fn path_len(self, path: str) -> i64
+    /// Returns JSON kind tag at `path` (`0=null..6=object`, or `-1` if missing).
+    pub fn path_kind(self, path: str) -> i64
+    /// Returns all object keys at `path` in document order (or root keys if `path == ""`).
+    pub fn path_keys(self, path: str) -> StrVec
+    /// Serializes this parsed document back into compact RFC 8259 JSON.
+    pub fn to_json(self) -> str
+    /// Serializes this parsed document into pretty-printed RFC 8259 JSON with `indent` spaces per level.
+    pub fn to_pretty(self, indent: i64) -> str
 }
 
 /// Streaming RFC 8259 JSON serializer with automatic string escaping (RAII-freed at scope exit).

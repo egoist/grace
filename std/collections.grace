@@ -461,6 +461,7 @@ impl[K, V] Map[K, V] {
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         var vs = (vp + idx * 8) as __MapValSlot[V]
         f(mut vs.val)
+        vs.val = __mem.own_if_str(vs.val)
         true
     }
 
@@ -1004,6 +1005,7 @@ impl[K, V] IndexMap[K, V] {
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         var vs = (vp + ei * 8) as __MapValSlot[V]
         f(mut vs.val)
+        vs.val = __mem.own_if_str(vs.val)
         true
     }
 

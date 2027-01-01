@@ -3813,9 +3813,11 @@ const TCSETSW_IOCTL: i64    = 0x5403
 const TIOCGWINSZ_IOCTL: i64 = 0x5413
 
 pub fn grace_term_is_tty(fd: i64) -> i64 {
-    if fd < 0 { return 0 }
-    var buf = Bytes.zeroed(64)
-    if __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, bytes_data(buf)) == 0 { 1 } else { 0 }
+    if fd < 0 || fd > 2147483647 { return 0 }
+    let buf = __mem.stack_alloc(64)
+    var r = __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, buf)
+    while r == -EINTR { r = __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, buf) }
+    if r == 0 { 1 } else { 0 }
 }
 
 fn term_env_if_allowed(name: str) -> str {

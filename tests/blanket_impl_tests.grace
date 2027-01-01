@@ -51,5 +51,5 @@ test "bounded blanket impl is not applied when bound is missing" {
     argv.push("run")
     argv.push(f)
     assert sys.exec_capture(argv) != 0
-    assert sys.last_stderr().contains("unresolved method")
+    assert sys.last_stderr().contains("`Rock` has no method `fmt`")
 }

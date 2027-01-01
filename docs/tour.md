@@ -134,7 +134,7 @@ An element type that owns memory needs a `clone` for that, which `@derive(Clone)
 
 ## 3. Control Flow, Loops & `match`
 
-`if` is an expression. `for` iterates over half-open ranges (`0..n`), inclusive ranges (`0..=n`), or directly over `Vec`, `StrVec`, `Bytes`, `str`, and array literals. `match` supports integers, strings, ranges (`300..=399`), OR patterns (`200 | 201`), and `is` checks:
+`if` is an expression. `for` iterates over half-open ranges (`0..n`), inclusive ranges (`0..=n`), or directly over `Vec`, `StrVec`, `Bytes`, `str`, and array literals. `for (a, b) in pairs` takes tuples apart. `match` supports integers, strings, ranges (`300..=399`), OR patterns (`200 | 201`), and `is` checks:
 
 ```grace
 use std.str

@@ -422,3 +422,19 @@ error[type_mismatch] ## no_index_struct ## let p = P { name: "a", n: 1 }; let x 
 error[type_mismatch] ## no_index_by_float ## let v = [1, 2]; let x = v[1.5]
 error[type_mismatch] ## no_index_by_str ## let v: Vec[i64] = [1, 2]; let x = v["a"]
 error[int_literal_overflow] ## no_range ## let w: Vec[u8] = [300]
+error[type_mismatch] ## no_let_int_str ## let v = [1]; let x: Vec[str] = v
+error[type_mismatch] ## no_let_str_int ## var v = Vec.new(); v.push("a"); let x: Vec[i64] = v
+error[type_mismatch] ## no_assign_int_str ## let v: Vec[i64] = [1]; var x: Vec[str] = []; x = v
+error[type_mismatch] ## no_arg_int_str ## let v: Vec[i64] = [1]; f(v) ## fn f(v: Vec[str]) {}
+error[type_mismatch] ## no_call_result ## let x: Vec[str] = f() ## fn f() -> Vec[i64] { [1] }
+error[type_mismatch] ## no_field_call ## let x = W { v: f() } ## fn f() -> Vec[i64] { [1] }\nstruct W { v: Vec[str] }
+error[type_mismatch] ## no_payload_call ## let o = E1.A(f()) ## fn f() -> Vec[i64] { [1] }\nenum E1 { A(Vec[str]), B }
+error[type_mismatch] ## no_ret_str ## let x = f() ## fn f() -> Vec[i64] { let v: Vec[str] = []; v }
+error[type_mismatch] ## no_ret_str2 ## let x = f(1) ## fn f(n: i64) -> Vec[i64] { let v: Vec[str] = []; if n > 0 { return v }; [1] }
+error[type_mismatch] ## no_nested_struct ## let v: Vec[Vec[i64]] = [[1]]; let x: Vec[Vec[P]] = v
+error[type_mismatch] ## no_struct_int ## let v: Vec[P] = []; let x: Vec[i64] = v
+error[type_mismatch] ## no_push_vec ## var w: Vec[Vec[i64]] = []; let v: Vec[str] = ["a"]; w.push(v)
+error[type_mismatch] ## no_branch ## let x: Vec[str] = if 1 > 0 { f() } else { [] } ## fn f() -> Vec[i64] { [1] }
+error[type_mismatch] ## no_tuple_lit ## let t = ([1], 2); let q: (Vec[str], i64) = t
+error[type_mismatch] ## no_tuple_typed ## let t: (Vec[i64], i64) = ([1], 2); let q: (Vec[str], i64) = t
+error[type_mismatch] ## no_tuple_deep ## let t = ([1, 2], ("a", [1.5])); f(t) ## fn f(t: (Vec[i64], (str, Vec[i64]))) {}

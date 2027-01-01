@@ -22,7 +22,7 @@ pub struct JsonDoc
 
 Parsed flat-tape RFC 8259 JSON document (RAII-freed at scope exit).
 
-### `JsonBuilder` · [L79](https://github.com/egoist/grace/blob/master/std/json.grace#L79)
+### `JsonBuilder` · [L101](https://github.com/egoist/grace/blob/master/std/json.grace#L101)
 
 ```grace
 pub struct JsonBuilder
@@ -35,7 +35,7 @@ U+FFFD in place of each invalid byte. `kv_raw` and `push_raw` write their input 
 
 ## Functions
 
-### `validate` · [L125](https://github.com/egoist/grace/blob/master/std/json.grace#L125)
+### `validate` · [L147](https://github.com/egoist/grace/blob/master/std/json.grace#L147)
 
 ```grace
 pub fn validate(s: str) -> bool
@@ -43,7 +43,7 @@ pub fn validate(s: str) -> bool
 
 Validates strict RFC 8259 JSON syntax, including that `s` is UTF-8, without allocating a DOM.
 
-### `parse` · [L130](https://github.com/egoist/grace/blob/master/std/json.grace#L130)
+### `parse` · [L152](https://github.com/egoist/grace/blob/master/std/json.grace#L152)
 
 ```grace
 pub fn parse(s: str) -> JsonDoc
@@ -51,7 +51,7 @@ pub fn parse(s: str) -> JsonDoc
 
 Parses `s` into a flat-tape `JsonDoc` handle (RAII-freed on scope exit).
 
-### `minify` · [L135](https://github.com/egoist/grace/blob/master/std/json.grace#L135)
+### `minify` · [L157](https://github.com/egoist/grace/blob/master/std/json.grace#L157)
 
 ```grace
 pub fn minify(s: str) -> str
@@ -59,7 +59,7 @@ pub fn minify(s: str) -> str
 
 Minifies valid JSON `s` by stripping insignificant whitespace.
 
-### `stringify_i64_vec` · [L140](https://github.com/egoist/grace/blob/master/std/json.grace#L140)
+### `stringify_i64_vec` · [L162](https://github.com/egoist/grace/blob/master/std/json.grace#L162)
 
 ```grace
 pub fn stringify_i64_vec(v: Vec[i64]) -> str
@@ -67,7 +67,7 @@ pub fn stringify_i64_vec(v: Vec[i64]) -> str
 
 Serializes a `Vec[i64]` directly into compact JSON `[a,b,c]`.
 
-### `builder` · [L145](https://github.com/egoist/grace/blob/master/std/json.grace#L145)
+### `builder` · [L167](https://github.com/egoist/grace/blob/master/std/json.grace#L167)
 
 ```grace
 pub fn builder() -> JsonBuilder
@@ -75,7 +75,7 @@ pub fn builder() -> JsonBuilder
 
 Creates a new RFC 8259 streaming `JsonBuilder` (RAII-freed on scope exit).
 
-### `write_f64` · [L203](https://github.com/egoist/grace/blob/master/std/json.grace#L203)
+### `write_f64` · [L225](https://github.com/egoist/grace/blob/master/std/json.grace#L225)
 
 ```grace
 pub fn write_f64(mut sb: StringBuilder, value: f64)
@@ -326,7 +326,95 @@ pub fn obj_get_str(self, obj_idx: i64, key: str) -> str
 
 Returns unescaped string value for `key` inside object at `obj_idx` (or `""`).
 
-### `JsonBuilder.new` · [L83](https://github.com/egoist/grace/blob/master/std/json.grace#L83)
+### `JsonDoc.error_msg` · [L74](https://github.com/egoist/grace/blob/master/std/json.grace#L74)
+
+```grace
+pub fn error_msg(self) -> str
+```
+
+Returns a human-readable syntax error message, or `""` if valid.
+
+### `JsonDoc.error_offset` · [L76](https://github.com/egoist/grace/blob/master/std/json.grace#L76)
+
+```grace
+pub fn error_offset(self) -> i64
+```
+
+Returns the 0-based byte offset where parsing failed, or `-1` if valid.
+
+### `JsonDoc.keys` · [L78](https://github.com/egoist/grace/blob/master/std/json.grace#L78)
+
+```grace
+pub fn keys(self) -> StrVec
+```
+
+Returns all top-level object keys in document order (or empty `StrVec`).
+
+### `JsonDoc.has_path` · [L80](https://github.com/egoist/grace/blob/master/std/json.grace#L80)
+
+```grace
+pub fn has_path(self, path: str) -> bool
+```
+
+Returns `true` if dot/index path (e.g. `"users.0.name"`) exists.
+
+### `JsonDoc.get_path_f64` · [L82](https://github.com/egoist/grace/blob/master/std/json.grace#L82)
+
+```grace
+pub fn get_path_f64(self, path: str) -> f64
+```
+
+Resolves dot/index path as an `f64`, or `0.0`.
+
+### `JsonDoc.get_path_bool` · [L84](https://github.com/egoist/grace/blob/master/std/json.grace#L84)
+
+```grace
+pub fn get_path_bool(self, path: str) -> bool
+```
+
+Resolves dot/index path as a `bool`.
+
+### `JsonDoc.path_len` · [L86](https://github.com/egoist/grace/blob/master/std/json.grace#L86)
+
+```grace
+pub fn path_len(self, path: str) -> i64
+```
+
+Returns number of children of the object or array at `path` (or `0`).
+
+### `JsonDoc.path_kind` · [L88](https://github.com/egoist/grace/blob/master/std/json.grace#L88)
+
+```grace
+pub fn path_kind(self, path: str) -> i64
+```
+
+Returns JSON kind tag at `path` (`0=null..6=object`, or `-1` if missing).
+
+### `JsonDoc.path_keys` · [L90](https://github.com/egoist/grace/blob/master/std/json.grace#L90)
+
+```grace
+pub fn path_keys(self, path: str) -> StrVec
+```
+
+Returns all object keys at `path` in document order (or root keys if `path == ""`).
+
+### `JsonDoc.to_json` · [L92](https://github.com/egoist/grace/blob/master/std/json.grace#L92)
+
+```grace
+pub fn to_json(self) -> str
+```
+
+Serializes this parsed document back into compact RFC 8259 JSON.
+
+### `JsonDoc.to_pretty` · [L94](https://github.com/egoist/grace/blob/master/std/json.grace#L94)
+
+```grace
+pub fn to_pretty(self, indent: i64) -> str
+```
+
+Serializes this parsed document into pretty-printed RFC 8259 JSON with `indent` spaces per level.
+
+### `JsonBuilder.new` · [L105](https://github.com/egoist/grace/blob/master/std/json.grace#L105)
 
 ```grace
 pub fn new() -> JsonBuilder
@@ -334,7 +422,7 @@ pub fn new() -> JsonBuilder
 
 Creates a new empty `JsonBuilder`.
 
-### `JsonBuilder.with_capacity` · [L85](https://github.com/egoist/grace/blob/master/std/json.grace#L85)
+### `JsonBuilder.with_capacity` · [L107](https://github.com/egoist/grace/blob/master/std/json.grace#L107)
 
 ```grace
 pub fn with_capacity(cap: i64) -> JsonBuilder
@@ -342,7 +430,7 @@ pub fn with_capacity(cap: i64) -> JsonBuilder
 
 Creates a `JsonBuilder` pre-allocated with `cap` bytes.
 
-### `JsonBuilder.begin_obj` · [L87](https://github.com/egoist/grace/blob/master/std/json.grace#L87)
+### `JsonBuilder.begin_obj` · [L109](https://github.com/egoist/grace/blob/master/std/json.grace#L109)
 
 ```grace
 pub fn begin_obj(mut self)
@@ -350,7 +438,7 @@ pub fn begin_obj(mut self)
 
 Opens a JSON object `{`.
 
-### `JsonBuilder.end_obj` · [L89](https://github.com/egoist/grace/blob/master/std/json.grace#L89)
+### `JsonBuilder.end_obj` · [L111](https://github.com/egoist/grace/blob/master/std/json.grace#L111)
 
 ```grace
 pub fn end_obj(mut self)
@@ -358,7 +446,7 @@ pub fn end_obj(mut self)
 
 Closes the current JSON object `}`.
 
-### `JsonBuilder.begin_arr` · [L91](https://github.com/egoist/grace/blob/master/std/json.grace#L91)
+### `JsonBuilder.begin_arr` · [L113](https://github.com/egoist/grace/blob/master/std/json.grace#L113)
 
 ```grace
 pub fn begin_arr(mut self)
@@ -366,7 +454,7 @@ pub fn begin_arr(mut self)
 
 Opens a JSON array `[`.
 
-### `JsonBuilder.end_arr` · [L93](https://github.com/egoist/grace/blob/master/std/json.grace#L93)
+### `JsonBuilder.end_arr` · [L115](https://github.com/egoist/grace/blob/master/std/json.grace#L115)
 
 ```grace
 pub fn end_arr(mut self)
@@ -374,7 +462,7 @@ pub fn end_arr(mut self)
 
 Closes the current JSON array `]`.
 
-### `JsonBuilder.key` · [L95](https://github.com/egoist/grace/blob/master/std/json.grace#L95)
+### `JsonBuilder.key` · [L117](https://github.com/egoist/grace/blob/master/std/json.grace#L117)
 
 ```grace
 pub fn key(mut self, k: str)
@@ -382,7 +470,7 @@ pub fn key(mut self, k: str)
 
 Writes an object key `"k":` before a nested value (`begin_obj` / `begin_arr`).
 
-### `JsonBuilder.kv_str` · [L97](https://github.com/egoist/grace/blob/master/std/json.grace#L97)
+### `JsonBuilder.kv_str` · [L119](https://github.com/egoist/grace/blob/master/std/json.grace#L119)
 
 ```grace
 pub fn kv_str(mut self, k: str, v: str)
@@ -390,7 +478,7 @@ pub fn kv_str(mut self, k: str, v: str)
 
 Writes `"k":"v"` (escaping `v` per RFC 8259).
 
-### `JsonBuilder.kv_i64` · [L99](https://github.com/egoist/grace/blob/master/std/json.grace#L99)
+### `JsonBuilder.kv_i64` · [L121](https://github.com/egoist/grace/blob/master/std/json.grace#L121)
 
 ```grace
 pub fn kv_i64(mut self, k: str, v: i64)
@@ -398,7 +486,7 @@ pub fn kv_i64(mut self, k: str, v: i64)
 
 Writes `"k":v` for integer `v`.
 
-### `JsonBuilder.kv_f64` · [L101](https://github.com/egoist/grace/blob/master/std/json.grace#L101)
+### `JsonBuilder.kv_f64` · [L123](https://github.com/egoist/grace/blob/master/std/json.grace#L123)
 
 ```grace
 pub fn kv_f64(mut self, k: str, v: f64)
@@ -406,7 +494,7 @@ pub fn kv_f64(mut self, k: str, v: f64)
 
 Writes `"k":v` for floating-point `v`.
 
-### `JsonBuilder.kv_bool` · [L103](https://github.com/egoist/grace/blob/master/std/json.grace#L103)
+### `JsonBuilder.kv_bool` · [L125](https://github.com/egoist/grace/blob/master/std/json.grace#L125)
 
 ```grace
 pub fn kv_bool(mut self, k: str, v: bool)
@@ -414,7 +502,7 @@ pub fn kv_bool(mut self, k: str, v: bool)
 
 Writes `"k":true|false`.
 
-### `JsonBuilder.kv_null` · [L105](https://github.com/egoist/grace/blob/master/std/json.grace#L105)
+### `JsonBuilder.kv_null` · [L127](https://github.com/egoist/grace/blob/master/std/json.grace#L127)
 
 ```grace
 pub fn kv_null(mut self, k: str)
@@ -422,7 +510,7 @@ pub fn kv_null(mut self, k: str)
 
 Writes `"k":null`.
 
-### `JsonBuilder.kv_raw` · [L107](https://github.com/egoist/grace/blob/master/std/json.grace#L107)
+### `JsonBuilder.kv_raw` · [L129](https://github.com/egoist/grace/blob/master/std/json.grace#L129)
 
 ```grace
 pub fn kv_raw(mut self, k: str, raw_json: str)
@@ -430,7 +518,7 @@ pub fn kv_raw(mut self, k: str, raw_json: str)
 
 Writes `"k":<raw_json>` verbatim without escaping.
 
-### `JsonBuilder.push_str` · [L109](https://github.com/egoist/grace/blob/master/std/json.grace#L109)
+### `JsonBuilder.push_str` · [L131](https://github.com/egoist/grace/blob/master/std/json.grace#L131)
 
 ```grace
 pub fn push_str(mut self, v: str)
@@ -438,7 +526,7 @@ pub fn push_str(mut self, v: str)
 
 Appends an escaped string value to the current JSON array.
 
-### `JsonBuilder.push_i64` · [L111](https://github.com/egoist/grace/blob/master/std/json.grace#L111)
+### `JsonBuilder.push_i64` · [L133](https://github.com/egoist/grace/blob/master/std/json.grace#L133)
 
 ```grace
 pub fn push_i64(mut self, v: i64)
@@ -446,7 +534,7 @@ pub fn push_i64(mut self, v: i64)
 
 Appends an integer value to the current JSON array.
 
-### `JsonBuilder.push_f64` · [L113](https://github.com/egoist/grace/blob/master/std/json.grace#L113)
+### `JsonBuilder.push_f64` · [L135](https://github.com/egoist/grace/blob/master/std/json.grace#L135)
 
 ```grace
 pub fn push_f64(mut self, v: f64)
@@ -454,7 +542,7 @@ pub fn push_f64(mut self, v: f64)
 
 Appends a floating-point value to the current JSON array.
 
-### `JsonBuilder.push_bool` · [L115](https://github.com/egoist/grace/blob/master/std/json.grace#L115)
+### `JsonBuilder.push_bool` · [L137](https://github.com/egoist/grace/blob/master/std/json.grace#L137)
 
 ```grace
 pub fn push_bool(mut self, v: bool)
@@ -462,7 +550,7 @@ pub fn push_bool(mut self, v: bool)
 
 Appends a boolean value to the current JSON array.
 
-### `JsonBuilder.push_null` · [L117](https://github.com/egoist/grace/blob/master/std/json.grace#L117)
+### `JsonBuilder.push_null` · [L139](https://github.com/egoist/grace/blob/master/std/json.grace#L139)
 
 ```grace
 pub fn push_null(mut self)
@@ -470,7 +558,7 @@ pub fn push_null(mut self)
 
 Appends `null` to the current JSON array.
 
-### `JsonBuilder.push_raw` · [L119](https://github.com/egoist/grace/blob/master/std/json.grace#L119)
+### `JsonBuilder.push_raw` · [L141](https://github.com/egoist/grace/blob/master/std/json.grace#L141)
 
 ```grace
 pub fn push_raw(mut self, raw_json: str)
@@ -478,7 +566,7 @@ pub fn push_raw(mut self, raw_json: str)
 
 Appends `<raw_json>` verbatim to the current JSON array.
 
-### `JsonBuilder.finish` · [L121](https://github.com/egoist/grace/blob/master/std/json.grace#L121)
+### `JsonBuilder.finish` · [L143](https://github.com/egoist/grace/blob/master/std/json.grace#L143)
 
 ```grace
 pub fn finish(self) -> str

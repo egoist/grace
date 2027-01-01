@@ -1146,6 +1146,12 @@ pub fn grace_calloc(count: i64, size: i64) -> i64 {
     p
 }
 
+/// Whether `ptr` was returned by `grace_alloc` and is still in use.
+pub fn rt_is_alloc(ptr: i64) -> bool {
+    let magic = if ptr == 0 { 0 } else { __mem.load_i64(ptr, -16) }
+    magic == ALLOC_MAGIC_SLAB || magic == ALLOC_MAGIC_MED || magic == ALLOC_MAGIC_MMAP
+}
+
 /// Releases a block previously returned by `grace_alloc`, `grace_calloc`, or `grace_realloc`.
 pub fn grace_free(ptr: i64) {
     if ptr == 0 { return }
@@ -1505,6 +1511,14 @@ fn rt_arena_alloc(tls: i64, a: i64, bytes: i64) -> i64 {
 /// Allocates an 8-byte aligned block in arena `a`.
 pub fn grace_arena_alloc(a: i64, bytes: i64) -> i64 {
     rt_arena_alloc(__cpu.thread_ptr(), a, bytes)
+}
+
+/// Frees a struct of `bytes` bytes that `grace_alloc_struct_slow` or its inline version just made. Inside an arena
+/// only the last one can be taken back.
+pub fn grace_free_struct(p: i64, bytes: i64) {
+    let tls = __cpu.thread_ptr()
+    if __mem.load_i64(tls, RT_ARENA_TOP) == 0 { grace_free(p); return }
+    if __mem.load_i64(tls, RT_ARENA_CUR) == p + bytes { __mem.store_i64(tls, RT_ARENA_CUR, p) }
 }
 
 /// Slow path for the compiler's inline bump pointer allocation.

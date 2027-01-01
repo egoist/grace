@@ -42,6 +42,7 @@ impl Cli {
 }
 
 /// Returns `true` if stdout is attached to an interactive terminal (TTY).
+/// To check stdin instead, use `std.term.is_tty_fd(0)`.
 pub fn is_tty() -> bool {
     __rt.cli_term_is_tty()
 }

@@ -2193,7 +2193,7 @@ pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
 }
 
 pub fn grace_term_is_tty(fd: i64) -> i64 {
-    if fd < 0 { return 0 }
+    if fd < 0 || fd > 2147483647 { return 0 }
     if c_int(isatty(fd)) != 0 { 1 } else { 0 }
 }
 

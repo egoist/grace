@@ -179,6 +179,23 @@ fn main() -> i64 {
 }
 ```
 
+The same goes for a `static mut`. A function that holds a part of one may not call anything that replaces it, and a function may not replace what it was given a part of:
+
+```grace
+static mut g_rows: Vec[Vec[i64]] = 0
+
+fn reset() { g_rows = [] }
+
+// Compile error: `error[use_after_move]`: `x` may be gone: `reset` replaces `g_rows`
+fn stale_static() -> i64 {
+    let x = g_rows[0]
+    reset()
+    x.len()
+}
+```
+
+Assigning to a static drops what it had.
+
 A block may not end with something that borrows from one of its own locals (`error[dangling_ref_escape]`), just as a function may not return it.
 
 ### Structs That Borrow
@@ -213,6 +230,12 @@ The compiler has to know what to drop, so:
 ### Closures
 
 A closure that is only called by the function that made it, or handed to functions that only call it, lives on the stack; what it captured is dropped with the locals of that function. A closure that is returned, or stored in a field or a container, keeps what it captured for the rest of the program.
+
+A closure may be called with text that its caller frees later, as `Map.for_each` does, so it keeps a copy of any text that it stores.
+
+### Plain Structs and Tuples
+
+A struct or tuple without anything to drop (numbers, `bool`, `str`) has no owner and may be stored in many places. What a function returns is freed when only its caller has it: `let p = make()`, `make().x`, `v.push(make())`, `p = p.step()`. One that is kept somewhere, or sits in a field of another plain struct, stays until the program or its arena ends.
 
 ### Text
 

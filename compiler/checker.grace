@@ -106,6 +106,12 @@ const PROV_STATIC_REF: i64  = 1000004
 const REQ_VIOLATED: i64 = -1
 const REQ_UNKNOWN: i64  = 0
 const REQ_PROVED: i64   = 1
+static mut g_stat_use: Vec[i64] = 0 // where the source names a `static mut` that owns something: module and offset, static
+static mut g_stat_sw: Vec[i64] = 0 // `out_sw`, `out_sc` and `out_sg` of all workers
+static mut g_stat_sc: Vec[i64] = 0
+static mut g_stat_sg: Vec[i64] = 0
+static mut g_lit_full: HashMap = 0 // tuple or array literal -> type node with numbers and text as well, which `g_lit_ty` leaves out
+static mut g_prim_ty: Vec[i64] = 0 // TY_* -> a type node for it, or -1
 static mut g_chk_mod_std_str: i64 = -2
 
 // How a value is handed over: to an enum, a `Vec` or another name (0), by `take` (1), or to a name
@@ -613,6 +619,8 @@ struct ChkCtx {
     loc_borrow: Vec[i64],
     loc_decl_end: Vec[i64],
     loc_last_use: Vec[i64],
+    loc_lu_from: Vec[i64], // the last answer of `chk_used_after`, or -1: for uses after this offset
+    loc_lu: Vec[i64], // ... the last one, or 0
     loc_const: Vec[i64],
     loc_ty: Vec[i64],
     loc_tname: Vec[i64],
@@ -634,10 +642,19 @@ struct ChkCtx {
     vw_of: Vec[i64], // ... one that it may be, see `g_chk_ev`
     loc_pat: Vec[i64], // for a name from a pattern: that pattern
     loc_body: Vec[i64], // ... and the block it is for, or -1
+    loc_stat: Vec[i64], // the statics that it may have or name a part of: bit i for local i
     loc_own_for: Vec[i64], // the `for` whose item this is, or -1: an element of `loc_own_e`
     loc_own_e: Vec[i64], // place expression an alias was read from
     hole_loc: Vec[i64],
     loc_ty_node: Vec[i64], // the type a local is declared with, or -1
+    val_ty: HashMap, // expression -> type node of its value, when that has type arguments
+    val_el: HashMap, // ... or, for a vector without one, TY_* of its elements and 8 times their TNODE_*
+    loc_full: HashMap, // id of a local without a type -> type node of the literal it was given, see `g_lit_full`
+    stat_seen: i64, // 1 once a local of this function names a part of one of them
+    stat_n: i64, // how many of the first locals stand for a `static mut`, see `chk_push_statics`
+    out_sw: Vec[i64], // writes to a static: function (or -1 for a closure as well), static, place, RW_*
+    out_sc: Vec[i64], // calls: function, and the one it calls or -1
+    out_sg: Vec[i64], // uses of names for parts of statics after a call, see `chk_report_static_gone`
     cl_ty: HashMap, // closure -> type node of what it returns
     lit_at: HashMap, // array literal -> where its elements start in `lit_el`
     lit_el: Vec[i64], // type, tnode, tuple and integer kind of each element
@@ -825,6 +842,8 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         loc_borrow: Vec[i64].with_capacity(64),
         loc_decl_end: Vec[i64].with_capacity(64),
         loc_last_use: Vec[i64].with_capacity(64),
+        loc_lu_from: Vec[i64].with_capacity(64),
+        loc_lu: Vec[i64].with_capacity(64),
         loc_const: Vec[i64].with_capacity(64),
         loc_ty: Vec[i64].with_capacity(64),
         loc_tname: Vec[i64].with_capacity(64),
@@ -846,10 +865,19 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         loc_pat: Vec[i64].with_capacity(64),
         loc_body: Vec[i64].with_capacity(64),
         loc_own_for: Vec[i64].with_capacity(64),
+        loc_stat: Vec[i64].with_capacity(64),
         loc_own_e: Vec[i64].with_capacity(64),
         loc_own_uid: Vec[i64].with_capacity(64),
         hole_loc: Vec[i64].new(),
         loc_ty_node: Vec[i64].with_capacity(64),
+        val_ty: HashMap.new(),
+        val_el: HashMap.new(),
+        loc_full: HashMap.new(),
+        stat_seen: 0,
+        stat_n: 0,
+        out_sw: Vec[i64].new(),
+        out_sc: Vec[i64].new(),
+        out_sg: Vec[i64].new(),
         cl_ty: HashMap.new(),
         lit_at: HashMap.new(),
         lit_el: Vec[i64].new(),
@@ -1058,6 +1086,7 @@ fn c_intern_local(mut c: ChkCtx, s: str) -> i64 {
 
 @inline
 fn c_sym_str(c: ChkCtx, id: i64) -> str {
+    if id < 0 { return sym_str(g_n_sym0[-1 - id]) }
     if id >= C_EXTRA_SYM_BIT { return c.extra_syms.get(id & (C_EXTRA_SYM_BIT - 1)) }
     sym_str(id)
 }
@@ -1159,6 +1188,8 @@ fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i6
     c.loc_borrow.push(0)
     c.loc_decl_end.push(0)
     c.loc_last_use.push(0)
+    c.loc_lu_from.push(-1)
+    c.loc_lu.push(0)
     c.loc_const.push(cval)
     c.loc_ty.push(ty)
     c.loc_tname.push(tname)
@@ -1177,6 +1208,7 @@ fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i6
     c.loc_own.push(0)
     c.loc_own_e.push(-1)
     c.loc_own_for.push(-1)
+    c.loc_stat.push(0)
     c.loc_pat.push(-1)
     c.loc_body.push(-1)
     c.loc_own_uid.push(0)
@@ -1349,6 +1381,8 @@ fn loc_truncate(mut c: ChkCtx, mark: i64) {
     c.loc_borrow.set_len(mark)
     c.loc_decl_end.set_len(mark)
     c.loc_last_use.set_len(mark)
+    c.loc_lu_from.set_len(mark)
+    c.loc_lu.set_len(mark)
     c.loc_const.set_len(mark)
     c.loc_ty.set_len(mark)
     c.loc_tname.set_len(mark)
@@ -1367,6 +1401,7 @@ fn loc_truncate(mut c: ChkCtx, mark: i64) {
     c.loc_own.set_len(mark)
     c.loc_own_e.set_len(mark)
     c.loc_own_for.set_len(mark)
+    c.loc_stat.set_len(mark)
     c.loc_pat.set_len(mark)
     c.loc_body.set_len(mark)
     c.loc_own_uid.set_len(mark)
@@ -3618,7 +3653,7 @@ fn chk_stored(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, tup: i64) {
         chk_cannot_move(mut c, "cannot move an element out of a container by indexing it", g_n_start[e], g_n_end[e], "use `.pop()` or `.remove(i)` to take it out, or clone it")
         return
     }
-    let idx = loc_find_sym(mut c, root_place_sym(e))
+    let idx = chk_root_loc(mut c, e)
     if idx < 0 { return }
     let fl: i64 = c.loc_flags[idx]
     if (fl & (LF_REF | LF_BORROWED | LF_ALIAS)) != 0 || ((fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0) || c.last_is_ref_val != 0 {
@@ -3784,7 +3819,7 @@ fn chk_kept(mut c: ChkCtx, e: i64, tnode: i64) {
     c.out_cl.push(e)
     c.out_cl.push(CL_KEPT)
     if g_n_kind[e] == NK_CALL || g_n_kind[e] == NK_METHOD_CALL { return }
-    let idx = loc_find_sym(mut c, root_place_sym(e))
+    let idx = chk_root_loc(mut c, e)
     chk_ev_local(mut c, if g_n_kind[e] == NK_PATH { EV_ESC } else { EV_PART }, idx, if c.cur_fn_ret_has_prov != 0 { c.cur_fn_node } else { 0 })
     let own: i64 = if idx >= 0 { c.loc_own_e[idx] } else { -1 }
     if own >= 0 && g_n_kind[e] == NK_PATH && g_n_kind[own] == NK_FIELD_ACCESS { chk_part(mut c, PART_AT, own); c.out_kept.push(own); return }
@@ -3828,6 +3863,7 @@ fn chk_returned(mut c: ChkCtx, e: i64, ty: i64) {
 }
 
 fn chk_set_owner(mut c: ChkCtx, i: i64, owner: i64) {
+    if owner > 0 && owner <= c.stat_n { c.stat_seen = 1 }
     c.loc_own[i] = owner
     c.loc_own_uid[i] = if owner > 0 { c.loc_uid[owner - 1] } else { 0 }
 }
@@ -3899,6 +3935,310 @@ fn chk_mark_sharers(mut c: ChkCtx, idx: i64, parts: bool, key: str) {
     }
 }
 
+// A `static mut` that owns something is like a local of every function that names it, for what goes on in that
+// function: one of the first locals, without a name that `loc_find_sym` finds, stands for it.
+
+// Finds where the program names such statics
+fn chk_find_statics() {
+    g_stat_use = Vec[i64].new()
+    g_stat_sw = Vec[i64].new()
+    g_stat_sc = Vec[i64].new()
+    g_stat_sg = Vec[i64].new()
+    var names = Bytes.zeroed(sym_count() + 1)
+    var some = false
+    var c = chk_ctx_new(0)
+    for i in 0..g_n_kind.len() {
+        if g_n_kind[i] != NK_STATIC || g_n_i2[i] == 0 || g_n_i0[i] < 0 || g_n_mod[i] < 0 || g_mod_is_rt[g_n_mod[i]] != 0 { continue }
+        if chk_type_node_owns(mut c, g_n_i0[i]) { names[g_n_sym0[i]] = 1; some = true }
+    }
+    if !some { return }
+    for i in 0..g_n_kind.len() {
+        let k: i64 = g_n_kind[i]
+        if (k != NK_PATH && k != NK_FIELD_ACCESS) || names[g_n_sym0[i]] == 0 { continue }
+        var m: i64 = g_n_mod[i]
+        if k == NK_FIELD_ACCESS {
+            let b: i64 = g_n_i0[i]
+            if b < 0 || g_n_kind[b] != NK_PATH { continue }
+            m = mod_resolve_alias_sym(m, g_n_sym0[b])
+        }
+        let d = if m >= 0 { if k == NK_PATH { mod_resolve_local_pure(m, g_n_sym0[i]).nid } else { mod_resolve_member_pure(m, g_n_sym0[i]).nid } } else { -1 }
+        if d >= 0 && g_n_kind[d] == NK_STATIC && g_n_i2[d] != 0 && g_mod_is_rt[g_n_mod[d]] == 0 && chk_type_node_owns(mut c, g_n_i0[d]) {
+            g_stat_use.push((g_n_mod[i] << 32) | g_n_start[i])
+            g_stat_use.push(d)
+        }
+    }
+    sort_pairs(mut g_stat_use)
+}
+
+// Sorts pairs by their first value, by merging
+fn sort_pairs(mut v: Vec[i64]) {
+    let n = v.len() / 2
+    var sorted = true
+    for i in 1..n { if v[i * 2] < v[i * 2 - 2] { sorted = false; break } }
+    if sorted { return }
+    var w: i64 = 1
+    while w < n {
+        var old = Vec[i64].with_capacity(v.len())
+        for x in v { old.push(x) }
+        var lo: i64 = 0
+        while lo < n {
+            let mid = if lo + w < n { lo + w } else { n }
+            let hi = if mid + w < n { mid + w } else { n }
+            var a = lo
+            var b = mid
+            for at in lo..hi {
+                let left = b >= hi || (a < mid && old[a * 2] <= old[b * 2])
+                let i = if left { a } else { b }
+                if left { a += 1 } else { b += 1 }
+                v[at * 2] = old[i * 2]
+                v[at * 2 + 1] = old[i * 2 + 1]
+            }
+            lo = hi
+        }
+        w *= 2
+    }
+}
+
+// Makes the first locals those that stand for the statics named in function or test `f`
+fn chk_push_statics(mut c: ChkCtx, f: i64) {
+    c.stat_n = 0
+    c.stat_seen = 0
+    let n = if g_mod_is_rt[c.cur_mod] == 0 { g_stat_use.len() / 2 } else { 0 }
+    if n == 0 || c.loc_flags.len() != 0 { return }
+    let from = (c.cur_mod << 32) | g_n_start[f]
+    let to = (c.cur_mod << 32) | g_n_end[f]
+    var lo = chk_stat_use_at(from)
+    while lo < n && g_stat_use[lo * 2] < to {
+        let d: i64 = g_stat_use[lo * 2 + 1]
+        lo += 1
+        var seen = false
+        for j in 0..c.stat_n { if c.loc_sym[j] == -1 - d { seen = true } }
+        if seen { continue }
+        let ty: i64 = g_n_i0[d]
+        loc_push_full(mut c, 0, LF_PARAM, 0, 0, chk_ty_from_type_node(mut c, ty), chk_tname_from_type_node(mut c, ty), chk_tnode_from_type_node(mut c, ty), chk_tup_from_type_node(mut c, ty), ITY_NONE, -1)
+        c.loc_sym[c.stat_n] = -1 - d
+        c.loc_ty_node[c.stat_n] = ty
+        c.stat_n += 1
+    }
+}
+
+// The static that `e` is or is in, or -1
+fn chk_root_static(mut c: ChkCtx, e: i64) -> i64 {
+    var b = e
+    while b >= 0 && ((g_n_kind[b] == NK_FIELD_ACCESS && !(g_n_kind[g_n_i0[b]] == NK_PATH && loc_find_sym(mut c, g_n_sym0[g_n_i0[b]]) < 0 && mod_resolve_alias_sym(c.cur_mod, g_n_sym0[g_n_i0[b]]) >= 0)) || g_n_kind[b] == NK_INDEX || (g_n_kind[b] == NK_UNARY && (g_n_i0[b] == UOP_MUT || g_n_i0[b] == UOP_TAKE))) {
+        b = if g_n_kind[b] == NK_UNARY { g_n_i1[b] } else { g_n_i0[b] }
+    }
+    if b < 0 { return -1 }
+    let d = if g_n_kind[b] == NK_PATH { if loc_find_sym(mut c, g_n_sym0[b]) >= 0 { -1 } else { mod_resolve_local_pure(c.cur_mod, g_n_sym0[b]).nid } }
+        else if g_n_kind[b] == NK_FIELD_ACCESS { mod_resolve_member_pure(mod_resolve_alias_sym(c.cur_mod, g_n_sym0[g_n_i0[b]]), g_n_sym0[b]).nid } else { -1 }
+    if d >= 0 && g_n_kind[d] == NK_STATIC { d } else { -1 }
+}
+
+// The local at the root of `e`, or the one that stands for the static there
+fn chk_root_loc(mut c: ChkCtx, e: i64) -> i64 {
+    let idx = loc_find_sym(mut c, root_place_sym(e))
+    if idx >= 0 || c.stat_n == 0 { return idx }
+    let d = chk_root_static(mut c, e)
+    if d >= 0 { for j in 0..c.stat_n { if c.loc_sym[j] == -1 - d { return j } } }
+    -1
+}
+
+// Whether the function goes on to use local `j` after offset `from`
+fn chk_used_after(mut c: ChkCtx, j: i64, from: i64) -> bool {
+    if c.loc_lu_from[j] < 0 || from < c.loc_lu_from[j] {
+        c.loc_lu_from[j] = from
+        c.loc_lu[j] = find_last_use_after(c.cur_fn_body, c.loc_sym[j], from)
+    }
+    c.loc_lu[j] > from
+}
+
+// Local `idx` was given `e`, which borrows from a static: notes from which
+fn chk_from_statics(mut c: ChkCtx, idx: i64, e: i64) {
+    if c.stat_n == 0 || e < 0 || c.stat_n > 62 { return }
+    let p: i64 = c.loc_prov[idx]
+    if !prov_has(mut c, p, PROV_STATIC_OWN) && !prov_has(mut c, p, PROV_STATIC_REF) { return }
+    if (c.loc_flags[idx] & LF_REF) == 0 && (c.loc_ty[idx] == TY_ANY || c.loc_ty[idx] == TY_INT || c.loc_ty[idx] == TY_STR || c.loc_ty[idx] == TY_BOOL || c.loc_ty[idx] == TY_FLOAT || c.loc_ty[idx] == TY_FN) { return }
+    var mask: i64 = c.loc_stat[idx]
+    let to = (c.cur_mod << 32) | g_n_end[e]
+    var i = chk_stat_use_at((c.cur_mod << 32) | g_n_start[e])
+    while i * 2 < g_stat_use.len() && g_stat_use[i * 2] < to {
+        for j in 0..c.stat_n { if c.loc_sym[j] == -1 - g_stat_use[i * 2 + 1] { mask = mask | (1 << j) } }
+        i += 1
+    }
+    for j in c.stat_n..c.loc_flags.len() { if c.loc_stat[j] != 0 && j != idx && c.loc_sym[j] > 0 && find_last_use_after(e, c.loc_sym[j], 0) > 0 { mask = mask | c.loc_stat[j] } }
+    c.loc_stat[idx] = mask
+    if mask != 0 { c.stat_seen = 1 }
+}
+
+// The first entry of `g_stat_use` that is not before `from`
+fn chk_stat_use_at(from: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = g_stat_use.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g_stat_use[mid * 2] < from { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Static `at` was changed here, or may have been by `call`: what borrows from it is gone
+fn chk_static_parts(mut c: ChkCtx, at: i64, place: i64, kind: i64, call: i64) {
+    for j in c.stat_n..c.loc_flags.len() {
+        if c.loc_stat[j] == 0 || (at >= 0 && (c.loc_stat[j] & (1 << at)) == 0) || (c.loc_flags[j] & LF_MOVED) != 0 || (kind == RW_ADD && (c.loc_flags[j] & LF_REF) == 0) { continue }
+        let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+        if !chk_used_after(mut c, j, if again { chk_loop_from(c, g_n_start[place]) } else { g_n_end[place] }) { continue }
+        if call >= 0 { chk_mark_stale(mut c, j, call, ST_STATIC, -1, -1); continue }
+        c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+        if again { c.mv_log.push(c.loc_uid[j]); c.mv_log.push(g_n_start[place]); c.mv_log.push(g_n_end[place]) }
+    }
+}
+
+// `place`, when that is in a static, is written to
+fn chk_static_write(mut c: ChkCtx, place: i64, kind: i64) {
+    let j = if c.stat_n > 0 { chk_root_loc(mut c, place) } else { -1 }
+    if j < 0 || j >= c.stat_n { return }
+    if c.stat_seen != 0 { chk_static_parts(mut c, j, place, kind, -1) }
+    c.out_sw.push(c.cur_fn_node)
+    c.out_sw.push(-1 - c.loc_sym[j])
+    c.out_sw.push(place)
+    c.out_sw.push(kind)
+    if c.closure_loc_base > 0 { c.out_sw.push(-1); c.out_sw.push(-1 - c.loc_sym[j]); c.out_sw.push(place); c.out_sw.push(kind) }
+}
+
+// The function that `call` runs, -1 when nobody knows, or -2 for one that cannot touch a static of the program
+fn chk_static_callee(call: i64) -> i64 {
+    for i in 0..ast_clen(call) { let a: i64 = g_n_i0[ast_child(call, i)]; if g_rp_a[call] <= 0 && a >= 0 && g_n_kind[a] == NK_CLOSURE { return -1 } }
+    if g_rp_a[call] > 0 { let f = g_rp_a[call] - 1; return if g_n_kind[f] != NK_FN || (g_n_mod[f] >= 0 && g_mod_is_rt[g_n_mod[f]] != 0) { -2 } else { f } }
+    if g_n_kind[call] == NK_CALL && g_rp_a[call] == 0 { -1 } else { -2 }
+}
+
+// After `call`, names for parts of statics may be names for something that is gone
+fn chk_static_call(mut c: ChkCtx, e: i64) {
+    let f = chk_static_callee(e)
+    if f == -2 { return }
+    c.out_sc.push(c.cur_fn_node)
+    c.out_sc.push(f)
+    if c.closure_loc_base > 0 { c.out_sc.push(-1); c.out_sc.push(f) }
+    if c.stat_n == 0 { return }
+    if c.stat_seen != 0 { chk_static_parts(mut c, -1, e, RW_ALL, e) }
+    for j in c.stat_n..(if c.stat_seen != 0 { c.loc_flags.len() } else { c.stat_n }) {
+        if (c.loc_flags[j] & (LF_MOVED | LF_REF)) != 0 || c.loc_own_e[j] < 0 { continue }
+        let own = chk_static_owner(c, j)
+        if own < 0 || (c.loc_sym[j] == 0 && c.loc_const[j] == 0) { continue }
+        let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+        if c.loc_sym[j] != 0 && !chk_used_after(mut c, j, if again { chk_loop_from(c, g_n_start[e]) } else { g_n_end[e] }) { continue }
+        chk_mark_stale(mut c, j, e, ST_STATIC, own, -1)
+    }
+    if f < 0 { return }
+    // It also must not change what it was given a part of
+    var n: i64 = 0
+    while n < ast_clen(f) && g_n_kind[ast_child(f, n)] == NK_PARAM { n += 1 }
+    let na = ast_clen(e)
+    for i in 0..n {
+        let p = ast_child(f, i)
+        let ai = i - (n - na)
+        let a: i64 = if ai >= 0 { g_n_i0[ast_child(e, ai)] } else if g_n_kind[e] == NK_METHOD_CALL { g_n_i0[e] } else { -1 }
+        if a < 0 || g_n_i0[p] == PM_TAKE || g_n_i0[p] == PM_MUT || (g_n_i1[p] >= 0 && !chk_type_node_owns(mut c, g_n_i1[p])) { continue }
+        let r = chk_root_loc(mut c, a)
+        let own = if r >= 0 && r < c.stat_n { r } else if r >= 0 { chk_static_owner(c, r) } else { -1 }
+        if own < 0 { continue }
+        c.out_sg.push(a)
+        c.out_sg.push(e)
+        c.out_sg.push(if r < c.stat_n { a } else { c.loc_own_e[r] })
+        c.out_sg.push(SG_ARG)
+        c.out_sg.push(-1 - c.loc_sym[own])
+    }
+}
+
+// The static whose value local `j` names all or a part of, as a local, or -1
+fn chk_static_owner(c: ChkCtx, j: i64) -> i64 {
+    var i = j
+    for _n in 0..8 {
+        let o = chk_owner_of(c, i) - 1
+        if o < 0 { return -1 }
+        if o < c.stat_n { return o }
+        i = o
+    }
+    -1
+}
+
+const ST_STATIC: i64 = 1 << 40 // `st_arg` when a call may replace part of a static
+const SG_AGAIN: i64 = 1
+const SG_ITEM: i64 = 2 // the name is for an element of the place
+const SG_VIEW: i64 = 4 // ... which is stored in the buffer itself
+const SG_ARG: i64 = 8 // the place is an argument
+const SG_DEEP: i64 = 32 // the name is for something in `part`, or for all of a static when that is -1
+const SG_COPY: i64 = 16 // ... and it is as good to copy it
+
+// `a.b[i].c` as text in which a prefix is what contains it
+fn chk_place_text(e: i64) -> str {
+    if e < 0 { return "" }
+    let k: i64 = g_n_kind[e]
+    if k == NK_UNARY { return chk_place_text(g_n_i1[e]) }
+    if k == NK_FIELD_ACCESS { return str.concat(chk_place_text(g_n_i0[e]), str.concat("." , str.concat(sym_str(g_n_sym0[e]), "/"))) }
+    if k == NK_INDEX { return str.concat(chk_place_text(g_n_i0[e]), "[]/") }
+    ""
+}
+
+// The text of `place` from static `d` on
+fn chk_static_text(d: i64, place: i64) -> str {
+    let t = chk_place_text(place)
+    let name = str.concat(".", str.concat(sym_str(g_n_sym0[d]), "/"))
+    var b = place
+    while b >= 0 && g_n_kind[b] != NK_PATH { b = if g_n_kind[b] == NK_UNARY { g_n_i1[b] } else { g_n_i0[b] } }
+    // `module.static`
+    if b >= 0 && g_n_sym0[b] != g_n_sym0[d] && str.starts_with(t, name) { str.slice(t, str.len(name), str.len(t)) } else { t }
+}
+
+// Names for parts of statics, used after a call that may have replaced those, and calls that get a part of a static
+// and may replace it while they have it
+fn chk_report_static_gone() {
+    if g_stat_sg.len() == 0 || g_stat_sw.len() == 0 { return }
+    var from = Vec[i64].new() // who calls: (callee, caller), by callee
+    for i in 0..g_stat_sc.len() / 2 { from.push(g_stat_sc[i * 2 + 1]); from.push(g_stat_sc[i * 2]) }
+    sort_pairs(mut from)
+    var first = HashMap.with_capacity(64)
+    for i in 0..from.len() / 2 { let at = from.len() / 2 - 1 - i; first.insert(from[at * 2], at) }
+    var last: i64 = -1
+    for i in 0..g_stat_sg.len() / 5 {
+        let u = g_stat_sg[i * 5]
+        let call = g_stat_sg[i * 5 + 1]
+        let part = g_stat_sg[i * 5 + 2]
+        let how = g_stat_sg[i * 5 + 3]
+        let d = g_stat_sg[i * 5 + 4]
+        if u == last { continue }
+        let text = str.concat(chk_static_text(d, part), if (how & SG_ITEM) != 0 { "[]/" } else { "" })
+        var seen = HashSet.new()
+        var todo = Vec[i64].new()
+        for w in 0..g_stat_sw.len() / 4 {
+            if g_stat_sw[w * 4 + 1] != d { continue }
+            let kind = g_stat_sw[w * 4 + 3]
+            let t = chk_static_text(d, g_stat_sw[w * 4 + 2])
+            let hit = if (how & (SG_ARG | SG_DEEP)) != 0 && str.starts_with(t, text) { kind != RW_ADD || (how & SG_VIEW) != 0 }
+                else if kind == RW_SET { str.starts_with(text, t) }
+                else if kind == RW_ALL { str.starts_with(text, t) && str.len(text) > str.len(t) }
+                else { str.starts_with(text, str.concat(t, "[]/")) && (kind != RW_ADD || (how & SG_VIEW) != 0) }
+            if hit { todo.push(g_stat_sw[w * 4]) }
+        }
+        let f = chk_static_callee(call)
+        while todo.len() > 0 && !seen.contains(f) {
+            let g = todo.pop()
+            if seen.contains(g) { continue }
+            seen.insert(g)
+            var at: i64 = first.get_or(g, from.len())
+            while at * 2 < from.len() && from[at * 2] == g { todo.push(from[at * 2 + 1]); at += 1 }
+        }
+        if !seen.contains(f) { continue }
+        if (how & SG_COPY) != 0 { g_chk_view_copy.insert(if (how & SG_ITEM) != 0 { u } else { part }); continue }
+        last = u
+        let name = str.concat("`", str.concat(if part < 0 { sym_str(g_n_sym0[d]) } else { place_proj_key(part) }, "`"))
+        let help = "use it before the call, or clone it"
+        if (how & SG_ARG) != 0 { diag_error("use_after_move", str.concat("this call may replace something in the static that ", str.concat(name, " is, or is in, and goes on using it")), g_n_start[u], g_n_end[u], "pass a clone, or let the function read the static itself") }
+        else if (how & SG_AGAIN) != 0 { diag_error("use_after_move", str.concat("this call may replace ", str.concat(name, ", which has another name that the loop uses again")), g_n_start[call], g_n_end[call], help) }
+        else { diag_error("use_after_move", str.concat("`", str.concat(sym_str(g_n_sym0[u]), str.concat("` may be gone: it names all or a part of ", str.concat(name, str.concat(", which the call on line ", str.concat(chk_line_of(g_n_start[call]), " may replace")))))), g_n_start[u], g_n_end[u], help) }
+    }
+}
+
 // Reading a place without `take` leaves the value where it was: slot + 1 of the local that holds it,
 // -1 when something else does, 0 when `e` is not a place or owns nothing
 fn chk_shared_owner(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, tup: i64) -> i64 {
@@ -3906,10 +4246,10 @@ fn chk_shared_owner(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, tup: i6
     let k: i64 = g_n_kind[e]
     if k != NK_PATH && k != NK_FIELD_ACCESS && k != NK_INDEX { return 0 }
     // Element types are often unknown here: assume the worst, which matters only if it is moved
-    if (ty == TY_ANY || (ty == TY_NAMED && tn == 0 && tnode == 0 && tup <= 0)) && k != NK_PATH { return if loc_find_sym(mut c, root_place_sym(e)) >= 0 || k == NK_INDEX { -1 } else { 0 } }
+    if (ty == TY_ANY || (ty == TY_NAMED && tn == 0 && tnode == 0 && tup <= 0)) && k != NK_PATH { return if chk_root_loc(mut c, e) >= 0 || k == NK_INDEX { -1 } else { 0 } }
     if !chk_type_owns(mut c, ty, tn, tnode, tup) { return 0 }
     let root = root_place_sym(e)
-    let idx = if root > 0 { loc_find_sym(mut c, root) } else { -1 }
+    let idx = if root > 0 { chk_root_loc(mut c, e) } else { -1 }
     if idx >= 0 { return idx + 1 }
     if root > 0 && k != NK_INDEX {
         let sym = c_resolve_local_sym(mut c, c.cur_mod, root)
@@ -3970,8 +4310,8 @@ fn chk_set_pat_owner(mut c: ChkCtx, mark: i64, owner: i64, scrut: i64, pat: i64,
             } else if chk_type_owns(mut c, c.loc_ty[i], c.loc_tname[i], c.loc_tnode[i], c.loc_tup[i]) {
                 c.loc_flags[i] = c.loc_flags[i] | LF_ALIAS
                 c.loc_own_e[i] = scrut
-                let root = if g_n_kind[scrut] == NK_FIELD_ACCESS { loc_find_sym(mut c, root_place_sym(scrut)) } else { -1 }
-                if root >= 0 && root < mark {
+                let root = if g_n_kind[scrut] == NK_FIELD_ACCESS || g_n_kind[scrut] == NK_PATH { chk_root_loc(mut c, scrut) } else { -1 }
+                if root >= 0 && root < mark && (g_n_kind[scrut] == NK_FIELD_ACCESS || root < c.stat_n) {
                     chk_set_owner(mut c, i, root + 1)
                     c.loc_own_for[i] = scrut
                 }
@@ -6746,6 +7086,62 @@ fn chk_check_value_lazy(mut c: ChkCtx,
     }
 }
 
+// Vectors of different types, such as `Vec[i64]` and `Vec[str]`, are not the same type, nor are tuples of such
+fn chk_check_type_args(mut c: ChkCtx, want: i64, e: i64) {
+    let have = c.val_ty.get_or(e, -1)
+    let el = if have < 0 { c.val_el.get_or(e, 0) } else { 0 }
+    var bad = have >= 0 && chk_type_args_differ(mut c, want, have, false)
+    if el != 0 {
+        var w = chk_unwrap_type_alias(mut c, want)
+        if g_n_kind[w] == NK_TY_REF { w = chk_unwrap_type_alias(mut c, g_n_i1[w]) }
+        if g_n_kind[w] == NK_TY_PATH && g_n_sym1[w] == SYM_VEC && ast_clen(w) > 0 {
+            bad = chk_known_differ(chk_ty_from_type_node(mut c, ast_child(w, 0)), chk_tnode_from_type_node(mut c, ast_child(w, 0)), el & 7, el >> 3)
+        }
+    }
+    if !bad { return }
+    let found = if have >= 0 { chk_type_node_label(mut c, have) } else { str.concat("Vec[", str.concat(chk_type_label_full(mut c, el & 7, el >> 3, 0), "]")) }
+    c_diag_error(mut c, "type_mismatch", str.concat("expected `", str.concat(chk_type_node_label(mut c, want), str.concat("`, found `", str.concat(found, "`")))),
+        g_n_start[e], g_n_end[e], "convert the elements one by one")
+}
+
+fn chk_known_differ(a: i64, an: i64, b: i64, bn: i64) -> bool {
+    if a == TY_ANY || b == TY_ANY { return false }
+    a != b || (a == TY_NAMED && an != TNODE_NONE && bn != TNODE_NONE && !chk_tnodes_same(an, bn))
+}
+
+// Whether the type arguments in `a` and `b` differ for certain; `inner`: or the two types themselves
+fn chk_type_args_differ(mut c: ChkCtx, a0: i64, b0: i64, inner: bool) -> bool {
+    if a0 < 0 || b0 < 0 { return false }
+    let a = chk_unwrap_type_alias(mut c, a0)
+    let b = chk_unwrap_type_alias(mut c, b0)
+    let ak: i64 = g_n_kind[a]
+    let bk: i64 = g_n_kind[b]
+    if ak == NK_TY_REF { return chk_type_args_differ(mut c, g_n_i1[a], b, inner) }
+    if bk == NK_TY_REF { return chk_type_args_differ(mut c, a, g_n_i1[b], inner) }
+    if ak == NK_TY_REFINED { return chk_type_args_differ(mut c, g_n_i0[a], b, inner) }
+    if bk == NK_TY_REFINED { return chk_type_args_differ(mut c, a, g_n_i0[b], inner) }
+    if ak == bk && ((ak == NK_TY_PATH && g_n_sym1[a] == g_n_sym1[b]) || ak == NK_TY_TUPLE) && ast_clen(a) == ast_clen(b) && ast_clen(a) > 0 {
+        for i in 0..ast_clen(a) { if chk_type_args_differ(mut c, ast_child(a, i), ast_child(b, i), true) { return true } }
+        return false
+    }
+    if !inner { return false }
+    let at = chk_ty_from_type_node(mut c, a)
+    if chk_known_differ(at, chk_tnode_from_type_node(mut c, a), chk_ty_from_type_node(mut c, b), chk_tnode_from_type_node(mut c, b)) { return true }
+    at == TY_INT && chk_ty_from_type_node(mut c, b) == TY_INT && chk_ity_from_type_node(mut c, a) != chk_ity_from_type_node(mut c, b)
+}
+
+// `ty` as it is written in the source
+fn chk_type_node_label(mut c: ChkCtx, ty: i64) -> str {
+    if ty < 0 { return "_" }
+    let k: i64 = g_n_kind[ty]
+    if k == NK_TY_REF { return chk_type_node_label(mut c, g_n_i1[ty]) }
+    if k == NK_TY_PATH && ast_clen(ty) == 0 && chk_tnode_from_type_node(mut c, ty) < 1 { return c_sym_str(c, g_n_sym1[ty]) }
+    if k != NK_TY_TUPLE && (k != NK_TY_PATH || ast_clen(ty) == 0) { return chk_type_label_full(mut c, chk_ty_from_type_node(mut c, ty), chk_tnode_from_type_node(mut c, ty), chk_tup_from_type_node(mut c, ty)) }
+    var parts = ""
+    for i in 0..ast_clen(ty) { parts = str.concat(parts, str.concat(if i > 0 { ", " } else { "" }, chk_type_node_label(mut c, ast_child(ty, i)))) }
+    if k == NK_TY_TUPLE { str.concat("(", str.concat(parts, ")")) } else { str.concat(c_sym_str(c, g_n_sym1[ty]), str.concat("[", str.concat(parts, "]"))) }
+}
+
 // Checks the elements of the array literals that `e` evaluates to against the vector type `ty0`
 fn chk_check_elems(mut c: ChkCtx, ty0: i64, e: i64, site: i64) {
     if e < 0 || ty0 < 0 { return }
@@ -6761,7 +7157,10 @@ fn chk_check_elems(mut c: ChkCtx, ty0: i64, e: i64, site: i64) {
         while i < ast_clen(e) { chk_check_elems(mut c, ty0, g_n_i2[ast_child(e, i)], site); i += 1 }
         return
     }
-    if k != NK_ARRAY_LIT && k != NK_TUPLE { return }
+    if k != NK_ARRAY_LIT && k != NK_TUPLE {
+        if c.cur_fn_is_generic_tmpl == 0 && g_mod_is_rt[c.cur_mod] == 0 { chk_check_type_args(mut c, ty0, e) }
+        return
+    }
     var ty = chk_unwrap_type_alias(mut c, ty0)
     if g_n_kind[ty] == NK_TY_REF { ty = chk_unwrap_type_alias(mut c, g_n_i1[ty]) }
     if k == NK_TUPLE {
@@ -6908,6 +7307,11 @@ fn chk_make_lit_types() {
     g_chk_fu = Vec[i64].new()
     g_chk_fa = Vec[i64].new()
     g_lit_ty = HashMap.with_capacity(1024)
+    g_lit_full = HashMap.with_capacity(1024)
+    g_prim_ty = []
+    for name in ["", "i64", "f64", "bool", "str", "", "", ""] {
+        g_prim_ty.push(if name == "" { -1 } else { ast_new_sym(NK_TY_PATH, 0, 0, 0, 0, 0, 0, sym_intern_str(name), sym_intern_str(name)) })
+    }
     for i in 0..n {
         let k: i64 = g_n_kind[i]
         if k == NK_STRUCT || k == NK_ENUM {
@@ -6923,6 +7327,12 @@ fn chk_make_lit_types() {
             g_n_clen[t] = len
             for j in 0..len { g_ch.push(-1) }
             g_lit_ty.insert(i, t)
+            let u = ast_new_sym(g_n_kind[t], g_n_start[i], g_n_start[i], 0, 0, 0, 0, g_n_sym0[t], g_n_sym1[t])
+            g_n_mod[u] = g_n_mod[i]
+            g_n_cstart[u] = g_ch.len()
+            g_n_clen[u] = len
+            for j in 0..len { g_ch.push(-1) }
+            g_lit_full.insert(i, u)
         } else if k == NK_METHOD_CALL && g_n_sym0[i] == SYM_CLONE {
             // `v.clone()` of a vector that has no type in the source either
             g_ast_has_clone = 1
@@ -6940,6 +7350,20 @@ fn chk_make_lit_types() {
 fn chk_lit_elem_ty(mut c: ChkCtx, e: i64, i: i64, ty: i64) {
     let t: i64 = g_lit_ty.get_or(e, -1)
     if t >= 0 && ty >= 0 && g_ch[g_n_cstart[t] + i] < 0 && g_n_kind[ty] != NK_TY_REF && chk_type_node_owns(mut c, ty) { g_ch[g_n_cstart[t] + i] = ty }
+}
+
+// Fills the type node in `g_lit_full` of literal `e`, whose elements were just checked. `tup`: the types in a tuple
+fn chk_lit_full(mut c: ChkCtx, e: i64, tup: i64) {
+    let t: i64 = g_lit_full.get_or(e, -1)
+    if t < 0 { return }
+    let at = if g_n_kind[e] == NK_ARRAY_LIT { c.lit_at.get_or(e, -1) } else { -1 }
+    for i in 0..ast_clen(t) {
+        let x = ast_child(e, i)
+        let ty: i64 = if at >= 0 { c.lit_el[at] } else if tup > 0 { chk_tup_elem_ty(chk_tup_elem_slice(c_sym_str(c, tup), i)) } else { TY_ANY }
+        g_ch[g_n_cstart[t] + i] = if g_lit_full.contains(x) { g_lit_full.get_or(x, -1) } else if c.val_ty.contains(x) { c.val_ty.get_or(x, -1) } else { g_prim_ty[ty] }
+    }
+    // An array of text without a type is a `StrVec`
+    if at >= 0 && c.lit_el[at] == TY_STR { g_n_clen[t] = 0; g_n_sym0[t] = SYM_STRVEC; g_n_sym1[t] = SYM_STRVEC }
 }
 
 // The type node of literal `e`, or -1 when nothing in it is known
@@ -7726,6 +8150,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
             let lidx = c.loc_flags.len() - 1
             if shared > 0 { chk_set_owner(mut c, lidx, shared) }
             if prov != 0 { chk_take_parts(mut c, lidx, parts0) }
+            if prov != 0 && shared == 0 { chk_from_statics(mut c, lidx, init_e) }
             if init_e >= 0 && final_ty != TY_INT && final_ty != TY_STR {
                 if init_view { let _ = chk_mark_view(mut c, init_e) }
                 chk_take_views(mut c, c.loc_uid[lidx], init_e)
@@ -7743,7 +8168,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
             }
             if shared != 0 { c.loc_own_e[lidx] = init_e }
             else if !decl_is_ref && init_e >= 0 && g_n_kind[init_e] == NK_INDEX && (fl & LF_ALIAS) == 0 && chk_is_plain_struct(final_tnode) {
-                let vi = loc_find_sym(mut c, root_place_sym(init_e))
+                let vi = chk_root_loc(mut c, init_e)
                 if vi >= 0 && vi != lidx {
                     chk_set_owner(mut c, lidx, vi + 1)
                     c.loc_own_e[lidx] = init_e
@@ -7751,6 +8176,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 }
             }
             c.loc_ty_node[lidx] = if ty_node >= 0 { ty_node } else { init_ty_node }
+            if ty_node < 0 && init_e >= 0 && g_n_kind[init_e] == NK_TUPLE { c.loc_full.insert(c.loc_uid[lidx], g_lit_full.get_or(init_e, -1)) }
             g_rp_a[st_id] = c.loc_uid[lidx]
             chk_rb_set(mut c, lidx, ty_node, true)
             if ty_node < 0 && c.rb_cls[c.loc_rb[lidx]] == RC_CONT { c.rb_ety[c.loc_rb[lidx]] = chk_rt_of_init_elem(mut c, init_e) }
@@ -8115,8 +8541,8 @@ fn chk_mark_stale(mut c: ChkCtx, j: i64, call: i64, arg: i64, ty: i64, place: i6
 fn chk_parts_replaced(mut c: ChkCtx, place: i64, what: i64, call: i64, n: i64, en: i64) {
     if c.pt_uid.len() == 0 { return }
     let root = root_place_sym(place)
-    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { loc_find_sym(mut c, root) } else { -1 }
-    if idx < 0 { return }
+    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { chk_root_loc(mut c, place) } else { -1 }
+    if idx < c.stat_n { return } // see `chk_static_parts`
     for j in 0..c.loc_flags.len() {
         if j == idx || c.loc_prov[j] == 0 || (c.loc_flags[j] & (LF_MOVED | LF_REF)) != 0 || c.loc_sym[j] <= 0 || !prov_has(mut c, c.loc_prov[j], idx + 1) { continue }
         for i in 0..c.pt_uid.len() {
@@ -8184,12 +8610,24 @@ fn chk_assigned_in(body: i64, place: i64) -> bool {
 // which moves plain structs.
 fn chk_replaced(mut c: ChkCtx, place: i64, what: i64, call: i64, val: i64) {
     let root = root_place_sym(place)
-    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { loc_find_sym(mut c, root) } else { -1 }
+    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { chk_root_loc(mut c, place) } else { -1 }
     if idx < 0 { return }
+    if idx < c.stat_n && call < 0 { chk_static_write(mut c, place, RW_SET) }
+    if idx < c.stat_n && c.stat_seen == 0 { return }
     var key = ""
     var j: i64 = 0
     while j < c.loc_flags.len() {
         let own: i64 = c.loc_own_e[j]
+        if what == 0 && idx < c.stat_n && j >= c.stat_n && own >= 0 && (c.loc_flags[j] & (LF_MOVED | LF_REF)) == 0 && g_n_kind[own] == g_n_kind[place] && c.loc_own_for[j] < 0 && chk_owner_of(c, j) == idx + 1 &&
+            chk_static_text(-1 - c.loc_sym[idx], own) == "" && chk_static_text(-1 - c.loc_sym[idx], place) == ""
+        {
+            // Another name for the whole static
+            let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+            if find_last_use_after(c.cur_fn_body, c.loc_sym[j], if again { chk_loop_from(c, g_n_start[place]) } else { g_n_end[val] }) > 0 {
+                c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+                if again { c.mv_log.push(c.loc_uid[j]); c.mv_log.push(g_n_start[place]); c.mv_log.push(g_n_end[place]) }
+            }
+        }
         if what < 2 && own >= 0 && g_n_kind[place] == NK_PATH && j > idx && c.loc_pat[j] >= 0 && (c.loc_flags[j] & (LF_REF | LF_MOVED)) == 0 && g_n_kind[own] == NK_PATH && c.loc_own_for[j] < 0 &&
             (if (c.loc_flags[j] & LF_ALIAS) == 0 { chk_owner_of(c, j) == idx + 1 } else { g_n_sym0[own] == root && (c.loc_flags[idx] & (LF_PARAM | LF_MUT)) == LF_PARAM | LF_MUT && chk_is_enum_loc(c, idx) })
         {
@@ -8266,6 +8704,34 @@ fn chk_stale_use(mut c: ChkCtx, idx: i64, use_e: i64, from: i64, again: i64) {
     var i: i64 = 0
     while i < c.st_uid.len() {
         if c.st_uid[i] == c.loc_uid[idx] && again == 0 && !chk_leads_to(c, g_n_start[c.st_call[i]], g_n_start[use_e]) { i += 1; continue }
+        if c.st_uid[i] == c.loc_uid[idx] && c.st_arg[i] == ST_STATIC && c.st_ty[i] < 0 {
+            for j in 0..c.stat_n {
+                if (c.loc_stat[idx] & (1 << j)) == 0 || g_n_start[c.st_call[i]] < from { continue }
+                c.out_sg.push(use_e)
+                c.out_sg.push(c.st_call[i])
+                c.out_sg.push(-1)
+                c.out_sg.push(SG_DEEP | (if again != 0 { SG_AGAIN } else { 0 }) | (if (c.loc_flags[idx] & LF_REF) != 0 { SG_VIEW } else { 0 }))
+                c.out_sg.push(-1 - c.loc_sym[j])
+            }
+            i += 1
+            continue
+        }
+        if c.st_uid[i] == c.loc_uid[idx] && c.st_arg[i] == ST_STATIC {
+            if g_n_start[c.st_call[i]] >= from {
+                let fl: i64 = c.loc_flags[idx]
+                let item = c.loc_own_for[idx] >= 0 && (c.loc_sym[idx] != 0 || c.loc_const[idx] != 0)
+                var top = idx
+                while chk_owner_of(c, top) - 1 >= c.stat_n { top = chk_owner_of(c, top) - 1 }
+                let dup = (fl & LF_VIEW) != 0 && (fl & LF_MUT) == 0 && top == idx
+                c.out_sg.push(if dup && item { c.loc_own_for[idx] } else { use_e })
+                c.out_sg.push(c.st_call[i])
+                c.out_sg.push(c.loc_own_e[top])
+                c.out_sg.push((if again != 0 { SG_AGAIN } else { 0 }) | (if item || top != idx { SG_ITEM } else { 0 }) | (if (fl & LF_VIEW) != 0 { SG_VIEW } else { 0 }) | (if dup { SG_COPY } else { 0 }))
+                c.out_sg.push(-1 - c.loc_sym[c.st_ty[i]])
+            }
+            i += 1
+            continue
+        }
         if c.st_uid[i] == c.loc_uid[idx] && g_n_start[c.st_call[i]] >= from && c.st_arg[i] < 0 {
             // A part that some function picked. The answer does not depend on the use, so one is enough.
             let p: i64 = -1 - c.st_arg[i]
@@ -8327,6 +8793,11 @@ fn chk_view_changed(mut c: ChkCtx, place: i64, call: i64) {
 
 fn chk_after_call(mut c: ChkCtx, e: i64) {
     let what: i64 = c.call_mut_self
+    if g_stat_use.len() > 0 && g_mod_is_rt[c.cur_mod] == 0 {
+        if what != 0 && g_n_i0[e] >= 0 { chk_static_write(mut c, g_n_i0[e], if what == 1 { RW_ALL } else if what == 2 { RW_DROP } else { RW_ADD }) }
+        for i in 0..ast_clen(e) { let a = ast_child(e, i); if g_n_i1[a] == PM_MUT && g_n_i0[a] >= 0 { chk_static_write(mut c, g_n_i0[a], RW_ALL) } }
+        chk_static_call(mut c, e)
+    }
     if what == 1 && g_n_i0[e] >= 0 { chk_view_changed(mut c, g_n_i0[e], e) }
     if what != 0 && g_n_i0[e] >= 0 { chk_mut_and_moved(mut c, g_n_i0[e], e); chk_replaced(mut c, g_n_i0[e], what, e, -1); chk_parts_replaced(mut c, g_n_i0[e], what, e, if what == 1 { chk_place_tnode(mut c, g_n_i0[e]) } else { chk_recv_elem(mut c, g_n_i0[e]) }, 0) }
     var i: i64 = 0
@@ -8403,6 +8874,7 @@ fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_field_ty = c.blk_fty
     } else if k == NK_ARRAY_LIT || k == NK_TUPLE {
         c.last_field_ty = chk_lit_ty(e)
+        chk_lit_full(mut c, e, c.last_tup)
         if k == NK_ARRAY_LIT && c.last_field_ty >= 0 { c.last_tn = SYM_VEC; c.last_tnode = 0 - SYM_VEC - 100 }
     } else if k == NK_STRUCT_LIT {
         c.last_field_ty = if c.last_tnode >= 1 { g_lit_ty.get_or(c.last_tnode - 1, -1) } else { -1 }
@@ -8410,6 +8882,15 @@ fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_field_ty = -1
     }
     c.call_mut_self = saved_mut
+    if c.last_field_ty >= 0 && ast_clen(c.last_field_ty) > 0 { c.val_ty.insert(e, c.last_field_ty) }
+    else if k == NK_PATH && c.last_tup > 0 {
+        let i = loc_find_sym(mut c, g_n_sym0[e])
+        let t = if i >= 0 { c.loc_full.get_or(c.loc_uid[i], -1) } else { -1 }
+        if t >= 0 { c.val_ty.insert(e, t) }
+    } else if k == NK_PATH && c.last_tn == SYM_VEC {
+        let i = loc_find_sym(mut c, g_n_sym0[e])
+        if i >= 0 && c.loc_velem[i] != TY_ANY { c.val_el.insert(e, c.loc_velem_tnode[i] * 8 + c.loc_velem[i]) }
+    }
     ty
 }
 
@@ -8513,9 +8994,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
             if (fl & LF_MOVED) != 0 {
                 let own: i64 = c.loc_own_e[idx]
-                if own >= 0 && c.loc_pat[idx] >= 0 && g_n_kind[own] == NK_PATH && (c.loc_own[idx] == 0 || (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0) {
+                if c.loc_stat[idx] != 0 && own < 0 {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), "` may be gone: it is or has a part of a static that was replaced since")), g_n_start[e], g_n_end[e], "use it before the change, or clone it")
+                } else if own >= 0 && c.loc_pat[idx] >= 0 && g_n_kind[own] == NK_PATH && (c.loc_own[idx] == 0 || (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0) {
                     c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), str.concat("` may be gone: it was matched from `", str.concat(c_sym_str(c, g_n_sym0[own]), "`, which a call could have given another value since")))), g_n_start[e], g_n_end[e], "use it before the call, or clone it")
-                } else if (fl & (LF_ALIAS | LF_VIEW)) != 0 && own >= 0 && (g_n_kind[own] != NK_PATH || c.loc_own_for[idx] >= 0) && c.loc_own[idx] > 0 && (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0 {
+                } else if (fl & (LF_ALIAS | LF_VIEW)) != 0 && own >= 0 && (g_n_kind[own] != NK_PATH || c.loc_own_for[idx] >= 0 || c.loc_own[idx] <= c.stat_n) && c.loc_own[idx] > 0 && (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0 {
                     c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), str.concat("` may be gone: it names a part of `", str.concat(c_sym_str(c, c.loc_sym[c.loc_own[idx] - 1]), "` that could have been replaced since")))), g_n_start[e], g_n_end[e], "use it before the change, take it out first (`take x.field`, `.pop()`, `.remove(i)`), or clone it")
                 } else if c.loc_prov[idx] != 0 && own < 0 && chk_part_of_live(mut c, idx) {
                     c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), "` may be gone: it is or has a part of something that was replaced since")), g_n_start[e], g_n_end[e], "use it before the change, or clone it")
@@ -9111,6 +9594,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     chk_replaced(mut c, target, 0, -1, val)
                     chk_parts_replaced(mut c, target, 0, e, -1, 0)
                     chk_take_parts(mut c, idx, parts0)
+                    if chk_owner_of(c, idx) == 0 { chk_from_statics(mut c, idx, val) }
                     if (c.loc_flags[idx] & LF_REF) == 0 && vprov != 0 && idx >= c.closure_loc_base && prov_has(mut c, vprov, idx + 1) && chk_type_owns(mut c, tt, c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx]) {
                         chk_cannot_move(mut c, str.concat("cannot replace `", str.concat(c_sym_str(c, vsym), "` by something that is or has a part of it")), g_n_start[val], g_n_end[val], "take that out of it first, or clone it")
                     }
@@ -9131,6 +9615,15 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if aop == AOP_ADD && vt != TY_ANY && gty != TY_ANY && (gty == TY_STR) != (vt == TY_STR) {
                         c_diag_error(mut c, "type_mismatch", "string addition requires two string operands", g_n_start[e], g_n_end[e], "")
                     } else if aop == AOP_ASSIGN {
+                        chk_replaced(mut c, target, 0, -1, val)
+                        let sj = chk_root_loc(mut c, target)
+                        let vi = if sj >= 0 && g_n_kind[val] == NK_PATH { loc_find_sym(mut c, g_n_sym0[val]) } else { -1 }
+                        if vi >= c.closure_loc_base && vi >= 0 && (c.loc_flags[vi] & (LF_REF | LF_ALIAS | LF_BORROWED)) == 0 && ((c.loc_flags[vi] & LF_PARAM) == 0 || (c.loc_flags[vi] & LF_TAKE_PARAM) != 0) {
+                            // From now on that local is another name for what the static has
+                            chk_set_owner(mut c, vi, sj + 1)
+                            c.loc_own_e[vi] = target
+                            c.loc_flags[vi] = c.loc_flags[vi] | LF_ALIAS
+                        }
                         let is_zero_handle = gty == TY_NAMED && g_n_kind[val] == NK_LIT_INT && g_n_i0[val] == 0
                         if !is_zero_handle {
                             chk_check_value_lazy(mut c, 
@@ -10365,6 +10858,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         } else {
             c.call_arg_provs.set_len(maprov_mark)
             c.call_arg_arenas.set_len(maprov_mark)
+            if r_tnode >= 1 && !is_mod_call && !is_ui_handle && c.cur_fn_is_generic_tmpl == 0 && g_mod_is_rt[c.cur_mod] == 0 && msym != SYM_CLONE && msym != SYM_FREE {
+                let def = r_tnode - 1
+                // What the runtime implements is declared without a body, and not always completely
+                if (g_n_kind[def] == NK_STRUCT || g_n_kind[def] == NK_ENUM) && ast_item(def, msym) < 0 && (ast_clen(def) > 0 || g_mod_is_std[g_n_mod[def]] == 0) {
+                    c_diag_error(mut c, "undefined_method", str.concat("`", str.concat(mono_plain_name(g_n_sym0[def]), str.concat("` has no method `", str.concat(c_sym_str(c, msym), "`")))), g_n_start[e], g_n_end[e], "")
+                }
+            }
         }
         // Ambient builtin constructors (`Vec.new()`, `Bytes.new()`, `StrVec.new()`, `StringBuilder.new()`, `Arena.new()`)
         if chk_is_vec_init(e) {
@@ -11202,7 +11702,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         // Without `take` the items still belong to the container; an iterator hands out fresh ones
         if !is_for_take && !from_iter && !(iter_e >= 0 && g_n_kind[iter_e] == NK_RANGE) {
             let root = root_place_sym(iter_e)
-            let oi = if root > 0 { loc_find_sym(mut c, root) } else { -1 }
+            let oi = if root > 0 { chk_root_loc(mut c, iter_e) } else { -1 }
             let view = chk_is_plain_struct(elem_tnode) && !chk_type_owns(mut c, elem_ty, elem_tn, elem_tnode, elem_tup)
             c.loc_flags[mark] = c.loc_flags[mark] | (if view { LF_ALIAS | LF_VIEW } else { LF_ALIAS })
             c.loc_own_e[mark] = iter_e
@@ -12415,6 +12915,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.cur_fn_effs.clear()
     c.active_with_effs.clear()
     let mark = c.loc_flags.len()
+    chk_push_statics(mut c, f)
     let is_pub_fn = (g_n_i0[f] & (FN_PUB | FN_EXPORT)) != 0
 
     let n = ast_clen(f)
@@ -12804,7 +13305,11 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
         c.in_ret_pos = 0
         c.cur_fn_effs.clear()
         c.active_with_effs.clear()
+        let smark = c.loc_flags.len()
+        chk_push_statics(mut c, nid)
         let _ = check_block(mut c, g_n_i0[nid])
+        loc_truncate(mut c, smark)
+        c.stat_n = 0
         c.cur_fn_body = -1
         c.loop_starts.clear()
     }
@@ -12850,6 +13355,9 @@ fn chk_merge_prover_inputs(workers: Vec[ChkCtx], n_tasks: i64) {
         i = 0
         while i < c.out_gone.len() { g_rp_gone.push(c.out_gone[i]); i += 1 }
         for x in c.out_kept { g_chk_kept.push(x) }
+        for x in c.out_sw { g_stat_sw.push(x) }
+        for x in c.out_sc { g_stat_sc.push(x) }
+        for x in c.out_sg { g_stat_sg.push(x) }
         for x in c.out_ev { g_chk_ev.push(x) }
         for x in c.out_fu { g_chk_fu.push(x) }
         for x in c.out_fa { g_chk_fa.push(x) }
@@ -13210,6 +13718,7 @@ fn chk_run_prover(n_tasks: i64, t_kind: Vec[i64], t_nid: Vec[i64], t_wt: Vec[i64
             rp_solve_levels(ctxs)
             if g_rp_gone.len() > 0 { chk_report_gone(ctxs) }
             chk_report_view_sets(ctxs)
+            chk_report_static_gone()
         }
         pass += 1
     }
@@ -13528,6 +14037,7 @@ pub fn check_module(mod_node: i64) -> i64 {
 
     let n_tasks = t_kind.len()
     chk_make_lit_types()
+    chk_find_statics()
     rp_begin(n_tasks)
     i = 0
     while i < n { rp_note_names(ast_child(mod_node, i)); i += 1 }
