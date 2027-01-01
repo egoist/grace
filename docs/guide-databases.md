@@ -249,8 +249,9 @@ frames and `checkpointed` counts frames copied to the main file. The latter
 two are -1 outside WAL mode.
 
 `PASSIVE` skips waiting. `FULL`, `RESTART` and `TRUNCATE` use the configured
-busy timeout. Grace needs an exclusive database lock to publish or checkpoint,
-so an external SQLite connection can block either operation. Grace retires
+busy timeout. An explicit checkpoint needs an exclusive database lock, so an
+open external SQLite connection blocks it. Commits do not: next to an open
+connection Grace appends to the shared log as SQLite itself does. Grace retires
 the whole log after a successful checkpoint. It cannot checkpoint a partial
 prefix while another reader pins the log. `TRUNCATE` reports zero frames
 on success. If a checkpoint fails after a successful commit, retry only

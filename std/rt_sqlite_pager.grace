@@ -2,7 +2,7 @@
 // follow SQLite's on-disk protocol. Locks are held only while taking a
 // snapshot or publishing it, except for BEGIN IMMEDIATE reservations.
 use std.rt_fs_sys_time.{sql_open, sql_close, sql_lock, sql_size, sql_file_stamp, sql_read, sql_read_into, sql_write, sql_write_slice, sql_sync, sql_data_sync, sql_truncate, sql_sync_parent}
-use std.rt_sqlite_wal.{wal_replay_count, wal_transaction, wal_transaction_dirty, wal_transaction_dirty_into, changed_pages}
+use std.rt_sqlite_wal.{wal_replay_count, wal_transaction, wal_transaction_dirty, wal_transaction_dirty_into, changed_pages, wal_index_sum}
 use std.rt_os.{os_monotonic_ns, os_sleep_ns}
 use std.crypto
 use std.enc
@@ -495,6 +495,34 @@ pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 {
     -IOERR
 }
 
+const SHM_WRITE: i64 = 120
+const SHM_READERS: i64 = 123
+const SHM_OPEN: i64 = 128
+const SHM_REGION: i64 = 32768
+const SHM_HEAD: i64 = 136
+const SHM_SLOTS: i64 = 4096
+const SHM_HASHES: i64 = 8192
+const SHM_MARK: i64 = 48
+
+// The WAL-index header while a write lock keeps it still, or nothing unless
+// both copies and the checksum agree.
+fn index_header(index: i64) -> Bytes {
+    let hdr = sql_read(index, 0, SHM_MARK)
+    let second = sql_read(index, SHM_MARK, SHM_MARK)
+    if hdr.len() != SHM_MARK || second.len() != SHM_MARK || !hdr.slice_eq(0, SHM_MARK, second, 0) ||
+       hdr.read_u32_le(0) != 3007000 || hdr[12] != 1 || hdr[13] != 0 ||
+       wal_index_sum(hdr) != hdr.read_u64_le(40) { return Bytes.new() }
+    hdr
+}
+
+// A mark of this length is the header the cached image was read or committed
+// under. Its salts name the log generation and its rolling checksum covers
+// every frame, so an equal header means equal content. An empty log has
+// neither and proves nothing.
+fn index_unchanged(hdr: Bytes, mark: Bytes) -> bool {
+    mark.len() == SHM_MARK && hdr.len() == SHM_MARK && hdr.read_u32_le(16) > 0 && hdr.eq(mark)
+}
+
 fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut mark: Bytes) -> i64 {
     let hot = __rt.fs_exists(path + "-journal")
     if !__rt.fs_exists(path) {
@@ -519,12 +547,17 @@ fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut m
     // an externally managed WAL. Other snapshot readers may continue.
     let shm = path + "-shm"
     if __rt.fs_exists(shm) {
-        mark.clear()
         let index = sql_open(shm, 0)
-        if index < 0 { return BUSY }
+        if index < 0 { mark.clear(); return BUSY }
         defer { sql_close(index) }
-        if !sql_lock(index, 120, 3, 1) { return BUSY }
-        return read_snapshot(fd, path, mut image, false)
+        if !sql_lock(index, SHM_WRITE, 3, 1) { return BUSY }
+        let hdr = index_header(index)
+        if previous.len() >= 100 && previous[18] == 2 && index_unchanged(hdr, mark) { return -1 }
+        mark.clear()
+        let result = snapshot_into(fd, path, false, mut image)
+        if result.rc != 0 { image.clear(); return result.rc }
+        if hdr.len() == SHM_MARK && hdr.read_u32_le(16) == result.committed { mark.push_bytes(hdr) }
+        return 0
     }
     let wal = path + "-wal"
     if previous.len() >= 100 && previous[18] == 2 && !__rt.fs_exists(path + "-journal") &&
@@ -671,10 +704,169 @@ fn merge_dirty(mut dst: Bytes, add: Bytes, pages: i64) {
     for i in 0..lim { if add[i] != 0 { dst[i] = 1 } }
 }
 
+// ---- Writing alongside open SQLite connections ------------------------------
+// A libsqlite3 connection keeps a SHARED lock on a WAL database for as long as
+// it is open, even when idle, so `lock_write` can never succeed next to one.
+// Commit as SQLite's own writers do instead: append to the log under the write
+// lock in the -shm file, then publish the new end of the log in the WAL-index.
+// See https://sqlite.org/walformat.html for the layout used below.
+// `in_place` callers pass only the old header page as `before`, so they get
+// -99 unless the index proves that their cached image is current.
+fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Bytes, sync: bool, threshold: i64, trusted_before: bool, in_place: bool, mut mark: Bytes) -> i64 {
+    let shm = path + "-shm"
+    // While SHARED is held no peer can retire the log or its index.
+    if !sql_lock(fd, PENDING, 1, 1) { return BUSY }
+    let shared = sql_lock(fd, SHARED, 510, 1)
+    let _ = sql_lock(fd, PENDING, 1, 0)
+    if !shared { return BUSY }
+    defer { let _ = sql_lock(fd, SHARED, 510, 0) }
+    if !__rt.fs_exists(shm) || __rt.fs_exists(path + "-journal") { return BUSY }
+    let index = sql_open(shm, 3)
+    if index < 0 { return BUSY }
+    defer { sql_close(index) }
+    // The write, checkpoint and recovery slots, and the slot every peer holds
+    // so that a newly opened connection does not reset the index.
+    if !sql_lock(index, SHM_OPEN, 1, 1) || !sql_lock(index, SHM_WRITE, 3, 2) { return BUSY }
+
+    var hdr = index_header(index)
+    if hdr.len() == 0 { return BUSY }
+    let last = hdr.read_u32_le(16)
+    if !trusted_before || !index_unchanged(hdr, mark) {
+        if in_place { return -99 }
+        let result = snapshot(fd, path, false)
+        if result.rc != 0 { return result.rc }
+        if !before.eq(result.image) { return -BUSY }
+        if last > 0 && last != result.committed { return BUSY }
+    }
+    let size = header_page_size(after)
+    if size == 0 || before.len() < 100 || before[18] != 2 || after[18] != 2 ||
+       before.read_u16_be(16) != after.read_u16_be(16) { return BUSY }
+
+    // A zero end of log means every frame was checkpointed and the next
+    // transaction starts a new generation. Otherwise continue the old one,
+    // but only if the index describes the log on disk.
+    let wal = path + "-wal"
+    let stride = size + 24
+    var start = 0
+    var tail = Bytes.new()
+    if last > 0 {
+        start = 32 + last * stride
+        tail.push_bytes_slice(hdr, 32, 8)
+        tail.push_u32_be(hdr.read_u32_le(24))
+        tail.push_u32_be(hdr.read_u32_le(28))
+        let log = sql_open(wal, 0)
+        if log < 0 { return IOERR }
+        let end = sql_read(log, start - stride + 8, 16)
+        sql_close(log)
+        if end.len() != 16 || !end.eq(tail) { return BUSY }
+    }
+    let pages = after.len() / size
+    let dirty = if dirty_hint.len() == pages && size >= 4096 { dirty_hint } else { changed_pages(before, after, size) }
+    let frames = wal_transaction_dirty(before, after, tail, dirty)
+    if frames.len() == 0 { return IOERR }
+    let first = if last > 0 { 0 } else { 32 }
+    let count = (frames.len() - first) / stride
+    let log = sql_open(wal, 1)
+    if log < 0 { return IOERR }
+    defer { sql_close(log) }
+    hdr.write_u16_le(14, if size == 65536 { 1 } else { size })
+    hdr.write_u32_le(16, last + count)
+    hdr.write_u32_le(20, pages)
+    let final = frames.len() - stride
+    hdr.write_u32_le(24, frames.read_u32_be(final + 16))
+    hdr.write_u32_le(28, frames.read_u32_be(final + 20))
+    hdr.copy_from(32, frames, final + 8, 8)
+    if !sql_write(log, start, frames) || (sync && !sql_data_sync(log)) ||
+       !index_frames(index, last, frames, first, stride, count) || !index_publish(index, mut hdr) {
+        // The index still ends before these frames. Make a replay agree.
+        let _ = sql_write(log, start + first, Bytes.zeroed(24))
+        return IOERR
+    }
+    mark.clear()
+    if threshold > 0 && last + count >= threshold && restart_shared(fd, path, index, log, size, mut hdr) { return 0 }
+    if trusted_before { mark.push_bytes(hdr) }
+    0
+}
+
+// Record which page each appended frame holds. Peers ignore entries past the
+// end of log in the header, so the order of these writes does not matter.
+fn index_frames(index: i64, last: i64, frames: Bytes, first: i64, stride: i64, count: i64) -> bool {
+    var frame = last + 1
+    var done = 0
+    while done < count {
+        // The header takes the space of the first 34 slots of region zero.
+        let region = (frame + 33) / SHM_SLOTS
+        let skip = if region == 0 { SHM_HEAD } else { 0 }
+        let zero = if region == 0 { 0 } else { region * SHM_SLOTS - 34 }
+        let slots = SHM_SLOTS - skip / 4
+        let at = region * SHM_REGION + skip
+        let hashes = slots * 4
+        var table = Bytes.new()
+        if frame - zero == 1 {
+            table.push_bytes(Bytes.zeroed(SHM_REGION - skip))
+        } else {
+            table = sql_read(index, at, SHM_REGION - skip)
+            if table.len() != SHM_REGION - skip { return false }
+            // Drop whatever an abandoned transaction left past the end of log.
+            let used = frame - zero - 1
+            if table.read_u32_le(used * 4) != 0 {
+                for i in 0..SHM_HASHES {
+                    if table.read_u16_le(hashes + i * 2) > used { table.write_u16_le(hashes + i * 2, 0) }
+                }
+                for i in used..slots { table.write_u32_le(i * 4, 0) }
+            }
+        }
+        while done < count && frame - zero <= slots {
+            let page = frames.read_u32_be(first + done * stride)
+            table.write_u32_le((frame - zero - 1) * 4, page)
+            var key = (page * 383) & (SHM_HASHES - 1)
+            var probes = 0
+            while table.read_u16_le(hashes + key * 2) != 0 {
+                key = (key + 1) & (SHM_HASHES - 1)
+                probes += 1
+                if probes > slots { return false }
+            }
+            table.write_u16_le(hashes + key * 2, frame - zero)
+            frame += 1
+            done += 1
+        }
+        if !sql_write(index, at, table) { return false }
+    }
+    true
+}
+
+// Readers accept the header only when both copies and the checksum agree.
+// They read the first copy first, so it has to change last.
+fn index_publish(index: i64, mut hdr: Bytes) -> bool {
+    hdr.write_u32_le(8, (hdr.read_u32_le(8) + 1) & 0xffffffff)
+    hdr.write_u64_le(40, wal_index_sum(hdr))
+    sql_write(index, 48, hdr) && sql_write(index, 0, hdr)
+}
+
+// Idle peers never checkpoint, so bound the log here. Skip it while anyone is
+// reading. The commit has already succeeded, so a failure is not reported.
+fn restart_shared(fd: i64, path: str, index: i64, log: i64, size: i64, mut hdr: Bytes) -> bool {
+    if !sql_lock(index, SHM_READERS, 5, 2) { return false }
+    let result = snapshot(fd, path, false)
+    if result.rc != 0 || result.committed != hdr.read_u32_le(16) { return false }
+    let salt = crypto.random_bytes(8)
+    if salt.len() != 8 || !sql_data_sync(log) || !persist(fd, result.image, result.dirty, size) { return false }
+    hdr.write_u32_le(16, 0)
+    hdr.copy_from(32, salt, 0, 8)
+    // No frames are backfilled or in use in the new generation.
+    var info = Bytes.zeroed(24)
+    for i in 3..6 { info.write_u32_le(i * 4, 0xffffffff) }
+    let _ = index_publish(index, mut hdr) && sql_write(index, 96, info)
+    true
+}
+
 // The database-wide exclusive lock also excludes external WAL connections.
 // Checkpoint the previous generation before recycling any WAL or index.
 fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Bytes, checkpoint: bool, sync_mode: i64, threshold: i64, trusted_before: bool, mut mark: Bytes, mut counts: Vec[i64]) -> i64 {
-    if !lock_write(fd) { return BUSY }
+    if !lock_write(fd) {
+        if checkpoint { return BUSY }
+        return commit_shared(fd, path, before, after, dirty_hint, sync_mode > 0, threshold, trusted_before, false, mut mark)
+    }
     defer { unlock_write(fd) }
     let normal = sync_mode == 0
     let extra = sync_mode >= 2
@@ -896,7 +1088,12 @@ pub fn pager_transact_ex(path: str, reserved: i64, before: Bytes, after: Bytes, 
 }
 
 fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
-    if !lock_write(fd) { return BUSY }
+    if !lock_write(fd) {
+        if !__rt.fs_exists(path + "-shm") { return BUSY }
+        let size = header_page_size(after)
+        if mark.len() != SHM_MARK || size < 4096 || dirty_hint.len() != after.len() / size { return -99 }
+        return commit_shared(fd, path, old_hdr, after, dirty_hint, sync_mode > 0, threshold, true, true, mut mark)
+    }
     defer { unlock_write(fd) }
     let normal = sync_mode == 0
     let extra = sync_mode >= 2

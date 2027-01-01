@@ -11331,7 +11331,7 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
         let old_len = db.file_image.len()
         let old_img_ptr = __mem.ptr_of(db.file_image)
         if sqlite_patch_updates_inplace(mut db) {
-            if db.wal_mark.len() >= 192 {
+            if db.wal_mark.len() >= 48 { // a verified log or WAL-index, see rt_sqlite_pager
                 let rc = pager_transact_inplace(db.path, db.writer_fd, db.file_image, db.patch_dirty, db.patch_pgs, db.patch_old, db.patch_hdr,
                                                 old_len, old_img_ptr, db.busy_timeout_ms, db_sync_mode(db), db.wal_threshold, mut db.wal_mark, mut db.patch_wal)
                 if rc == 0 {

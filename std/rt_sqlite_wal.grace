@@ -58,6 +58,13 @@ fn update(mut sum: WalSum, data: Bytes, off: i64, count: i64, big: bool) {
     sum.b = b
 }
 
+/// Checksum of a WAL-index header, as stored in its last eight bytes.
+pub fn wal_index_sum(hdr: Bytes) -> i64 {
+    var sum = WalSum { a: 0, b: 0 }
+    update(mut sum, hdr, 0, 40, false)
+    sum.a | (sum.b << 32)
+}
+
 fn matches(sum: WalSum, wal: Bytes, off: i64) -> bool {
     sum.a == wal.read_u32_be(off) && sum.b == wal.read_u32_be(off + 4)
 }

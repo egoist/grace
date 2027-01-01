@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sqlite3
+import sys
 import time
 import subprocess
 from contextlib import closing, contextmanager
@@ -47,6 +48,24 @@ fn main() with fs.Read + fs.Write {
     }
     if op == "recover" {
         println(db.query_i64("SELECT count(*) FROM events"))
+        return
+    }
+    if op == "many" {
+        // One transaction per row, each retried like any SQLite client would.
+        let from = str.parse_i64_or(sys.arg(3), 0)
+        let to = str.parse_i64_or(sys.arg(4), 0)
+        db.busy_timeout(10000)
+        assert db.exec("PRAGMA synchronous=NORMAL")
+        for id in from..to {
+            var tries = 0
+            while true {
+                var insert = db.prepare("INSERT INTO events(id,payload) VALUES(?,?)")
+                if insert.arg_i64(id).arg_str("grace-" + str.from_i64(id) + str.repeat("x", 5000)).run() { break }
+                assert db.last_code() == SQLITE_BUSY && tries < 200, db.last_error()
+                tries += 1
+            }
+        }
+        println("committed")
         return
     }
     let id = str.parse_i64_or(sys.arg(3), 0)
@@ -231,11 +250,11 @@ def test_wal(helper, path):
         assert wal.stat().st_size > len(frames) and shm.is_file()
         conn.execute("BEGIN")
         verify_python(conn, [-1, 0, 1])
-        # A live SQLite reader pins the WAL. Grace may read committed frames
+        # A live SQLite reader pins the WAL. Grace may read and append frames
         # but must not retire or overwrite the sidecars behind the reader.
         verify_grace(helper, path, [-1, 0, 1])
         assert run(helper, path, "checkpoint") == "busy"
-        assert run(helper, path, "write", "2") == "commit busy"
+        assert run(helper, path, "write", "2") == "committed"
         assert wal.is_file() and shm.is_file()
         verify_python(conn, [-1, 0, 1])
         # SQLite normally checkpoints on last close. Capture its committed
@@ -245,6 +264,7 @@ def test_wal(helper, path):
         mixed.write_bytes(original)
         mixed_wal.write_bytes(wal.read_bytes())
         conn.rollback()
+        verify_python(conn, [-1, 0, 1, 2])
         # Keep the SQLite connection open so its shared index reports how
         # much of this generation has actually been copied to the main file.
         before_status, = json.loads(run(helper, path, "status"))
@@ -257,7 +277,7 @@ def test_wal(helper, path):
     assert run(helper, mixed, "checkpoint") == "checkpointed"
     assert not mixed_wal.exists()
     with connect(mixed) as conn:
-        verify_python(conn, [-1, 0, 1])
+        verify_python(conn, [-1, 0, 1, 2])
 
     # A complete committed WAL can reconstruct even a torn page-one header.
     damaged = torn.read_bytes()
@@ -268,6 +288,118 @@ def test_wal(helper, path):
     assert torn.read_bytes().startswith(b"SQLite format 3\0")
     with connect(torn) as conn:
         verify_python(conn, [0, 1])
+
+
+PEER = r"""
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=20, isolation_level=None)
+conn.execute("PRAGMA synchronous=NORMAL")
+for i in range(int(sys.argv[2]), int(sys.argv[3])):
+    conn.execute("INSERT INTO events VALUES(?,?)", (-i, f"python{-i}"))
+    if i % 10 == 0: assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+"""
+
+
+def wal_seed(helper, path):
+    seed(path)
+    assert run(helper, path, "wal") == "wal"
+
+
+def test_wal_peers(helper, path):
+    """Grace and SQLite take turns while SQLite connections stay open."""
+    wal = Path(str(path) + "-wal")
+    wal_seed(helper, path)
+    ids = [0]
+
+    def grace(*rows):
+        assert run(helper, path, "many", str(rows[0]), str(rows[-1] + 1), timeout=60) == "committed"
+        ids.extend(rows)
+
+    with connect(path) as idle, connect(path) as conn:
+        verify_python(idle, ids)
+        # An idle connection is enough to hold SQLite's shared lock.
+        for i in range(1, 6):
+            grace(i)
+            verify_python(idle, sorted(ids))
+            conn.execute("INSERT INTO events VALUES(?,?)", (-i, f"python{-i}"))
+            ids.append(-i)
+            verify_grace(helper, path, sorted(ids))
+        # An uncommitted transaction holds the write lock.
+        conn.execute("BEGIN IMMEDIATE")
+        assert run(helper, path, "write", "99").startswith("busy ")
+        # Spilling pages and rolling back leaves dead frames in the log and
+        # dead entries in its index. The next writer has to replace both.
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("PRAGMA cache_spill=1")
+        conn.executemany("INSERT INTO events VALUES(?,zeroblob(9000))", [(i,) for i in range(5000, 5100)])
+        size = wal.stat().st_size
+        conn.rollback()
+        grace(6)
+        assert wal.stat().st_size <= size
+        verify_python(idle, sorted(ids))
+        verify_grace(helper, path, sorted(ids))
+        # Start a new generation after a checkpoint reset the log.
+        for mode in ("RESTART", "TRUNCATE"):
+            assert conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()[0] == 0
+            grace(ids[-1] + 1)
+            verify_python(idle, sorted(ids))
+        # Idle peers never checkpoint, so Grace has to bound the log itself.
+        grace(*range(ids[-1] + 1, ids[-1] + 601))
+        assert wal.stat().st_size < 1400 * 4120
+        verify_python(idle, sorted(ids))
+        # A reader pins the log past the first block of the index, and keeps
+        # seeing its own snapshot.
+        idle.execute("BEGIN")
+        before = sorted(ids)
+        verify_python(idle, before)
+        grace(*range(ids[-1] + 1, ids[-1] + 1301))
+        assert wal.stat().st_size > 4400 * 4120
+        verify_python(idle, before)
+        idle.rollback()
+        verify_python(idle, sorted(ids))
+        with connect(path) as late:
+            verify_python(late, sorted(ids))
+        conn.execute("INSERT INTO events VALUES(-50,'python-50')")
+        ids.append(-50)
+        verify_grace(helper, path, sorted(ids))
+    # The last SQLite connection checkpoints everything Grace appended.
+    # Apple's build keeps the emptied log instead of deleting it.
+    assert not wal.exists() or wal.stat().st_size == 0
+    verify_grace(helper, path, sorted(ids))
+
+
+def test_wal_contention(helper, path):
+    """Several writers of both kinds at once: every commit survives."""
+    wal_seed(helper, path)
+    with connect(path) as idle:
+        verify_python(idle, [0])
+        procs = [subprocess.Popen([helper, path, "many", str(a), str(a + 60)]) for a in (1, 101)]
+        procs += [subprocess.Popen([sys.executable, "-c", PEER, str(path), str(a), str(a + 60)]) for a in (1, 101)]
+        for proc in procs:
+            assert proc.wait(timeout=90) == 0, proc.args
+        ids = [s * i for a in (1, 101) for i in range(a, a + 60) for s in (1, -1)]
+        verify_python(idle, sorted(ids + [0]))
+        verify_grace(helper, path, sorted(ids + [0]))
+
+
+def test_wal_killed_peer(helper, path):
+    """Sidecars left by killed processes of either kind are recovered."""
+    wal_seed(helper, path)
+    top = 0
+    for step in range(6):
+        hold = subprocess.Popen([sys.executable, "-c", "import sqlite3,sys,time\nc=sqlite3.connect(sys.argv[1]);c.execute('select count(*) from events').fetchone();print(flush=True);time.sleep(60)", str(path)], stdout=subprocess.PIPE)
+        hold.stdout.readline()
+        proc = subprocess.Popen([helper, path, "many", str(top + 1), str(top + 2001)])
+        time.sleep(0.05 + step * 0.03)
+        for victim in ((proc, hold) if step % 2 else (hold, proc)):
+            victim.kill()
+            victim.wait(timeout=TIMEOUT)
+        hold.stdout.close()
+        with connect(path) as conn:
+            top = conn.execute("SELECT max(id) FROM events").fetchone()[0]
+            verify_python(conn, range(top + 1))
+        verify_grace(helper, path, range(top + 1))
+    assert top > 0
 
 
 def test_interrupted_write(helper, path):
@@ -329,6 +461,12 @@ def main():
             print(f"ok: {mode} concurrent Grace writers and busy timeout")
         test_wal(helper, root / "wal recovery.db")
         print("ok: WAL interoperability, torn database recovery and checkpoint")
+        test_wal_peers(helper, root / "wal peers.db")
+        print("ok: Grace commits while SQLite connections stay open")
+        test_wal_contention(helper, root / "wal contention.db")
+        print("ok: simultaneous Grace and SQLite writers")
+        test_wal_killed_peer(helper, root / "wal killed.db")
+        print("ok: recovery after killed WAL connections")
 
 
 if __name__ == "__main__":
