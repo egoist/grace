@@ -52,9 +52,16 @@ fn cli_slab_push(mut slab: Bytes, s: str) -> i64 {
 }
 
 fn cli_slab_push_slice(mut slab: Bytes, s: str, start: i64, end: i64) -> i64 {
-    if end <= start { return 0 }
-    let sub = str.slice(s, start, end)
-    cli_slab_push(mut slab, sub)
+    let slen = str.len(s)
+    var i: i64 = if start < 0 { 0 } else { start }
+    let lim = if end > slen { slen } else { end }
+    if lim <= i { return 0 }
+    let off = slab.len()
+    while i < lim {
+        slab.push(s[i])
+        i += 1
+    }
+    cli_pack(off, slab.len() - off)
 }
 
 fn cli_slab_str(slab: Bytes, w: i64) -> str {
@@ -80,6 +87,36 @@ fn cli_slab_eq_seg(slab: Bytes, w: i64, s: str, start: i64, slen: i64) -> bool {
         i += 1
     }
     true
+}
+
+fn cli_str_eq_seg(s: str, start: i64, slen: i64, lit: str) -> bool {
+    if slen != str.len(lit) { return false }
+    var i: i64 = 0
+    while i < slen {
+        if s[start + i] != lit[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn cli_utf8_next(s: str, k: i64, alen: i64) -> i64 {
+    if k >= alen { return alen }
+    let b0 = s[k]
+    var width: i64 = 1
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        width = 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        width = 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        width = 4
+    }
+    var lim = k + width
+    if lim > alen { lim = alen }
+    var nk = k + 1
+    while nk < lim && (s[nk] & 0xC0) == 0x80 {
+        nk += 1
+    }
+    nk
 }
 
 // ===========================================================================
@@ -200,6 +237,22 @@ fn cli_record_error(mut c: PureCli, message: str) {
     errors.push(entry)
 }
 
+fn cli_record_error_seg(mut c: PureCli, prefix: str, s: str, start: i64, end: i64) {
+    var slab = c.dyn_slab
+    let off = slab.len()
+    slab.push_str(prefix)
+    let slen = str.len(s)
+    var i: i64 = if start < 0 { 0 } else { start }
+    let lim = if end > slen { slen } else { end }
+    while i < lim {
+        slab.push(s[i])
+        i += 1
+    }
+    let entry = cli_pack(off, slab.len() - off)
+    var errors = c.error_str
+    errors.push(entry)
+}
+
 fn cli_reset_parsed(mut c: PureCli) {
     var dsl = c.dyn_slab
     dsl.clear()
@@ -297,6 +350,7 @@ impl PureCli {
 
     /// Returns newline-separated diagnostics from the last parse, or `""` on success.
     pub fn errors(self) -> str {
+        if self.error_str.len() == 0 { return str.concat("", "") }
         var sb = StringBuilder.with_capacity(64)
         var i: i64 = 0
         while i < self.error_str.len() {
@@ -342,12 +396,12 @@ impl PureCli {
                 i += 1
                 continue
             }
-            if (!self.strict_mode && str.eq(arg, "-h")) || str.eq(arg, "--help") {
+            if !self.strict_mode && (str.eq(arg, "-h") || str.eq(arg, "--help")) {
                 self.wants_help_flag = 1
                 i += 1
                 continue
             }
-            if (!self.strict_mode && str.eq(arg, "-V")) || str.eq(arg, "--version") {
+            if !self.strict_mode && (str.eq(arg, "-V") || str.eq(arg, "--version")) {
                 self.wants_ver_flag = 1
                 i += 1
                 continue
@@ -380,19 +434,28 @@ impl PureCli {
                             let vw = cli_slab_push(mut dsl, next_arg)
                             cli_record_val(mut self, sp, vw)
                         } else if self.strict_mode {
-                            cli_record_error(mut self, "missing value for " + arg)
+                            cli_record_error_seg(mut self, "missing value for ", arg, 0, alen)
                         }
                     } else if self.strict_mode && eq_pos >= 0 {
-                        cli_record_error(mut self, "flag takes no value: " + str.slice(arg, 0, eq_pos))
+                        cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
                     }
                 } else if self.strict_mode {
-                    let name = str.slice(arg, 0, 2 + nlen)
-                    if str.eq(name, "--help") || str.eq(name, "--version") {
-                        cli_record_error(mut self, "flag takes no value: " + name)
+                    if cli_str_eq_seg(arg, 2, nlen, "help") {
+                        if eq_pos < 0 {
+                            self.wants_help_flag = 1
+                        } else {
+                            cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
+                        }
+                    } else if cli_str_eq_seg(arg, 2, nlen, "version") {
+                        if eq_pos < 0 {
+                            self.wants_ver_flag = 1
+                        } else {
+                            cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
+                        }
                     } else if nlen == 0 {
                         cli_record_error(mut self, "missing option name before '='")
                     } else {
-                        cli_record_error(mut self, "unknown option: " + name)
+                        cli_record_error_seg(mut self, "unknown option: ", arg, 0, 2 + nlen)
                     }
                 }
                 i += 1
@@ -402,7 +465,16 @@ impl PureCli {
             if alen >= 2 && arg[0] == 45 {
                 var k: i64 = 1
                 while k < alen {
-                    let sp = cli_find_short(self, arg[k])
+                    let ch = arg[k]
+                    if ch >= 128 {
+                        let nk = cli_utf8_next(arg, k, alen)
+                        if self.strict_mode {
+                            cli_record_error_seg(mut self, "unknown option: -", arg, k, nk)
+                        }
+                        k = nk
+                        continue
+                    }
+                    let sp = cli_find_short(self, ch)
                     if sp >= 0 {
                         var spi = self.sp_is_set
                         spi[sp] = 1
@@ -418,17 +490,17 @@ impl PureCli {
                                 let vw = cli_slab_push(mut dsl, next_arg)
                                 cli_record_val(mut self, sp, vw)
                             } else if self.strict_mode {
-                                cli_record_error(mut self, "missing value for -" + str.slice(arg, k, k + 1))
+                                cli_record_error_seg(mut self, "missing value for -", arg, k, k + 1)
                             }
                             break
                         }
                     } else if self.strict_mode {
-                        if arg[k] == 104 { // h
+                        if ch == 104 { // h
                             self.wants_help_flag = 1
-                        } else if arg[k] == 86 { // V
+                        } else if ch == 86 { // V
                             self.wants_ver_flag = 1
                         } else {
-                            cli_record_error(mut self, "unknown option: -" + str.slice(arg, k, k + 1))
+                            cli_record_error_seg(mut self, "unknown option: -", arg, k, k + 1)
                         }
                     }
                     k += 1

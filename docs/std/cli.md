@@ -280,3 +280,4 @@ pub fn errors(self) -> str
 ```
 
 Returns newline-separated diagnostics from the last parse, or `""` on success.
+

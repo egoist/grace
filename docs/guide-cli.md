@@ -97,9 +97,10 @@ of the argument list. Both methods return `false` if any errors occur.
 
 Each parse clears previous messages. The setting persists until you call
 `cmd.strict(false)`. A value-taking option consumes the next argument even
-when it begins with a dash, so `--offset -42` works. In strict mode, short
-clusters recognize `h` and `V` as help and version unless you register those
-letters yourself. Use `--` before positional arguments that start with a dash.
+when it begins with a dash, so `--offset -42` works. In strict mode,
+`-h`/`--help` and `-V`/`--version` (including `h` and `V` in short clusters)
+are recognized as help and version unless you register those options yourself.
+Use `--` before positional arguments that start with a dash.
 
 ## Subcommands, Short Flag Bundling & `--`
 

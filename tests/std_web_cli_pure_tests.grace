@@ -604,6 +604,183 @@ test "strict short clusters prefer registered flags over help and version" {
     assert !pure.wants_help() && !pure.wants_version()
 }
 
+test "strict edge cases: --=, ---, --verbose=, --help=1, --version=, and strict --help/--version" {
+    var cmd = Cli.new("demo", "1", "")
+    var pure = PureCli.new("demo", "1", "")
+    cmd.flag("verbose", "v", "")
+    pure.flag("verbose", "v", "")
+    cmd.strict(true)
+    pure.strict(true)
+
+    var bad = StrVec.new()
+    bad.push("--=")
+    bad.push("---")
+    bad.push("--verbose=")
+    bad.push("--help=1")
+    bad.push("--version=")
+    assert !cmd.parse_args(bad)
+    assert !pure.parse_args(bad)
+    let expected = "missing option name before '='\nunknown option: ---\nflag takes no value: --verbose\nflag takes no value: --help\nflag takes no value: --version"
+    assert str.eq(cmd.errors(), expected)
+    assert str.eq(pure.errors(), expected)
+    assert !cmd.wants_help() && !cmd.wants_version()
+    assert !pure.wants_help() && !pure.wants_version()
+
+    // Unregistered --help and --version still work in strict mode
+    var hv = StrVec.new()
+    hv.push("--help")
+    hv.push("--version")
+    assert cmd.parse_args(hv)
+    assert pure.parse_args(hv)
+    assert cmd.wants_help() && cmd.wants_version()
+    assert pure.wants_help() && pure.wants_version()
+    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+}
+
+test "strict UTF-8 short flags emit one valid UTF-8 error per codepoint" {
+    var cmd = Cli.new("demo", "1", "")
+    var pure = PureCli.new("demo", "1", "")
+    cmd.flag("verbose", "v", "")
+    pure.flag("verbose", "v", "")
+    cmd.strict(true)
+    pure.strict(true)
+
+    // 2-byte UTF-8 alone
+    var a1 = StrVec.new()
+    a1.push("-é")
+    assert !cmd.parse_args(a1)
+    assert !pure.parse_args(a1)
+    assert str.eq(cmd.errors(), "unknown option: -é")
+    assert str.eq(pure.errors(), "unknown option: -é")
+
+    // ASCII flag clustered with 2-byte UTF-8
+    var a2 = StrVec.new()
+    a2.push("-vé")
+    assert !cmd.parse_args(a2)
+    assert !pure.parse_args(a2)
+    assert cmd.has("verbose") && pure.has("verbose")
+    assert str.eq(cmd.errors(), "unknown option: -é")
+    assert str.eq(pure.errors(), "unknown option: -é")
+
+    // 4-byte UTF-8 emoji + mixed multi-codepoint cluster
+    var a3 = StrVec.new()
+    a3.push("-🚀")
+    a3.push("-é🚀x")
+    assert !cmd.parse_args(a3)
+    assert !pure.parse_args(a3)
+    let exp3 = "unknown option: -🚀\nunknown option: -é\nunknown option: -🚀\nunknown option: -x"
+    assert str.eq(cmd.errors(), exp3)
+    assert str.eq(pure.errors(), exp3)
+
+    // Lenient mode skips multi-byte short flags without error
+    cmd.strict(false)
+    pure.strict(false)
+    assert cmd.parse_args(a2) && pure.parse_args(a2)
+    assert cmd.has("verbose") && pure.has("verbose")
+    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+}
+
+test "strict custom help/version options work consistently across short and long forms" {
+    var cmd = Cli.new("demo", "1", "")
+    var pure = PureCli.new("demo", "1", "")
+    cmd.opt("help", "h", "", "Help topic")
+    pure.opt("help", "h", "", "Help topic")
+    cmd.opt("version", "V", "", "Version format")
+    pure.opt("version", "V", "", "Version format")
+    cmd.strict(true)
+    pure.strict(true)
+
+    var a_long = StrVec.new()
+    a_long.push("--help")
+    a_long.push("topics")
+    a_long.push("--version=json")
+    assert cmd.parse_args(a_long) && pure.parse_args(a_long)
+    assert cmd.has("help") && pure.has("help")
+    assert str.eq(cmd.get("help"), "topics") && str.eq(pure.get("help"), "topics")
+    assert cmd.has("version") && pure.has("version")
+    assert str.eq(cmd.get("version"), "json") && str.eq(pure.get("version"), "json")
+    assert !cmd.wants_help() && !pure.wants_help()
+    assert !cmd.wants_version() && !pure.wants_version()
+    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+
+    var a_short = StrVec.new()
+    a_short.push("-h")
+    a_short.push("topics")
+    a_short.push("-V")
+    a_short.push("short")
+    assert cmd.parse_args(a_short) && pure.parse_args(a_short)
+    assert cmd.has("help") && pure.has("help")
+    assert str.eq(cmd.get("help"), "topics") && str.eq(pure.get("help"), "topics")
+    assert cmd.has("version") && pure.has("version")
+    assert str.eq(cmd.get("version"), "short") && str.eq(pure.get("version"), "short")
+    assert !cmd.wants_help() && !pure.wants_help()
+    assert !cmd.wants_version() && !pure.wants_version()
+
+    var a_eq = StrVec.new()
+    a_eq.push("--help=commands")
+    assert cmd.parse_args(a_eq) && pure.parse_args(a_eq)
+    assert str.eq(cmd.get("help"), "commands") && str.eq(pure.get("help"), "commands")
+    assert !cmd.wants_help() && !pure.wants_help()
+
+    var a_miss = StrVec.new()
+    a_miss.push("--help")
+    assert !cmd.parse_args(a_miss) && !pure.parse_args(a_miss)
+    assert str.eq(cmd.errors(), "missing value for --help")
+    assert str.eq(pure.errors(), "missing value for --help")
+}
+
+test "strict errors().contains(), errors().lines(), and repeated strict-error parse loops" {
+    var cmd = Cli.new("demo", "1", "")
+    var pure = PureCli.new("demo", "1", "")
+    cmd.flag("verbose", "v", "")
+    pure.flag("verbose", "v", "")
+    cmd.opt("port", "p", "3000", "")
+    pure.opt("port", "p", "3000", "")
+    cmd.strict(true)
+    pure.strict(true)
+
+    // Valid parse: empty errors(), contains() false, lines() empty
+    var ok = StrVec.new()
+    ok.push("-v")
+    ok.push("--port=8080")
+    assert cmd.parse_args(ok) && pure.parse_args(ok)
+    assert !cmd.errors().contains("unknown")
+    assert !pure.errors().contains("unknown")
+    assert cmd.errors().lines().len() == 0
+    assert pure.errors().lines().len() == 0
+
+    // Repeated strict-error parse loop exercising all error paths + method chaining on errors()
+    var iter: i64 = 0
+    while iter < 200 {
+        var bad = StrVec.new()
+        bad.push("--bad-" + str.from_i64(iter))
+        bad.push("--verbose=1")
+        bad.push("-é")
+        bad.push("--port")
+        assert !cmd.parse_args(bad)
+        assert !pure.parse_args(bad)
+        assert cmd.errors().contains("unknown option: --bad-" + str.from_i64(iter))
+        assert pure.errors().contains("unknown option: --bad-" + str.from_i64(iter))
+        assert cmd.errors().contains("flag takes no value: --verbose")
+        assert cmd.errors().contains("unknown option: -é")
+        assert cmd.errors().contains("missing value for --port")
+        let cl = cmd.errors().lines()
+        let pl = pure.errors().lines()
+        assert cl.len() == 4 && pl.len() == 4
+        assert str.eq(cl.get(0), "unknown option: --bad-" + str.from_i64(iter))
+        assert str.eq(cl.get(1), "flag takes no value: --verbose")
+        assert str.eq(cl.get(2), "unknown option: -é")
+        assert str.eq(cl.get(3), "missing value for --port")
+        assert str.eq(pl.get(0), cl.get(0))
+        assert str.eq(pl.get(3), cl.get(3))
+        iter += 1
+    }
+
+    // Final valid parse clears all accumulated error state
+    assert cmd.parse_args(ok) && pure.parse_args(ok)
+    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+}
+
 // ===========================================================================
 // 5. `std.cli_pure` ANSI Styling, 24-bit RGB, strip_ansi & Terminal Env Helpers
 // ===========================================================================
