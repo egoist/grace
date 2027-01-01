@@ -166,8 +166,10 @@ fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
             stats.div0 = g_proved_div0.len()
             stats.preconds = g_proved_preconds
             stats.refines = g_proved_refines
-            check_cache_store(cache, stats)
-            check_cache_fast_store(path, target, cache)
+            if diag_warn_count() == 0 {
+                check_cache_store(cache, stats)
+                check_cache_fast_store(path, target, cache)
+            }
         }
     }
 

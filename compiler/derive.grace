@@ -2288,10 +2288,10 @@ fn drv_gen_enum_debug_body(enode: i64, self_sym: i64, mid: i64) -> i64 {
             }
             arm_s.push(d_stmt_expr(d_mcall1(d_path(DS_SB_VAR, st, en), DS_PUSH_BYTE, d_lit_int(41, st, en), st, en), st, en))
         }
-        arms.push(drv_match_arm(pat, d_block(arm_s, d_lit_int(0, st, en), st, en), st, en))
+        arms.push(drv_match_arm(pat, d_block(arm_s, -1, st, en), st, en))
         vi += 1
     }
-    arms.push(drv_match_arm(drv_pat_wild(st, en), d_lit_int(0, st, en), st, en))
+    arms.push(drv_match_arm(drv_pat_wild(st, en), d_block(Vec.new(), -1, st, en), st, en))
     let m = ast_new_sym(NK_MATCH, st, en, d_path(self_sym, st, en), 0, 0, 0, 0, 0)
     ast_set_children(m, arms)
     stmts.push(d_stmt_expr(m, st, en))
@@ -2352,10 +2352,10 @@ fn drv_gen_enum_to_json_body(enode: i64, self_sym: i64, mid: i64) -> i64 {
             arm_s.push(d_stmt_expr(d_mcall0(d_path(DS_JB_VAR, st, en), DS_END_ARR, st, en), st, en))
             arm_s.push(d_stmt_expr(d_mcall0(d_path(DS_JB_VAR, st, en), DS_END_OBJ, st, en), st, en))
         }
-        arms.push(drv_match_arm(pat, d_block(arm_s, d_lit_int(0, st, en), st, en), st, en))
+        arms.push(drv_match_arm(pat, d_block(arm_s, -1, st, en), st, en))
         vi += 1
     }
-    arms.push(drv_match_arm(drv_pat_wild(st, en), d_lit_int(0, st, en), st, en))
+    arms.push(drv_match_arm(drv_pat_wild(st, en), d_block(Vec.new(), -1, st, en), st, en))
     let m = ast_new_sym(NK_MATCH, st, en, d_path(self_sym, st, en), 0, 0, 0, 0, 0)
     ast_set_children(m, arms)
     stmts.push(d_stmt_expr(m, st, en))

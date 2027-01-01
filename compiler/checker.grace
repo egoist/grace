@@ -825,6 +825,7 @@ struct ChkCtx {
 
     // Worker-local diagnostics tagged with task index for exact deterministic ordering
     diag_task: Vec[i64],
+    diag_sev: Vec[i64],
     diag_st: Vec[i64],
     diag_en: Vec[i64],
     diag_code: StrVec,
@@ -1049,6 +1050,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         out_vec_elem_stmts: Vec[i64].new(),
         out_vec_elem_vals: Vec[i64].new(),
         diag_task: Vec[i64].new(),
+        diag_sev: Vec[i64].new(),
         diag_st: Vec[i64].new(),
         diag_en: Vec[i64].new(),
         diag_code: StrVec.new(),
@@ -1130,11 +1132,91 @@ fn c_diag_error(mut c: ChkCtx, code: str, msg: str, start: i64, end_pos: i64, he
         return
     }
     c.diag_task.push(c.cur_task_idx)
+    c.diag_sev.push(1)
     c.diag_st.push(start)
     c.diag_en.push(end_pos)
     c.diag_code.push(code)
     c.diag_msg.push(msg)
     c.diag_help.push(help)
+}
+
+fn c_diag_warn(mut c: ChkCtx, code: str, msg: str, start: i64, end_pos: i64, help: str) {
+    if c.is_par == 0 {
+        diag_warn(code, msg, start, end_pos, help)
+        return
+    }
+    c.diag_task.push(c.cur_task_idx)
+    c.diag_sev.push(0)
+    c.diag_st.push(start)
+    c.diag_en.push(end_pos)
+    c.diag_code.push(code)
+    c.diag_msg.push(msg)
+    c.diag_help.push(help)
+}
+
+fn chk_is_user_project_mod(mid: i64) -> bool {
+    if mid < 0 || mid >= g_mod_is_rt.len() { return false }
+    if g_mod_is_rt[mid] != 0 || g_mod_is_std[mid] != 0 { return false }
+    if mid < g_mod_origin.len() && g_mod_origin[mid] != MOD_ORIGIN_ROOT { return false }
+    true
+}
+
+fn chk_is_unused_value_expr(e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_LIT_INT || k == NK_LIT_FLOAT || k == NK_LIT_BOOL || k == NK_LIT_CHAR ||
+       k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_BSTR || k == NK_LIT_CSTR ||
+       k == NK_LIT_TAGSTR || k == NK_LIT_BYTES || k == NK_INTERP_STR ||
+       k == NK_PATH || k == NK_FIELD_ACCESS || k == NK_INDEX ||
+       k == NK_CAST || k == NK_IS || k == NK_RANGE ||
+       k == NK_STRUCT_LIT || k == NK_ARRAY_LIT ||
+       k == NK_CLOSURE || k == NK_VIEW
+    {
+        return true
+    }
+    if k == NK_TUPLE {
+        return ast_clen(e) > 0
+    }
+    if k == NK_UNARY {
+        let op: i64 = g_n_i0[e]
+        return op == UOP_NEG || op == UOP_NOT || op == UOP_BITNOT
+    }
+    if k == NK_BINARY {
+        let op: i64 = g_n_i0[e]
+        if op == BOP_AND || op == BOP_OR || op == BOP_COALESCE {
+            return chk_is_unused_value_expr(g_n_i1[e]) && chk_is_unused_value_expr(g_n_i2[e])
+        }
+        return true
+    }
+    false
+}
+
+fn chk_warn_unused_value(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, tup: i64, is_fn_tail: bool) {
+    if e < 0 || ty == TY_UNIT { return }
+    if chk_is_must_tnode(tnode) { return }
+    if !chk_is_user_project_mod(c.cur_mod) { return }
+    if !chk_is_unused_value_expr(e) { return }
+    let act_lbl = chk_type_label_full(mut c, ty, tnode, tup)
+    let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") ||
+        str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") ||
+        str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") ||
+        str.contains(act_lbl, "unknown") || str.contains(act_lbl, "struct/container")
+    { "Type" } else { act_lbl }
+    let msg = if str.eq(sug_lbl, "Type") {
+        "unused expression value"
+    } else {
+        str.concat("unused expression value of type `", str.concat(act_lbl, "`"))
+    }
+    let help = if is_fn_tail {
+        if c.cur_fn_ret_ty_node < 0 {
+            str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to return this value, or bind with `let _ = ...` to discard it"))
+        } else {
+            str.concat("change the return type to `-> ", str.concat(sug_lbl, "` to return this value, or bind with `let _ = ...` to discard it"))
+        }
+    } else {
+        "bind with `let _ = ...` to explicitly discard this value, or remove it"
+    }
+    c_diag_warn(mut c, "unused_value", msg, g_n_start[e], g_n_end[e], help)
 }
 
 fn chk_init() {
@@ -8739,6 +8821,7 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     var tail_fty: i64 = -1
     let tail: i64 = g_n_i0[blk]
     if tail >= 0 {
+        let errs_before = c.diag_n
         c.checking_tail = is_tail
         c.in_ret_pos = if !discard_tail { in_ret } else { 0 }
         if moved_out { chk_move_begin(mut c, tail, mv_take, mv_pty) }
@@ -8777,6 +8860,8 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
                 g_n_start[tail], g_n_end[tail],
                 "bind it and consume via a `take self` method, return it, or bind with `use`"
             )
+        } else if !blk_diverges && c.diag_n == errs_before {
+            chk_warn_unused_value(mut c, tail, tail_ty, tail_tnode, tail_tup, blk == c.cur_fn_body && c.cur_fn_node >= 0)
         }
     }
     if blk_diverges {
@@ -8902,15 +8987,20 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
     let k: i64 = g_n_kind[st_id]
     if k == NK_STMT_EXPR {
         let ex: i64 = g_n_i0[st_id]
-        let _ = check_expr(mut c, ex, true)
+        let errs_before = c.diag_n
+        let ex_ty = check_expr(mut c, ex, true)
         let ex_div = c.last_diverges != 0
-        if chk_is_must_tnode(c.last_tnode) && !ex_div {
-            c_diag_error(mut c,
-                "unconsumed_must",
-                "discarded `must` linear value without consuming it",
-                g_n_start[st_id], g_n_end[st_id],
-                "bind it and consume via a `take self` method, return it, or bind with `use`"
-            )
+        if !ex_div {
+            if chk_is_must_tnode(c.last_tnode) {
+                c_diag_error(mut c,
+                    "unconsumed_must",
+                    "discarded `must` linear value without consuming it",
+                    g_n_start[st_id], g_n_end[st_id],
+                    "bind it and consume via a `take self` method, return it, or bind with `use`"
+                )
+            } else if c.diag_n == errs_before {
+                chk_warn_unused_value(mut c, ex, ex_ty, c.last_tnode, c.last_tup, false)
+            }
         }
         c.last_diverges = if ex_div { 1 } else { 0 }
         return
@@ -13466,6 +13556,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             chk_pat_types(mut c, g_n_i0[arm], scrut_fty, mark)
             if gd >= 0 { let _ = check_expr(mut c, gd, false) }
             let abody: i64 = g_n_i2[arm]
+            let arm_errs_before = c.diag_n
             c.checking_tail = is_tail
             c.in_ret_pos = in_ret
             if moved_out { chk_move_begin(mut c, abody, mv_take, mv_pty) }
@@ -13479,6 +13570,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
+            if discarded && !arm_exits && g_n_kind[abody] != NK_BLOCK && c.diag_n == arm_errs_before {
+                chk_warn_unused_value(mut c, abody, aty, atnode, atup, false)
+            }
             if c.hole_loc.len() + holes_pre.len() > 0 {
                 if !arm_exits {
                     let holes_arm = chk_holes_copy(c)
@@ -15148,6 +15242,7 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
         c.cur_fn_node = -1
         c.cur_fn_has_ens = 0
         c.cur_fn_is_main_or_test = 0
+        c.cur_fn_is_generic_tmpl = 0
         c.cur_fn_effs.clear()
         c.active_with_effs.clear()
         c.loop_broke.clear()
@@ -16122,13 +16217,23 @@ pub fn check_module(mod_node: i64) -> i64 {
             while dk < total_diags {
                 let ww = d_w[dk]
                 let ii = d_i[dk]
-                diag_error(
-                    workers[ww].diag_code.get(ii),
-                    workers[ww].diag_msg.get(ii),
-                    workers[ww].diag_st[ii],
-                    workers[ww].diag_en[ii],
-                    workers[ww].diag_help.get(ii)
-                )
+                if workers[ww].diag_sev[ii] == 0 {
+                    diag_warn(
+                        workers[ww].diag_code.get(ii),
+                        workers[ww].diag_msg.get(ii),
+                        workers[ww].diag_st[ii],
+                        workers[ww].diag_en[ii],
+                        workers[ww].diag_help.get(ii)
+                    )
+                } else {
+                    diag_error(
+                        workers[ww].diag_code.get(ii),
+                        workers[ww].diag_msg.get(ii),
+                        workers[ww].diag_st[ii],
+                        workers[ww].diag_en[ii],
+                        workers[ww].diag_help.get(ii)
+                    )
+                }
                 dk += 1
             }
         }

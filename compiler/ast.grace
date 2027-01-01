@@ -646,6 +646,7 @@ pub static mut g_diag_code: StrVec = 0
 pub static mut g_diag_msg: StrVec  = 0
 pub static mut g_diag_help: StrVec = 0
 pub static mut g_diag_file: StrVec = 0
+static mut g_diag_warn_spans: HashSet = 0
 pub static mut g_diag_quiet: i64 = 0 // 1 = render nothing; `opt-check` reads the errors itself
 
 // Multi-file source span registry (maps global byte offsets -> exact imported file + text)
@@ -1715,6 +1716,7 @@ pub fn ast_init() {
         g_diag_msg.clear()
         g_diag_help.clear()
         g_diag_file.clear()
+        g_diag_warn_spans.clear()
         g_src_base.clear()
         g_src_end.clear()
         g_src_path.clear()
@@ -1869,6 +1871,7 @@ pub fn ast_init() {
     g_diag_msg  = StrVec.with_capacity(64)
     g_diag_help = StrVec.with_capacity(64)
     g_diag_file = StrVec.with_capacity(64)
+    g_diag_warn_spans = HashSet.with_capacity(64)
 
     g_src_base  = Vec.with_capacity(32)
     g_src_end   = Vec.with_capacity(32)
@@ -2756,6 +2759,7 @@ pub fn diag_clear() {
     g_diag_msg.clear()
     g_diag_help.clear()
     g_diag_file.clear()
+    g_diag_warn_spans.clear()
 }
 
 pub fn diag_error(code: str, msg: str, start: i64, end_pos: i64, help: str) {
@@ -2769,6 +2773,21 @@ pub fn diag_error(code: str, msg: str, start: i64, end_pos: i64, help: str) {
 }
 
 pub fn diag_warn(code: str, msg: str, start: i64, end_pos: i64, help: str) {
+    // Deduplicate identical warnings at the same source span (e.g. generic
+    // monomorphizations or unrolled `comptime for` bodies).
+    let skey = (start << 32) | (end_pos & 0xFFFFFFFF)
+    if g_diag_warn_spans.contains(skey) {
+        var i: i64 = 0
+        let total = g_diag_sev.len()
+        while i < total {
+            if g_diag_sev[i] == 0 && g_diag_st[i] == start && g_diag_en[i] == end_pos && str.eq(g_diag_code.get(i), code) {
+                return
+            }
+            i += 1
+        }
+    } else {
+        g_diag_warn_spans.insert(skey)
+    }
     g_diag_sev.push(0)
     g_diag_st.push(start)
     g_diag_en.push(end_pos)
@@ -2784,6 +2803,17 @@ pub fn diag_error_count() -> i64 {
     let total = g_diag_sev.len()
     while i < total {
         if g_diag_sev[i] == 1 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn diag_warn_count() -> i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    let total = g_diag_sev.len()
+    while i < total {
+        if g_diag_sev[i] == 0 { n += 1 }
         i += 1
     }
     n

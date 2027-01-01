@@ -482,3 +482,305 @@ test "fn main() exits 0 while fn main() -> i64 returns exit code (native & wasm3
     assert sb3.call("check_ok", []) == 0
     assert sb3.call("check_err", []) == 7
 }
+
+fn count_substr(hay: str, needle: str) -> i64 {
+    let nlen = str.len(needle)
+    if nlen == 0 { return 0 }
+    var cnt: i64 = 0
+    var pos: i64 = 0
+    while true {
+        let hit = str.find_from(hay, needle, pos)
+        if hit < 0 { break }
+        cnt += 1
+        pos = hit + nlen
+    }
+    cnt
+}
+
+fn expect_unused_warn(dir: str, name: str, src: str, want_count: i64, extra_substr: str) with fs.Write {
+    let path = fs.path_join(dir, name + ".grace")
+    assert fs.write_text(path, src)
+    let rc = run_grace(["check", path])
+    let out = sys.last_stderr() + sys.last_stdout()
+    assert(rc == 0, name + ": expected check exit 0, got " + str.from_i64(rc) + ":\n" + out)
+    let got = count_substr(out, "warning[unused_value]")
+    assert(got == want_count, name + ": expected " + str.from_i64(want_count) + " warning[unused_value], got " + str.from_i64(got) + ":\n" + out)
+    if str.len(extra_substr) > 0 {
+        assert(str.contains(out, extra_substr), name + ": expected `" + extra_substr + "` in:\n" + out)
+    }
+}
+
+fn expect_no_warn(dir: str, name: str, src: str) with fs.Write {
+    let path = fs.path_join(dir, name + ".grace")
+    assert fs.write_text(path, src)
+    let rc = run_grace(["check", path])
+    let out = sys.last_stderr() + sys.last_stdout()
+    assert(rc == 0, name + ": expected check exit 0, got " + str.from_i64(rc) + ":\n" + out)
+    assert(!str.contains(out, "warning["), name + ": expected 0 warnings, got:\n" + out)
+}
+
+test "warning[unused_value]: discarded pure values, tailored hints, suppression, and non-warnings" {
+    let d = work_dir("unused_val")
+    defer { let _ = fs.remove_all(d) }
+
+    // 1. Omitted return type: fn calculate() { 6 * 7 } warns with `add -> i64` and exits 0 on check & build
+    let calc_path = fs.path_join(d, "calc_omit.grace")
+    let calc_src = "fn calculate() { 6 * 7 }\nfn main() { calculate() }\n"
+    assert fs.write_text(calc_path, calc_src)
+    let crc = run_grace(["check", calc_path])
+    let cout = sys.last_stderr() + sys.last_stdout()
+    assert(crc == 0, "calc_omit check failed:\n" + cout)
+    assert(count_substr(cout, "warning[unused_value]") == 1, "calc_omit expected 1 warning:\n" + cout)
+    assert(str.contains(cout, "functions without `-> Type` return `()`; add `-> i64` to return this value, or bind with `let _ = ...` to discard it"), "calc_omit hint mismatch:\n" + cout)
+    let calc_bin = fs.path_join(d, "calc_omit_bin")
+    let brc = run_grace(["build", calc_path, "-o", calc_bin])
+    let bout = sys.last_stderr() + sys.last_stdout()
+    assert(brc == 0, "calc_omit build failed:\n" + bout)
+    assert(count_substr(bout, "warning[unused_value]") == 1, "calc_omit build expected 1 warning:\n" + bout)
+    assert(sys.exec_capture([calc_bin]) == 0, "calc_omit binary should exit 0")
+
+    // 2. Explicit `-> ()`: warns with `change the return type to -> i64`
+    expect_unused_warn(d, "calc_explicit_unit",
+        "fn calculate() -> () { 6 * 7 }\nfn main() { calculate() }\n",
+        1,
+        "change the return type to `-> i64` to return this value, or bind with `let _ = ...` to discard it"
+    )
+
+    // 3. Non-syntax type labels (`fn`, `struct/container`) map cleanly to `-> Type`
+    let fn_tail_path = fs.path_join(d, "fn_tail_hint.grace")
+    assert fs.write_text(fn_tail_path, "fn noop() {}\nfn f() { noop }\nfn g() { [1, 2] }\nfn main() { f(); g() }\n")
+    let ft_rc = run_grace(["check", fn_tail_path])
+    let ft_out = sys.last_stderr() + sys.last_stdout()
+    assert(ft_rc == 0, "fn_tail_hint failed:\n" + ft_out)
+    assert(count_substr(ft_out, "warning[unused_value]") == 2, "fn_tail_hint expected 2 warnings:\n" + ft_out)
+    assert(str.contains(ft_out, "add `-> Type`"), "fn_tail_hint expected add -> Type:\n" + ft_out)
+    assert(!str.contains(ft_out, "-> fn`") && !str.contains(ft_out, "-> struct/container`"), "fn_tail_hint invalid type suggestion:\n" + ft_out)
+
+    // 4. Semicolon-terminated, mid-block, if, match (non-block & block arm without double warn), loops, with, closure `-> ()`
+    expect_unused_warn(d, "semi_expr",
+        "fn f() { 6 * 7; }\nfn main() { f() }\n",
+        1,
+        "bind with `let _ = ...` to explicitly discard this value, or remove it"
+    )
+    expect_unused_warn(d, "mid_block_expr",
+        "fn f(x: i64) {\n    x + 1\n    println(x)\n}\nfn main() { f(5) }\n",
+        1,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "void_match_nonblock",
+        "fn f(x: i64) {\n    match x { 0 => 42, _ => 0 }\n}\nfn main() { f(0) }\n",
+        2,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "void_match_block_no_double",
+        "fn f(x: i64) {\n    match x { 0 => { 42 }, _ => () }\n}\nfn main() { f(0) }\n",
+        1,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "if_no_else_pure",
+        "fn f(cond: bool) {\n    if cond { 42 }\n}\nfn main() { f(true) }\n",
+        1,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "if_else_void_pure",
+        "fn f(cond: bool) {\n    if cond { 42 } else { 99 }\n}\nfn main() { f(true) }\n",
+        2,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "closure_explicit_unit_tail",
+        "fn main() {\n    let cb = |x: i64| -> () { x * 2 }\n    cb(3)\n}\n",
+        1,
+        "bind with `let _ = ...`"
+    )
+    expect_unused_warn(d, "pure_expr_kinds",
+        "use std.prelude.{Option}\n" +
+        "struct Pt { x: i64 }\n" +
+        "fn main() {\n" +
+        "    let p = Pt { x: 1 }\n" +
+        "    let v = [10, 20]\n" +
+        "    let o = Option[i64].Some(5)\n" +
+        "    let a = true\n" +
+        "    let b = false\n" +
+        "    p.x;\n" +
+        "    v[0];\n" +
+        "    -p.x;\n" +
+        "    !a;\n" +
+        "    a && b;\n" +
+        "    a || b;\n" +
+        "    p.x as f64;\n" +
+        "    o is .Some(_);\n" +
+        "    0..5;\n" +
+        "    Pt { x: 2 };\n" +
+        "    (1, 2);\n" +
+        "    |z: i64| z + 1;\n" +
+        "    println(p.x)\n" +
+        "}\n",
+        12,
+        "bind with `let _ = ...`"
+    )
+
+    // 5. Suppression via `let _ = ...` produces 0 warnings
+    expect_no_warn(d, "suppress_let_wild",
+        "fn calculate() { let _ = 6 * 7 }\n" +
+        "fn mid(x: i64) { let _ = x + 1; println(x) }\n" +
+        "fn main() { calculate(); mid(2) }\n"
+    )
+
+    // 6. Non-warnings: (), unit-typed vars, calls, short-circuit with calls, assignments, control flow
+    expect_no_warn(d, "non_warnings",
+        "use std.prelude.{Option}\n" +
+        "fn noop() {}\n" +
+        "fn do_work() -> bool { println(1); true }\n" +
+        "fn get_i64() -> i64 { 42 }\n" +
+        "fn unit_var() {\n" +
+        "    let u = noop()\n" +
+        "    u\n" +
+        "}\n" +
+        "fn unit_lit() {\n" +
+        "    ();\n" +
+        "    ()\n" +
+        "}\n" +
+        "fn calls_and_short_circuit(cond: bool) {\n" +
+        "    var x: i64 = 0\n" +
+        "    x = 1\n" +
+        "    x += 2\n" +
+        "    var v = [1, 2]\n" +
+        "    v.push(x)\n" +
+        "    get_i64()\n" +
+        "    cond && do_work()\n" +
+        "    cond || do_work()\n" +
+        "    do_work() && cond\n" +
+        "    let o = Option[bool].None\n" +
+        "    o ?? do_work()\n" +
+        "    if cond { return }\n" +
+        "    match x {\n" +
+        "        0 => noop(),\n" +
+        "        _ => (),\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    unit_var()\n" +
+        "    unit_lit()\n" +
+        "    calls_and_short_circuit(false)\n" +
+        "}\n"
+    )
+
+    // 7. `must` types only emit `error[unconsumed_must]`, never a duplicate `warning[unused_value]`
+    let must_path = fs.path_join(d, "must_no_dup_warn.grace")
+    assert fs.write_text(must_path,
+        "must struct Tok { id: i64 }\n" +
+        "impl Tok { fn close(take self) {} }\n" +
+        "fn bad_tail() { Tok { id: 1 } }\n" +
+        "fn bad_stmt() { Tok { id: 2 }; }\n" +
+        "fn main() { bad_tail(); bad_stmt() }\n"
+    )
+    let mrc = run_grace(["check", must_path])
+    let mout = sys.last_stderr() + sys.last_stdout()
+    assert(mrc != 0, "must_no_dup_warn expected failure")
+    assert(str.contains(mout, "error[unconsumed_must]"), "must_no_dup_warn expected unconsumed_must:\n" + mout)
+    assert(!str.contains(mout, "warning[unused_value]"), "must_no_dup_warn must not duplicate warning[unused_value]:\n" + mout)
+
+    // 8. Error-cascade suppression: an expression that already produced an error must not also emit warning[unused_value]
+    let err_path = fs.path_join(d, "err_no_warn_cascade.grace")
+    assert fs.write_text(err_path, "fn bad() { 1 + \"oops\" }\nfn main() { bad() }\n")
+    let erc = run_grace(["check", err_path])
+    let eout = sys.last_stderr() + sys.last_stdout()
+    assert(erc != 0, "err_no_warn_cascade expected failure")
+    assert(str.contains(eout, "error["), "err_no_warn_cascade expected error:\n" + eout)
+    assert(!str.contains(eout, "warning[unused_value]"), "err_no_warn_cascade must not cascade warning[unused_value]:\n" + eout)
+
+    // 9. Generic function instantiated multiple times emits only 1 warning (no duplicate per monomorphization)
+    expect_unused_warn(d, "generic_single_warn",
+        "fn calc[T](x: T) {\n" +
+        "    6 * 7\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    calc(1)\n" +
+        "    calc(\"hello\")\n" +
+        "    calc(true)\n" +
+        "}\n",
+        1,
+        "add `-> i64`"
+    )
+
+    // 10. Local imported module in root package IS warned, while third-party `Dep` is NOT warned
+    let mod_dir = fs.path_join(d, "local_mod")
+    assert fs.mkdir_all(mod_dir)
+    assert fs.write_text(fs.path_join(mod_dir, "helper.grace"), "pub fn calc() { 6 * 7 }\n")
+    expect_unused_warn(mod_dir, "use_local_mod",
+        "use helper\nfn main() { helper.calc() }\n",
+        1,
+        "helper.grace"
+    )
+    let dep_root = fs.path_join(d, "pkg_dep_test")
+    let dep_dir = fs.path_join(dep_root, "third_party")
+    let app_dir = fs.path_join(dep_root, "app")
+    assert fs.mkdir_all(fs.path_join(dep_dir, "src")) && fs.mkdir_all(fs.path_join(app_dir, "src"))
+    assert fs.write_text(fs.path_join(dep_dir, "package.grace"),
+        "Package {\n    name: \"third_party\"\n    version: \"0.1.0\"\n    entry: \"src/lib.grace\"\n}\n")
+    assert fs.write_text(fs.path_join(dep_dir, "src/lib.grace"), "pub fn dep_calc() { 6 * 7 }\n")
+    assert fs.write_text(fs.path_join(app_dir, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    deps: {\n        \"third_party\": Dep { path: \"../third_party\", caps: [] }\n    }\n}\n")
+    let app_main = fs.path_join(app_dir, "src/main.grace")
+    assert fs.write_text(app_main, "use third_party\nfn main() { third_party.dep_calc() }\n")
+    let drc = run_grace(["check", app_main])
+    let dout = sys.last_stderr() + sys.last_stdout()
+    assert(drc == 0, "third_party dep check failed:\n" + dout)
+    assert(!str.contains(dout, "warning[unused_value]"), "third-party dep must not emit warning[unused_value]:\n" + dout)
+
+    // 11. Parallel checker path (nw > 1): large module + multi-instantiated generic emits warnings cleanly without failing
+    var par_sb = StringBuilder.with_capacity(24576)
+    par_sb.push_str("fn target() { 6 * 7 }\n")
+    par_sb.push_str("fn gtarget[T](x: T) { 2 + 3 }\n")
+    var pi: i64 = 0
+    while pi < 24 {
+        par_sb.push_str("fn pad_")
+        par_sb.push_i64(pi)
+        par_sb.push_str("(a: i64) -> i64 {\n")
+        var pj: i64 = 0
+        while pj < 25 {
+            par_sb.push_str("    let v_")
+            par_sb.push_i64(pj)
+            par_sb.push_str(" = a + ")
+            par_sb.push_i64(pj)
+            par_sb.push_str("\n")
+            pj += 1
+        }
+        par_sb.push_str("    a + v_24\n}\n")
+        pi += 1
+    }
+    par_sb.push_str("fn main() { target(); gtarget(1); gtarget(\"a\"); let _ = pad_0(1) }\n")
+    expect_unused_warn(d, "parallel_checker_warn", par_sb.finish(), 2, "add `-> i64`")
+}
+
+test "warning[unused_value]: grace lint warning count and repeated check/build cache behavior" {
+    let d = work_dir("lint_cache")
+    defer { let _ = fs.remove_all(d) }
+
+    let p = fs.path_join(d, "warn_prog.grace")
+    assert fs.write_text(p, "fn calculate() { 6 * 7 }\nfn main() { calculate() }\n")
+
+    // grace lint must report the checker warning accurately (not `0 warnings`)
+    let lrc = run_grace(["lint", p])
+    let lout = sys.last_stderr() + sys.last_stdout()
+    assert(lrc == 0, "lint expected exit 0:\n" + lout)
+    assert(count_substr(lout, "warning[unused_value]") == 1, "lint expected 1 warning[unused_value]:\n" + lout)
+    assert(str.contains(lout, "(0 errors, 1 warnings)"), "lint expected `(0 errors, 1 warnings)` in:\n" + lout)
+
+    // Repeated `grace check` must re-emit the warning (never hidden by check cache)
+    let c1 = run_grace(["check", p])
+    let o1 = sys.last_stderr() + sys.last_stdout()
+    assert(c1 == 0 && count_substr(o1, "warning[unused_value]") == 1, "first check failed:\n" + o1)
+    let c2 = run_grace(["check", p])
+    let o2 = sys.last_stderr() + sys.last_stdout()
+    assert(c2 == 0 && count_substr(o2, "warning[unused_value]") == 1, "second check hid warning via cache:\n" + o2)
+
+    // Repeated `grace build` must re-emit the warning (never hidden by native cache)
+    let out_bin = fs.path_join(d, "warn_prog_bin")
+    let b1 = run_grace(["build", p, "-o", out_bin])
+    let bo1 = sys.last_stderr() + sys.last_stdout()
+    assert(b1 == 0 && count_substr(bo1, "warning[unused_value]") == 1, "first build failed:\n" + bo1)
+    let b2 = run_grace(["build", p, "-o", out_bin])
+    let bo2 = sys.last_stderr() + sys.last_stdout()
+    assert(b2 == 0 && count_substr(bo2, "warning[unused_value]") == 1, "second build hid warning via cache:\n" + bo2)
+}

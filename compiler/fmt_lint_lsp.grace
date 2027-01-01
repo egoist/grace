@@ -135,7 +135,7 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
     fl_apply_pkg_ast(pkg_ast)
     let errs = check_module(mod_node)
 
-    var warns: i64 = 0
+    var warns: i64 = diag_warn_count()
     let n = ast_clen(mod_node)
     var i: i64 = 0
     while i < n {
@@ -1009,12 +1009,18 @@ fn lsp_publish_diags(uri: str, src: str) with fs.Read {
     sb.push_str("\",\"diagnostics\":[")
     let total = g_diag_sev.len()
     let slen = str.len(src)
+    var emitted: i64 = 0
     var i: i64 = 0
     while i < total {
-        if i > 0 { sb.push_byte(44) }
         var st: i64 = g_diag_st[i]
+        // Diagnostics from imported modules live at byte offsets > slen; skip them
+        // so we never publish another file's warning/error onto `uri` at EOF.
+        if st > slen {
+            i += 1
+            continue
+        }
+        if emitted > 0 { sb.push_byte(44) }
         if st < 0 { st = 0 }
-        if st > slen { st = slen }
         var line: i64 = 0
         var col: i64 = 0
         var p: i64 = 0
@@ -1037,6 +1043,7 @@ fn lsp_publish_diags(uri: str, src: str) with fs.Read {
         sb.push_str(",\"source\":\"grace\",\"message\":\"")
         sb.push_str(lsp_json_escape(g_diag_msg.get(i)))
         sb.push_str("\"}")
+        emitted += 1
         i += 1
     }
     sb.push_str("]}}")

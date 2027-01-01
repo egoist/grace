@@ -316,9 +316,9 @@ fn compile_program(
     // The key covers the compiler image and every parsed source, so a hit is
     // the output of an earlier successful check and needs no second check.
     var cache = ""
-    if cold_cache && diag_error_count() == 0 {
+    if cold_cache && diag_error_count() == 0 && diag_warn_count() == 0 {
         native_cache_prefetch_identity()
-    } else if !emit_mir && !supercompile && !str.eq(path, "<repl>") && diag_error_count() == 0 {
+    } else if !emit_mir && !supercompile && !str.eq(path, "<repl>") && diag_error_count() == 0 && diag_warn_count() == 0 {
         cache = native_cache_path(path, level, checked, tests, target, cache_triple)
         if native_cache_restore_ex(cache, out, !target_wasm(target)) {
             native_cache_fast_store(path, level, checked, tests, target, cache_triple, cache, srv_fns)
@@ -359,6 +359,7 @@ fn compile_program(
     let rendered = diag_render_all(src, path)
     if str.len(rendered) > 0 { io.eprint(rendered) }
     if errs > 0 { return false }
+    let had_warns = diag_warn_count() > 0
     diag_clear()
     effects_finalize_for_codegen()
     for f in wasm_exports { g_n_i0[f] = g_n_i0[f] | FN_EXPORT }
@@ -608,11 +609,11 @@ fn compile_program(
             }
         }
     }
-    if ok && !has_inline_static && cold_cache {
+    if ok && !has_inline_static && !had_warns && cold_cache {
         native_cache_await_identity()
         cache = native_cache_path(path, level, checked, tests, target, cache_triple)
     }
-    if ok && !has_inline_static && str.len(cache) > 0 {
+    if ok && !has_inline_static && !had_warns && str.len(cache) > 0 {
         native_cache_store(cache, tmp)
         native_cache_fast_store(path, level, checked, tests, target, cache_triple, cache, srv_fns)
     }
