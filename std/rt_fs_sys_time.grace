@@ -2057,6 +2057,15 @@ pub fn grace_sys_unset_env(name: str) -> i64 {
     1
 }
 
+pub fn grace_sys_isatty(fd: i64) -> i64 {
+    // TCGETS reads kernel termios (36 bytes on x86-64 and arm64).
+    let tcgets = 0x5401
+    let termios = __mem.stack_alloc(64)
+    var r = __sys.call3(SYS_IOCTL, fd, tcgets, termios)
+    while r == -EINTR { r = __sys.call3(SYS_IOCTL, fd, tcgets, termios) }
+    if r == 0 { 1 } else { 0 }
+}
+
 /// Returns the current Linux process ID (`SYS_getpid`).
 pub fn grace_sys_pid() -> i64 {
     __sys.call0(SYS_GETPID)

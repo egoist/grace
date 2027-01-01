@@ -51,6 +51,13 @@ pub fn unset_env(name: str) -> bool {
     __rt.sys_unset_env(name)
 }
 
+/// Returns true if fd refers to a terminal (0 stdin, 1 stdout, 2 stderr).
+/// Windows supports only these three standard streams. Web always returns false.
+pub fn isatty(fd: i64) -> bool {
+    if fd < 0 || fd > 2147483647 { return false }
+    __rt.sys_isatty(fd)
+}
+
 /// Returns the current operating system process ID.
 pub fn pid() -> i64 {
     __rt.sys_pid()

@@ -937,6 +937,13 @@ pub fn grace_sys_unset_env(name: str) -> i64 {
     if ok { 1 } else { 0 }
 }
 
+pub fn grace_sys_isatty(fd: i64) -> i64 {
+    if fd < 0 || fd > 2 { return 0 }
+    let h = GetStdHandle(-10 - fd)
+    var mode: i64 = 0
+    if win_u32(GetConsoleMode(h, __mem.addr_of(mode))) != 0 { 1 } else { 0 }
+}
+
 pub fn grace_sys_pid() -> i64 { win_u32(GetCurrentProcessId()) }
 pub fn grace_sys_arch() -> str {
     if ARCH_ARM64 != 0 { return dup_str("aarch64") }

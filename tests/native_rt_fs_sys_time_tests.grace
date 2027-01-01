@@ -10,6 +10,23 @@ use std.fs
 use std.sys
 use std.time
 
+test "isatty recognizes a Linux pseudoterminal master when available" {
+    var master = File.open("/dev/ptmx")
+    if master.fd >= 0 {
+        assert sys.isatty(master.fd)
+        master.close()
+    }
+}
+
+test "isatty rejects invalid descriptors and non-terminal devices" {
+    assert !sys.isatty(-1)
+    assert !sys.isatty(4294967296)
+    var file = File.open("/dev/null")
+    assert file.fd >= 0
+    assert !sys.isatty(file.fd)
+    file.close()
+}
+
 test "standard modules resolve the native runtime entry points" {
     assert sys.argc() == grace_sys_argc()
     assert str.eq(sys.arg(0), grace_sys_arg(0))

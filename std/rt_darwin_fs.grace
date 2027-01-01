@@ -45,6 +45,7 @@ extern "C" {
     fn realpath(path: i64, buf: i64) -> i64
     fn getcwd(buf: i64, len: i64) -> i64
     fn chdir(path: i64) -> i64
+    fn isatty(fd: i64) -> i64
     fn getpid() -> i64
     fn geteuid() -> i64
     fn sysconf(name: i64) -> i64
@@ -827,6 +828,7 @@ pub fn grace_sys_unset_env(name: str) -> i64 {
     1
 }
 
+pub fn grace_sys_isatty(fd: i64) -> i64 { c_int(isatty(fd)) }
 pub fn grace_sys_pid() -> i64 { c_int(getpid()) }
 pub fn grace_sys_arch() -> str {
     if ARCH_ARM64 == 0 { return dup_str("x86_64") }

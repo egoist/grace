@@ -331,6 +331,7 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "fs_is_file") || str.eq(method, "fs_is_dir") || str.eq(method, "fs_rename") ||
         str.eq(method, "fs_hard_link") || str.eq(method, "fs_chmod_exec") || str.eq(method, "fs_remove_all") ||
         str.eq(method, "fs_append_text") || str.eq(method, "fs_glob_match") ||
+        str.eq(method, "sys_isatty") ||
         str.eq(method, "sys_has_env") || str.eq(method, "sys_stdin_eof") ||
         str.eq(method, "sys_set_env") || str.eq(method, "sys_unset_env") || str.eq(method, "sys_chdir") ||
         str.eq(method, "cli_term_is_tty") || str.eq(method, "cli_term_color_enabled") ||
