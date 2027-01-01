@@ -236,6 +236,12 @@ FieldProjItem ::= [ 'mut' ] FieldPath
 FieldPath    ::= IDENT { '.' IDENT }
 ```
 
+**Return-type rules for named functions & `main`:**
+- Omitting `-> Type` on any named `fn` declaration (free functions, methods, trait methods, `extern fn`, and `fn main()`) is equivalent to writing `-> ()` (unit). Named function return types are **never** inferred from the function body; closures (`|x| expr`, `{ x => expr }`) continue to infer their return type when `-> Type` is omitted.
+- Inside a unit-returning function (`fn f()` or `fn f() -> ()`), `return <expr>` with a non-unit expression and expression-bodied `fn f() = <expr>` with a non-unit expression are rejected with `error[type_mismatch]`. Bare `return` and `return ()` are valid; bare `return` inside a non-unit function is rejected with `error[type_mismatch]`.
+- Because semicolons are optional, block-bodied unit functions evaluate and discard a trailing non-`must` expression statement (for example `items.push(x)` at the end of a void block) rather than treating it as a return value.
+- `fn main()` returns `()`, discards its body, and exits with status `0` across native and Wasm targets. Declare `fn main() -> i64` to return an explicit process exit code.
+
 ### 3.4 Generics & Bounds
 
 ```ebnf
@@ -710,6 +716,7 @@ Computed automatically from fields (cannot be hand-implemented, except via trust
 - `Sync`: safe to share `ref` across threads/tasks.
 
 > **v0.5.5 Status (Type System & Representation):**
+> - **Unit type `()`:** Distinct from unknown/generic/never types (`error[type_mismatch]` whenever a `()` value is assigned to a non-unit type, returned from a non-unit function, passed as a non-unit argument, used in operators/conditions/indexing/field access, or when a unit-returning `fn` is used where `fn(...) -> T` is expected). Omitting `-> Type` on a named `fn` defaults to `()` (never body-inferred; closures still infer return types). Void `throws` functions (`fn f() throws E`) and `fn main()` discard their body and return `0` on the ok path without leaking expression values.
 > - **Strings (`Str`, `StrSlice`, `str`):** `std.str` ships the **24-byte 23B-SSO `Str`** owned string and **16-byte zero-copy `StrSlice`** (with `s[a..b]`/`s[a..=b]` slicing and interior-NUL safety). Bare `str` remains a NUL-terminated UTF-8 pointer (with SIMD short-string fast paths and per-thread length caching in `std/rt_str.grace`) for zero-overhead C/runtime ABI interop.
 > - **`dyn Trait`:** Implemented via `compiler/mono.grace` as a **tagged dispatch struct** (`__dyn_<Trait> { __tag, __data }`) with switch dispatch (portable across x86-64, ARM64, and Wasm32).
 > - **Niche optimization & Enum RAII:** Two-variant enums whose first variant is unit and second carries a single non-null pointer payload (`Option[Struct]`, `Option[Vec[T]]`, `Option[LockGuard[T]]`, `Option[str]`, etc.) use a **zero-allocation direct pointer niche** (`None == 0`, `Some(ptr) == ptr`), and recursive 2-variant enums use arena-compatible niche packing. All payload enums that own something, recursive ones included, synthesize deterministic `__drop` destructors (long lists are dropped in a loop, not by recursion) and support ownership-transferring `match` / `let ... else` extraction.

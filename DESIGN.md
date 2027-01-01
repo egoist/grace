@@ -41,7 +41,7 @@ An audit of the `anomalyco/blood` repository (`docs/features/ownership-spec.md`,
 
 Grace follows five non-negotiable laws:
 
-1. **Local Signatures Tell the Whole Truth.** You never have to read a function's body to know what it mutates, what its return value borrows from, what effects it performs, what failures it raises, or what preconditions it requires. Editing a body without changing its signature can **never** break a caller or invalidate a caller's type/ownership cache.
+1. **Local Signatures Tell the Whole Truth.** You never have to read a function's body to know what it returns, what it mutates, what its return value borrows from, what effects it performs, what failures it raises, or what preconditions it requires. Named `fn` declarations without `-> Type` always return unit `()` (never body-inferred; closures still infer return types), and editing a body without changing its signature can **never** break a caller or invalidate a caller's type/ownership cache.
 2. **One Orthogonal Concept per Dimension.** Effects unify errors, I/O, arenas-less state, generators, and concurrency. Provenance unifies slices, field borrows, arena allocations, and scoped closures.
 3. **Zero Silent Cost, Zero Silent Danger.** No hidden GC, no hidden RC, no silent clones, no silent copy-on-mutate, no HashDoS default, no silent truncation, no ambient authority.
 4. **Static Guarantees Without Algebraic Torture.** Memory safety without `'a` lifetime annotations; static bounds/contract verification without SMT solver hangs; linear resource safety without duplicating container APIs.
@@ -503,7 +503,7 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 | Construct | Grace Syntax | Notes |
 |---|---|---|
 | Immutable / Mutable local | `let x = 1` / `var x = 1` | Explicit mutability (`static mut` for globals) |
-| Function | `pub fn f(x: T, mut y: U, take z: V) -> R with E throws Err` | Modular signature; `must fn` checks unused returns |
+| Function | `pub fn f(x: T, mut y: U, take z: V) -> R with E throws Err` | Modular signature; omitted `-> Type` defaults to `()` (never body-inferred; closures still infer); `fn main()` exits `0`, `fn main() -> i64` returns an explicit exit code; `must fn` checks unused returns |
 | Provenance return | `fn pick(a: str, b: str, c: bool) -> ref str of(a, b)` | Zero `'a` ticks; elided when single source |
 | Split-borrow method | `fn bump(mut self.{score, level})` | Enforced in method bodies (`split_borrow_violation`) and disjoint call-site borrows |
 | Copy / Owned / Obligation | `copy struct Pt` / `struct User` / `must struct File` | `copy struct`, struct & enum RAII `Drop`, `must fn`, and `must struct`/`must enum` enforced |

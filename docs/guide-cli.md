@@ -91,6 +91,11 @@ grace build ggrep.grace --release -o ggrep
 ./ggrep -g "*.grace" -n "pub struct" std
 ```
 
+## Process Exit Codes (`fn main()` vs. `fn main() -> i64`)
+
+- **`fn main()`** (omitted `-> Type`) returns unit `()`, discards any trailing expression in its body, and always exits with status `0`.
+- **`fn main() -> i64`** returns its `i64` result directly as the process exit code (as in `ggrep` above: `0` for matches found, `1` for no matches, `2` for CLI/regex errors).
+
 ## Strict argument parsing
 
 By default, the parser ignores unknown options. Call `cmd.strict(true)` before

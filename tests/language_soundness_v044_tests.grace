@@ -207,6 +207,7 @@ test "move closures transfer RAII ownership and conditional non-move drops in pa
         var h = thread.spawn(move || {
             let v = td.id
             done_c.get().store(v)
+            0
         })
         let _ = h.join()
         assert done.get().load() == 77
@@ -219,7 +220,7 @@ test "move closures transfer RAII ownership and conditional non-move drops in pa
     {
         let td = TrackDrop { id: 33 }
         if false {
-            var h = thread.spawn(move || { let _ = td.id })
+            var h = thread.spawn(move || { let _ = td.id; 0 })
             let _ = h.join()
         }
         assert g_v044_drops == 0
