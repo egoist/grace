@@ -348,7 +348,7 @@ static mut g_ml_fid_sym: Vec[i64]       = 0 // fid -> fn_sym
 static mut g_ml_fid_ast: Vec[i64]       = 0 // fid -> ast_node (-1 if synthetic)
 static mut g_ml_fid_pmty_off: Vec[i64]  = 0 // fid -> offset in g_ml_pmty_pool (-1 if none)
 static mut g_ml_fid_pcount: Vec[i64]    = 0 // fid -> declared param count
-static mut g_ml_fid_flags: Vec[i64]     = 0 // bit0=throws, bit1=ret_is_ref, bit2=ret_is_pair
+static mut g_ml_fid_flags: Vec[i64]     = 0 // bit0=throws, bit1=ret_is_ref, bit2=ret_is_pair, bit3=ret_void
 
 // Struct layout tables (keyed by st_sym or (st_sym<<32)|field_sym)
 static mut g_ml_struct_fidx: HashMap    = 0

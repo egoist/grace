@@ -319,7 +319,7 @@ Reads up to `n` raw bytes from stdin as a string.
 ### `exit` · [L157](https://github.com/egoist/grace/blob/master/std/sys.grace#L157)
 
 ```grace
-pub fn exit(code: i64)
+pub fn exit(code: i64) -> !
 ```
 
 Terminates the process immediately with exit status `code`.
@@ -623,15 +623,16 @@ pub fn stderr(mut self, mode: i64)
 
 Sets child stderr redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`, `STDIO_MERGE`).
 
-### `Command.new_session` · [L445](https://github.com/egoist/grace/blob/master/std/sys.grace#L445)
+### `Command.new_session` · [L446](https://github.com/egoist/grace/blob/master/std/sys.grace#L446)
 
 ```grace
 pub fn new_session(mut self, enable: bool)
 ```
 
-Starts the child in a new POSIX session (`setsid`) so `kill_group` terminates its whole tree.
+Starts the child in a new POSIX session (`setsid`), or its own job on Windows, so
+`kill_group` terminates its whole tree.
 
-### `Command.spawn` · [L448](https://github.com/egoist/grace/blob/master/std/sys.grace#L448)
+### `Command.spawn` · [L449](https://github.com/egoist/grace/blob/master/std/sys.grace#L449)
 
 ```grace
 pub fn spawn(self) -> Child

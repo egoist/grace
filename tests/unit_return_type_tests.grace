@@ -84,18 +84,42 @@ test "negative: unit return mismatches and invalid unit value uses" {
     expect_type_mismatch(d, "extern_unit_call", "extern \"C\" { fn abort() }\nfn main() {\n    let x: i64 = abort()\n    println(x)\n}\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "effect_op_unit", "effect Log { sync fn emit(msg: str) }\nfn work() with Log {\n    let x: i64 = Log.emit(\"hi\")\n    println(x)\n}\nfn main() {}\n", "expected `i64`, found `()`")
 
-    // Function values, struct fn fields, and closures
+    // Function values, struct fn fields, var/field/global/index reassignment, and closures
     expect_type_mismatch(d, "fn_val_mismatch", "fn message() {}\nfn main() {\n    let f: fn() -> str = message\n    println(f())\n}\n", "expected `fn(...) -> str`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "fn_arg_mismatch", "fn message() {}\nfn run(f: fn() -> i64) -> i64 { f() }\nfn main() { println(run(message)) }\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "fn_alias_call", "fn message() {}\nfn main() {\n    let f = message\n    let x: i64 = f()\n    println(x)\n}\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "fn_typed_unit_call", "fn message() {}\nfn main() {\n    let f: fn() = message\n    let x: i64 = f()\n    println(x)\n}\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "struct_fn_field_unit", "struct BoxCb { cb: fn() }\nfn noop() {}\nfn main() {\n    let b = BoxCb { cb: noop }\n    let x: i64 = b.cb()\n    println(x)\n}\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "struct_fn_field_val_mismatch", "struct BoxCb { cb: fn() }\nfn noop() {}\nfn main() {\n    let b = BoxCb { cb: noop }\n    let f: fn() -> i64 = b.cb\n    println(f())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "var_fn_ann_reassign", "struct Point { x: i64 }\nfn make_point() -> Point { Point { x: 42 } }\nfn noop() {}\nfn main() {\n    var f: fn() -> Point = make_point\n    f = noop\n    let p = f()\n    println(p.x)\n}\n", "expected `fn(...) -> Point`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "var_fn_unann_noop_to_str", "fn noop() {}\nfn get_str() -> str { \"hi\" }\nfn main() {\n    var f = noop\n    f = get_str\n    f()\n}\n", "expected `fn(...) -> ()`, found `fn(...) -> str`")
+    expect_type_mismatch(d, "var_fn_unann_str_to_noop", "fn noop() {}\nfn get_str() -> str { \"hi\" }\nfn main() {\n    var f = get_str\n    f = noop\n    println(f())\n}\n", "expected `fn(...) -> str`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "var_fn_closure_reassign", "fn noop() {}\nfn main() {\n    var f = || -> i64 { 42 }\n    f = noop\n    println(f())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "struct_field_fn_assign", "struct BoxCb { cb: fn() -> i64 }\nfn get_i64() -> i64 { 1 }\nfn noop() {}\nfn main() {\n    var s = BoxCb { cb: get_i64 }\n    s.cb = noop\n    println(s.cb())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "global_fn_assign", "fn get_i64() -> i64 { 1 }\nfn noop() {}\nstatic mut G_CB: fn() -> i64 = get_i64\nfn main() {\n    G_CB = noop\n    println(G_CB())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "index_fn_assign", "fn get_i64() -> i64 { 1 }\nfn noop() {}\nfn main() {\n    var arr: Vec[fn() -> i64] = [get_i64]\n    arr[0] = noop\n    println(arr[0]())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "closure_unit_ret", "fn main() { let f = |x: i64| -> () { return x }; f(1) }\n", "expected `()`, found `i64`")
     expect_type_mismatch(d, "closure_unit_expr", "fn main() { let f = |x: i64| -> () x; f(1) }\n", "expected `()`, found `i64`")
 
-    // Operators, conditions, indexing, field access, arguments, returns, tuples, Option/Result
+    // Help hint must not suggest invalid `-> fn` when returning a fn value from a void function
+    let fn_hint_path = fs.path_join(d, "ret_fn_help.grace")
+    assert fs.write_text(fn_hint_path, "fn noop() {}\nfn f() { return noop }\nfn main() {}\n")
+    let fn_hint_rc = run_grace(["check", fn_hint_path])
+    let fn_hint_out = sys.last_stderr() + sys.last_stdout()
+    assert(fn_hint_rc != 0, "ret_fn_help: expected failure")
+    assert(str.contains(fn_hint_out, "error[type_mismatch]"), "ret_fn_help: expected error[type_mismatch]")
+    assert(str.contains(fn_hint_out, "add `-> Type`"), "ret_fn_help: expected `add -> Type` in:\n" + fn_hint_out)
+    assert(!str.contains(fn_hint_out, "-> fn`"), "ret_fn_help: must not suggest invalid `-> fn` in:\n" + fn_hint_out)
+
+    // Operators, compound assignments, range bounds, conditions, indexing, field access, arguments, returns, tuples, Option/Result
     expect_type_mismatch(d, "add_unit", "fn side_effect() {}\nfn main() { let x = side_effect() + 1; println(x) }\n", "()")
     expect_type_mismatch(d, "not_unit", "fn side_effect() {}\nfn main() { let b = !side_effect(); println(b) }\n", "()")
+    expect_type_mismatch(d, "compound_local_unit", "fn v() {}\nfn main() { var x: i64 = 1; x += v(); println(x) }\n", "()")
+    expect_type_mismatch(d, "compound_field_unit", "struct S { x: i64 }\nfn v() {}\nfn main() { var s = S { x: 1 }; s.x += v(); println(s.x) }\n", "()")
+    expect_type_mismatch(d, "compound_index_unit", "fn v() {}\nfn main() { var a = [1, 2]; a[0] += v(); println(a[0]) }\n", "()")
+    expect_type_mismatch(d, "compound_global_unit", "static mut G: i64 = 1\nfn v() {}\nfn main() { G += v(); println(G) }\n", "()")
+    expect_type_mismatch(d, "range_hi_unit", "fn v() {}\nfn main() { for i in 0..v() { println(i) } }\n", "()")
+    expect_type_mismatch(d, "range_lo_unit", "fn v() {}\nfn main() { for i in v()..10 { println(i) } }\n", "()")
     expect_type_mismatch(d, "if_cond_unit", "fn side_effect() {}\nfn main() { if side_effect() { println(1) } }\n", "()")
     expect_type_mismatch(d, "while_cond_unit", "fn side_effect() {}\nfn main() { while side_effect() { break } }\n", "()")
     expect_type_mismatch(d, "eq_unit_int", "fn side_effect() {}\nfn main() { let b = side_effect() == 1; println(b) }\n", "()")
@@ -106,6 +130,9 @@ test "negative: unit return mismatches and invalid unit value uses" {
     expect_type_mismatch(d, "ret_unit_from_i64", "fn side_effect() {}\nfn g() -> i64 { return side_effect() }\nfn main() { println(g()) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "tail_unit_from_i64", "fn side_effect() {}\nfn g() -> i64 { side_effect() }\nfn main() { println(g()) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "bare_ret_in_i64", "fn foo() -> i64 {\n    return\n}\nfn main() { println(foo()) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "missing_ret_empty", "fn f() -> i64 {}\nfn main() { println(f()) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "missing_ret_let", "struct Point { x: i64 }\nfn make_point() -> Point { let p = Point { x: 42 } }\nfn main() { let p = make_point(); println(p.x) }\n", "expected `Point`, found `()`")
+    expect_type_mismatch(d, "missing_ret_semi", "fn f() -> i64 { 42; }\nfn main() { println(f()) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "if_mixed_unit", "fn side_effect() {}\nfn main() { let x = if true { side_effect() } else { 1 }; println(x) }\n", "expected `()`, found `i64`")
     expect_type_mismatch(d, "if_no_else_unit", "fn main() { let x: i64 = if true { 1 }; println(x) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "match_unit", "fn side_effect() {}\nfn main() {\n    let x: i64 = match 1 { 1 => side_effect(), _ => side_effect() }\n    println(x)\n}\n", "expected `i64`, found `()`")
@@ -131,16 +158,27 @@ test "positive: unit returns, discarded tails, throws, Option/Result, closures, 
     defer { let _ = fs.remove_all(d) }
 
     let src = "use std.prelude.{Option, Result}\n" +
+        "use std.sys\n" +
         "static mut g_hits: i64 = 0\n" +
         "fn helper() -> i64 { g_hits += 1; 42 }\n" +
         "fn bare_ret() { g_hits += 1; return }\n" +
         "fn unit_ret() { g_hits += 1; return () }\n" +
+        "fn noop2() { g_hits += 1 }\n" +
         "fn explicit_unit_ret() -> () { g_hits += 1; return () }\n" +
         "fn discarded_tail() { helper() }\n" +
         "fn explicit_discarded_tail() -> () { helper() }\n" +
         "fn id_unit(u: ()) -> () { return u }\n" +
         "fn id_gen[T](x: T) -> T { x }\n" +
         "fn diverge_or_val(b: bool) -> i64 { if b { return 10 } else { 20 } }\n" +
+        "fn exit_in_if(c: bool) -> i64 { if c { sys.exit(1) } else { 42 } }\n" +
+        "fn exit_in_else(c: bool) -> i64 { if c { 42 } else { sys.exit(1) } }\n" +
+        "fn exit_in_str_if(c: bool) -> str { if c { sys.exit(1) } else { \"ok\" } }\n" +
+        "fn exit_in_struct_if(c: bool) -> S { if c { sys.exit(1) } else { S { id: 7 } } }\n" +
+        "fn exit_in_match(x: i64) -> i64 { match x { 0 => sys.exit(1), _ => 42 } }\n" +
+        "fn exit_in_match_alt(x: i64) -> i64 { match x { 0 => 42, _ => sys.exit(1) } }\n" +
+        "fn match_all_ret_semi(x: i64) -> i64 { match x { 0 => return 11, _ => return 22 }; }\n" +
+        "fn with_ret_semi() -> i64 { with Arena.new() { return 33 }; }\n" +
+        "fn assert_false_ret(c: bool) -> i64 { if c { return 44 }; assert false }\n" +
         "fn step_ok(fail: bool) throws i64 {\n" +
         "    if fail { throw 7 }\n" +
         "    helper()\n" +
@@ -170,8 +208,16 @@ test "positive: unit returns, discarded tails, throws, Option/Result, closures, 
         "    explicit_unit_ret()\n" +
         "    discarded_tail()\n" +
         "    explicit_discarded_tail()\n" +
-        "    assert g_hits == 5\n" +
+        "    var vf = bare_ret\n" +
+        "    vf = noop2\n" +
+        "    vf()\n" +
+        "    assert g_hits == 6\n" +
         "    assert diverge_or_val(true) == 10 && diverge_or_val(false) == 20\n" +
+        "    assert exit_in_if(false) == 42 && exit_in_else(true) == 42\n" +
+        "    assert exit_in_str_if(false) == \"ok\" && exit_in_struct_if(false).id == 7\n" +
+        "    assert exit_in_match(1) == 42 && exit_in_match_alt(0) == 42\n" +
+        "    assert match_all_ret_semi(0) == 11 && match_all_ret_semi(1) == 22\n" +
+        "    assert with_ret_semi() == 33 && assert_false_ret(true) == 44\n" +
         "    let a: () = if true { bare_ret() } else { unit_ret() }\n" +
         "    let b: () = if false { bare_ret() }\n" +
         "    assert a == () && b == ()\n" +
@@ -196,10 +242,12 @@ test "positive: unit returns, discarded tails, throws, Option/Result, closures, 
         "    assert tr.is_ok()\n" +
         "    let s = S { id: 3 }\n" +
         "    call_dyn(s)\n" +
-        "    assert g_hits == 12\n" +
+        "    assert g_hits == 13\n" +
         "}\n"
 
     build_and_check_exit(d, "unit_positive", src, 0)
+    build_and_check_exit(d, "sys_exit_branch_taken", "use std.sys\nfn pick(c: bool) -> i64 { if c { sys.exit(9) } else { 42 } }\nfn main() -> i64 { pick(true) }\n", 9)
+    build_and_check_exit(d, "sys_exit_match_taken", "use std.sys\nfn pick(x: i64) -> i64 { match x { 0 => sys.exit(13), _ => 42 } }\nfn main() -> i64 { pick(0) }\n", 13)
 }
 
 test "fn main() exits 0 while fn main() -> i64 returns exit code (native & wasm32)" {

@@ -163,7 +163,7 @@ Returns the active `MemFs` pointer for the current thread, or `0` if none is act
 ### `eff_rt_unhandled` · [L217](https://github.com/egoist/grace/blob/master/std/effects_rt.grace#L217)
 
 ```grace
-pub fn eff_rt_unhandled(op_name: str)
+pub fn eff_rt_unhandled(op_name: str) -> !
 ```
 
 Traps cleanly when an effect operation is invoked with no installed handler.
