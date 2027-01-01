@@ -715,6 +715,14 @@ struct ChkCtx {
     loop_starts: Vec[i64],
     loop_nloc: Vec[i64], // locals declared before each open loop
     loop_mv: Vec[i64], // per open loop: moved bits at entry, then moved bits seen at `break`
+    loop_broke: Vec[i64], // per open loop: 1 if an unnested `break` targets this loop
+    loop_brk_ty: Vec[i64], // per open loop: merged TY_* of `break` values (-1 unset, -2 mixed)
+    loop_brk_tn: Vec[i64],
+    loop_brk_tnode: Vec[i64],
+    loop_brk_tup: Vec[i64],
+    loop_brk_ity: Vec[i64],
+    loop_brk_mode: Vec[i64], // 0 = while/for, 1 = loop (value used), 2 = loop (discarded)
+    loop_base: i64, // depth of `loop_broke` at enclosing closure boundary
     st_uid: Vec[i64], // calls that made a local stale: its uid, ...
     st_call: Vec[i64],
     st_ty: Vec[i64],
@@ -780,6 +788,7 @@ struct ChkCtx {
     view_acc: i64, // ... so does one of those checked so far
     last_field_ty: i64, // type node of the last name, field, element or call result, or -1
     last_fn_node: i64, // resolved NK_FN node of the last expression when it names a function, or -1
+    last_diverges: i64, // 1 if the last checked expression/stmt/block unconditionally diverges
     call_mut_self: i64, // 1: the call just checked changes its receiver, 2: a builtin that drops elements
     last_call_ty: i64, // the same while a call is being checked
     last_prov: i64,
@@ -938,6 +947,14 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         loop_starts: Vec[i64].with_capacity(8),
         loop_nloc: Vec[i64].with_capacity(8),
         loop_mv: Vec[i64].with_capacity(64),
+        loop_broke: Vec[i64].with_capacity(8),
+        loop_brk_ty: Vec[i64].with_capacity(8),
+        loop_brk_tn: Vec[i64].with_capacity(8),
+        loop_brk_tnode: Vec[i64].with_capacity(8),
+        loop_brk_tup: Vec[i64].with_capacity(8),
+        loop_brk_ity: Vec[i64].with_capacity(8),
+        loop_brk_mode: Vec[i64].with_capacity(8),
+        loop_base: 0,
         st_uid: Vec[i64].new(),
         st_call: Vec[i64].new(),
         st_ty: Vec[i64].new(),
@@ -1003,6 +1020,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         view_acc: 0,
         last_field_ty: -1,
         last_fn_node: -1,
+        last_diverges: 0,
         call_mut_self: 0,
         last_call_ty: -1,
         last_prov: 0,
@@ -1453,12 +1471,12 @@ fn chk_vec_elem_ty_from_type(mut c: ChkCtx, ty: i64) -> i64 {
 }
 
 // One of the values that `e` may have when it branches
-fn chk_value_leaf(e: i64) -> i64 {
+fn chk_value_leaf(mut c: ChkCtx, e: i64) -> i64 {
     if e < 0 { return e }
     let k: i64 = g_n_kind[e]
-    if k == NK_BLOCK && g_n_i0[e] >= 0 { return chk_value_leaf(g_n_i0[e]) }
-    if k == NK_IF { return chk_value_leaf(if expr_always_exits(g_n_i1[e]) { g_n_i2[e] } else { g_n_i1[e] }) }
-    if k == NK_MATCH { for i in 0..ast_clen(e) { if !expr_always_exits(g_n_i2[ast_child(e, i)]) { return chk_value_leaf(g_n_i2[ast_child(e, i)]) } } }
+    if k == NK_BLOCK && g_n_i0[e] >= 0 { return chk_value_leaf(mut c, g_n_i0[e]) }
+    if k == NK_IF { return chk_value_leaf(mut c, if expr_always_exits(mut c, g_n_i1[e]) { g_n_i2[e] } else { g_n_i1[e] }) }
+    if k == NK_MATCH { for i in 0..ast_clen(e) { if !expr_always_exits(mut c, g_n_i2[ast_child(e, i)]) { return chk_value_leaf(mut c, g_n_i2[ast_child(e, i)]) } } }
     e
 }
 
@@ -1580,6 +1598,16 @@ fn chk_fn_ret_ty_from_node(mut c: ChkCtx, ret_ty: i64) -> i64 {
 fn chk_fn_is_unit_ret(mut c: ChkCtx, ret_ty: i64) -> bool {
     if ret_ty < 0 { return true }
     chk_ty_from_type_node(mut c, ret_ty) == TY_UNIT
+}
+
+fn chk_is_never_type_node(mut c: ChkCtx, ty: i64) -> bool {
+    if ty < 0 { return false }
+    if g_n_kind[ty] == NK_TY_NEVER { return true }
+    let sm = c.cur_mod
+    if g_n_mod[ty] >= 0 { c.cur_mod = g_n_mod[ty] }
+    let t = chk_unwrap_type_alias(mut c, ty)
+    c.cur_mod = sm
+    t >= 0 && g_n_kind[t] == NK_TY_NEVER
 }
 
 fn chk_tname_from_type_node(mut c: ChkCtx, ty: i64) -> i64 {
@@ -2523,8 +2551,9 @@ fn chk_infer_expr_ty(mut c: ChkCtx, e: i64) -> i64 {
     }
     if k == NK_BLOCK {
         if g_n_i0[e] >= 0 { return chk_infer_expr_ty(mut c, g_n_i0[e]) }
-        if !expr_always_exits(e) { return TY_UNIT }
+        if !expr_always_exits(mut c, e) { return TY_UNIT }
     }
+    if k == NK_WHILE || k == NK_FOR || k == NK_ASSIGN { return TY_UNIT }
     if k == NK_COMPTIME || k == NK_TRY {
         return chk_infer_expr_ty(mut c, g_n_i0[e])
     }
@@ -4655,7 +4684,7 @@ fn check_return_ownership_and_escape(mut c: ChkCtx, rv: i64, rty: i64, rtn: i64,
         }
     }
     // 2. If returning `ref T` / `ref mut T`: compute full borrow origin of `rv`
-    if expr_always_exits(rv) { return }
+    if c.last_diverges != 0 { return }
     var check_p = rprov
     if c.cur_fn_ret_is_ref != 0 {
         if check_p == 0 { check_p = chk_arg_borrow_origin(mut c, rv, rprov) }
@@ -6062,27 +6091,127 @@ fn apply_dbm_neg_guard(mut c: ChkCtx, cond: i64) {
     }
 }
 
-fn expr_always_exits(e: i64) -> bool {
+fn ast_has_unnested_break(e: i64) -> bool {
     if e < 0 { return false }
     let k: i64 = g_n_kind[e]
-    if k == NK_RETURN || k == NK_BREAK || k == NK_CONTINUE || k == NK_THROW || k == NK_BECOME { return true }
-    if k == NK_STMT_EXPR { return expr_always_exits(g_n_i0[e]) }
-    if k == NK_STMT_ASSERT {
-        let cond: i64 = g_n_i0[e]
-        return cond >= 0 && g_n_kind[cond] == NK_LIT_BOOL && g_n_i0[cond] == 0
+    if k == NK_BREAK { return true }
+    if k == NK_LOOP || k == NK_WHILE || k == NK_FOR || k == NK_CLOSURE { return false }
+    if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_STMT_ASSERT ||
+        k == NK_RETURN || k == NK_THROW || k == NK_BECOME || k == NK_TRY ||
+        k == NK_COMPTIME || k == NK_WITH || k == NK_HANDLE || k == NK_FIELD_ACCESS ||
+        k == NK_CAST || k == NK_IS
+    {
+        return ast_has_unnested_break(g_n_i0[e])
+    }
+    if k == NK_STMT_LET || k == NK_STMT_VAR {
+        if ast_has_unnested_break(g_n_i1[e]) { return true }
+        if ast_clen(e) > 0 && ast_has_unnested_break(ast_child(e, 0)) { return true }
+        return false
+    }
+    if k == NK_STMT_CHECK || k == NK_INDEX || k == NK_RANGE || k == NK_CATCH {
+        return ast_has_unnested_break(g_n_i0[e]) || ast_has_unnested_break(g_n_i1[e])
+    }
+    if k == NK_UNARY { return ast_has_unnested_break(g_n_i1[e]) }
+    if k == NK_BINARY || k == NK_ASSIGN {
+        return ast_has_unnested_break(g_n_i1[e]) || ast_has_unnested_break(g_n_i2[e])
     }
     if k == NK_BLOCK {
         let n = ast_clen(e)
         var i: i64 = 0
         while i < n {
-            if expr_always_exits(ast_child(e, i)) { return true }
+            if ast_has_unnested_break(ast_child(e, i)) { return true }
             i += 1
         }
-        return expr_always_exits(g_n_i0[e])
+        return ast_has_unnested_break(g_n_i0[e])
+    }
+    if k == NK_IF {
+        return ast_has_unnested_break(g_n_i0[e]) ||
+            ast_has_unnested_break(g_n_i1[e]) ||
+            ast_has_unnested_break(g_n_i2[e])
+    }
+    if k == NK_MATCH {
+        if ast_has_unnested_break(g_n_i0[e]) { return true }
+        let n = ast_clen(e)
+        var i: i64 = 0
+        while i < n {
+            let arm = ast_child(e, i)
+            if ast_has_unnested_break(g_n_i1[arm]) || ast_has_unnested_break(g_n_i2[arm]) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_CALL || k == NK_METHOD_CALL {
+        if ast_has_unnested_break(g_n_i0[e]) { return true }
+        let n = ast_clen(e)
+        var i: i64 = 0
+        while i < n {
+            if ast_has_unnested_break(g_n_i0[ast_child(e, i)]) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR {
+        let n = ast_clen(e)
+        var i: i64 = 0
+        while i < n {
+            if ast_has_unnested_break(ast_child(e, i)) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_STRUCT_LIT {
+        let n = ast_clen(e)
+        var i: i64 = 0
+        while i < n {
+            if ast_has_unnested_break(g_n_i0[ast_child(e, i)]) { return true }
+            i += 1
+        }
+        return false
+    }
+    false
+}
+
+fn expr_always_exits(mut c: ChkCtx, e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_RETURN || k == NK_BREAK || k == NK_CONTINUE || k == NK_THROW || k == NK_BECOME { return true }
+    if k == NK_STMT_EXPR { return expr_always_exits(mut c, g_n_i0[e]) }
+    if k == NK_STMT_ASSERT {
+        let cond: i64 = g_n_i0[e]
+        return cond >= 0 && g_n_kind[cond] == NK_LIT_BOOL && g_n_i0[cond] == 0
+    }
+    if k == NK_LOOP { return !ast_has_unnested_break(g_n_i0[e]) }
+    if k == NK_CALL {
+        let cal: i64 = g_n_i0[e]
+        if cal >= 0 && g_n_kind[cal] == NK_PATH && loc_find_sym(mut c, g_n_sym0[cal]) < 0 {
+            let sym = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[cal])
+            if sym >= 0 && g_n_kind[sym] == NK_FN && chk_is_never_type_node(mut c, g_n_i1[sym]) { return true }
+        }
+        return false
+    }
+    if k == NK_METHOD_CALL {
+        let recv: i64 = g_n_i0[e]
+        if recv >= 0 && g_n_kind[recv] == NK_PATH && loc_find_sym(mut c, g_n_sym0[recv]) < 0 {
+            let tmod = mod_resolve_alias_sym(c.cur_mod, g_n_sym0[recv])
+            if tmod >= 0 {
+                let sym = c_resolve_member_sym(mut c, tmod, g_n_sym0[e])
+                if sym >= 0 && g_n_kind[sym] == NK_FN && chk_is_never_type_node(mut c, g_n_i1[sym]) { return true }
+            }
+        }
+        return false
+    }
+    if k == NK_BLOCK {
+        let n = ast_clen(e)
+        var i: i64 = 0
+        while i < n {
+            if expr_always_exits(mut c, ast_child(e, i)) { return true }
+            i += 1
+        }
+        return expr_always_exits(mut c, g_n_i0[e])
     }
     if k == NK_IF {
         let eb: i64 = g_n_i2[e]
-        return eb >= 0 && expr_always_exits(g_n_i1[e]) && expr_always_exits(eb)
+        return eb >= 0 && expr_always_exits(mut c, g_n_i1[e]) && expr_always_exits(mut c, eb)
     }
     if k == NK_MATCH {
         let n = ast_clen(e)
@@ -6091,16 +6220,15 @@ fn expr_always_exits(e: i64) -> bool {
         var i: i64 = 0
         while i < n {
             let arm = ast_child(e, i)
-            if !expr_always_exits(g_n_i2[arm]) { return false }
-            let pat: i64 = g_n_i0[arm]
-            if g_n_i1[arm] < 0 && pat >= 0 && (g_n_kind[pat] == NK_PAT_WILD || g_n_kind[pat] == NK_PAT_IDENT) {
+            if !expr_always_exits(mut c, g_n_i2[arm]) { return false }
+            if g_n_i1[arm] < 0 && chk_pat_is_irrefutable(mut c, g_n_i0[arm]) {
                 has_catchall = true
             }
             i += 1
         }
         return has_catchall
     }
-    if k == NK_WITH { return expr_always_exits(g_n_i0[e]) }
+    if k == NK_WITH { return expr_always_exits(mut c, g_n_i0[e]) }
     false
 }
 
@@ -7364,6 +7492,25 @@ fn chk_check_fn_ret_compat_inner(mut c: ChkCtx, exp_ret_ty: i64, exp_ret_tnode: 
     var act_is_unann_closure = false
 
     let vk: i64 = g_n_kind[val_e]
+    if vk == NK_BLOCK {
+        let tail: i64 = g_n_i0[val_e]
+        if tail >= 0 {
+            chk_check_fn_ret_compat_inner(mut c, exp_ret_ty, exp_ret_tnode, exp_ret_tup, tail, pfx, err_st, err_en)
+        }
+        return
+    }
+    if vk == NK_IF {
+        let tb: i64 = g_n_i1[val_e]
+        let eb: i64 = g_n_i2[val_e]
+        let err_before = c.diag_n
+        if tb >= 0 {
+            chk_check_fn_ret_compat_inner(mut c, exp_ret_ty, exp_ret_tnode, exp_ret_tup, tb, pfx, err_st, err_en)
+        }
+        if eb >= 0 && c.diag_n == err_before {
+            chk_check_fn_ret_compat_inner(mut c, exp_ret_ty, exp_ret_tnode, exp_ret_tup, eb, pfx, err_st, err_en)
+        }
+        return
+    }
     if vk == NK_PATH {
         let idx = loc_find_sym(mut c, g_n_sym0[val_e])
         if idx >= 0 {
@@ -7569,6 +7716,71 @@ fn chk_check_fn_ret_compat_inner(mut c: ChkCtx, exp_ret_ty: i64, exp_ret_tnode: 
                 }
                 c.cur_mod = sm
             }
+        }
+    } else if vk == NK_METHOD_CALL {
+        let recv: i64 = g_n_i0[val_e]
+        let msym: i64 = g_n_sym0[val_e]
+        var mfn: i64 = -1
+        var ret_ty_node: i64 = -1
+        if recv >= 0 && g_n_kind[recv] == NK_PATH && loc_find_sym(mut c, g_n_sym0[recv]) < 0 {
+            let tmod = mod_resolve_alias_sym(c.cur_mod, g_n_sym0[recv])
+            if tmod >= 0 {
+                let sym = c_resolve_member_sym(mut c, tmod, msym)
+                if sym >= 0 && g_n_kind[sym] == NK_FN { mfn = sym }
+            } else {
+                let sd = chk_resolve_struct_node(mut c, g_n_sym0[recv])
+                let ed = if sd < 0 { chk_resolve_enum_node(mut c, g_n_sym0[recv]) } else { sd }
+                if ed >= 0 { mfn = chk_impl_method_by_tnode(ed + 1, msym) }
+            }
+        }
+        if mfn < 0 {
+            var r_tnode: i64 = TNODE_NONE
+            if recv >= 0 && g_n_kind[recv] == NK_PATH {
+                let ridx = loc_find_sym(mut c, g_n_sym0[recv])
+                if ridx >= 0 {
+                    r_tnode = c.loc_tnode[ridx]
+                    if r_tnode >= 1 { mfn = chk_impl_method_by_tnode(r_tnode, msym) }
+                    if mfn < 0 && c.loc_tname[ridx] > 0 { mfn = chk_impl_method(mut c, c.loc_tname[ridx], msym) }
+                }
+            }
+            if mfn < 0 {
+                let snode = chk_resolve_expr_struct_node(mut c, recv)
+                if snode >= 0 {
+                    r_tnode = snode + 1
+                    mfn = chk_impl_method_by_tnode(r_tnode, msym)
+                }
+            }
+            if mfn < 0 {
+                let rtn = chk_infer_expr_tname(mut c, recv)
+                if rtn > 0 { mfn = chk_impl_method(mut c, rtn, msym) }
+            }
+            if mfn < 0 && r_tnode >= 1 && g_n_kind[r_tnode - 1] == NK_STRUCT {
+                let fnode = chk_find_struct_field(r_tnode - 1, msym)
+                if fnode >= 0 && g_n_i0[fnode] >= 0 {
+                    let sm = c.cur_mod
+                    if g_n_mod[r_tnode - 1] >= 0 { c.cur_mod = g_n_mod[r_tnode - 1] }
+                    var ft = chk_unwrap_type_alias(mut c, g_n_i0[fnode])
+                    if ft >= 0 && g_n_kind[ft] == NK_TY_REF { ft = chk_unwrap_type_alias(mut c, g_n_i1[ft]) }
+                    if ft >= 0 && g_n_kind[ft] == NK_TY_FN { ret_ty_node = g_n_i0[ft] }
+                    c.cur_mod = sm
+                }
+            }
+        }
+        if mfn >= 0 && g_n_kind[mfn] == NK_FN { ret_ty_node = g_n_i1[mfn] }
+        if ret_ty_node >= 0 {
+            let sm = c.cur_mod
+            if mfn >= 0 && g_n_mod[mfn] >= 0 { c.cur_mod = g_n_mod[mfn] }
+            else if g_n_mod[ret_ty_node] >= 0 { c.cur_mod = g_n_mod[ret_ty_node] }
+            var at = chk_unwrap_type_alias(mut c, ret_ty_node)
+            if at >= 0 && g_n_kind[at] == NK_TY_REF { at = chk_unwrap_type_alias(mut c, g_n_i1[at]) }
+            if at >= 0 && g_n_kind[at] == NK_TY_FN {
+                act_ret_n = g_n_i0[at]
+                if act_ret_n >= 0 && g_n_mod[act_ret_n] >= 0 { c.cur_mod = g_n_mod[act_ret_n] }
+                act_ret_ty = chk_fn_ret_ty_from_node(mut c, act_ret_n)
+                act_ret_tnode = chk_tnode_from_type_node(mut c, act_ret_n)
+                act_ret_tup = chk_tup_from_type_node(mut c, act_ret_n)
+            }
+            c.cur_mod = sm
         }
     } else if vk == NK_CLOSURE {
         let cl_rty_raw: i64 = g_n_i1[val_e]
@@ -8277,7 +8489,44 @@ fn chk_pat_is_irrefutable(mut c: ChkCtx, pat: i64) -> bool {
         }
         return true
     }
+    if pk == NK_PAT_OR {
+        let n = ast_clen(pat)
+        var i: i64 = 0
+        while i < n {
+            if chk_pat_is_irrefutable(mut c, ast_child(pat, i)) { return true }
+            i += 1
+        }
+        return false
+    }
     false
+}
+
+fn chk_bool_pat_mask(mut c: ChkCtx, pat: i64) -> i64 {
+    if pat < 0 { return 3 }
+    let pk: i64 = g_n_kind[pat]
+    if pk == NK_PAT_WILD { return 3 }
+    if pk == NK_PAT_IDENT {
+        if chk_pat_is_irrefutable(mut c, pat) { return 3 }
+        return 0
+    }
+    if pk == NK_PAT_LIT {
+        let lit: i64 = g_n_i0[pat]
+        if lit >= 0 && g_n_kind[lit] == NK_LIT_BOOL {
+            return if g_n_i0[lit] != 0 { 2 } else { 1 }
+        }
+        return 0
+    }
+    if pk == NK_PAT_OR {
+        var mask: i64 = 0
+        let n = ast_clen(pat)
+        var i: i64 = 0
+        while i < n {
+            mask = mask | chk_bool_pat_mask(mut c, ast_child(pat, i))
+            i += 1
+        }
+        return mask
+    }
+    0
 }
 
 fn chk_mark_enum_pat(mut c: ChkCtx, pat: i64, en_node: i64, mut covered: Vec) -> bool {
@@ -8354,9 +8603,9 @@ fn chk_mark_enum_pat(mut c: ChkCtx, pat: i64, en_node: i64, mut covered: Vec) ->
     false
 }
 
-fn chk_check_enum_exhaustiveness(mut c: ChkCtx, match_e: i64, en_node: i64) {
+fn chk_check_enum_exhaustiveness(mut c: ChkCtx, match_e: i64, en_node: i64) -> bool {
     let nv = ast_clen(en_node)
-    if nv <= 0 { return }
+    if nv <= 0 { return false }
     var covered = Vec.with_capacity(nv)
     var vi: i64 = 0
     while vi < nv { covered.push(0); vi += 1 }
@@ -8373,7 +8622,7 @@ fn chk_check_enum_exhaustiveness(mut c: ChkCtx, match_e: i64, en_node: i64) {
         }
         ai += 1
     }
-    if has_catch_all { return }
+    if has_catch_all { return true }
     var sb = StringBuilder.with_capacity(64)
     var missing: i64 = 0
     let ename = c_sym_str(c, g_n_sym0[en_node])
@@ -8397,7 +8646,9 @@ fn chk_check_enum_exhaustiveness(mut c: ChkCtx, match_e: i64, en_node: i64) {
             g_n_start[match_e], g_n_end[match_e],
             "cover all enum variants or add a wildcard `_` arm"
         )
+        return false
     }
+    true
 }
 
 fn chk_check_fn_ensures(mut c: ChkCtx, rv: i64, st: i64, en: i64) {
@@ -8436,6 +8687,16 @@ fn chk_block_escape(mut c: ChkCtx, tail: i64, mark: i64, prov: i64, ty: i64, tn:
     }
 }
 
+fn chk_loop_brk_push(mut c: ChkCtx, mode: i64) {
+    c.loop_broke.push(0)
+    c.loop_brk_ty.push(-1)
+    c.loop_brk_tn.push(0)
+    c.loop_brk_tnode.push(0)
+    c.loop_brk_tup.push(0)
+    c.loop_brk_ity.push(0)
+    c.loop_brk_mode.push(mode)
+}
+
 fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     let is_tail = c.checking_tail
     let in_ret = c.in_ret_pos
@@ -8449,6 +8710,7 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     c.last_arena = 0
     c.last_is_ref_val = 0
     c.last_is_mut = 0
+    c.last_diverges = 0
     if blk < 0 { return TY_ANY }
     let moved_out = c.mv_e == blk
     let mv_take = c.mv_take
@@ -8457,9 +8719,12 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     let mark = c.loc_flags.len()
     c.cur_blk_depth += 1
     let n = ast_clen(blk)
+    var blk_diverges = false
     var i: i64 = 0
     while i < n {
+        c.last_diverges = 0
         check_stmt(mut c, ast_child(blk, i))
+        if c.last_diverges != 0 { blk_diverges = true }
         i += 1
     }
     var tail_ty: i64 = TY_ANY
@@ -8478,6 +8743,8 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
         c.in_ret_pos = if !discard_tail { in_ret } else { 0 }
         if moved_out { chk_move_begin(mut c, tail, mv_take, mv_pty) }
         tail_ty = check_expr(mut c, tail, discard_tail)
+        let tail_div = c.last_diverges != 0
+        if tail_div { blk_diverges = true }
         if moved_out { chk_move_out(mut c, tail, tail_ty, mv_take, mv_pty) }
         c.checking_tail = 0
         c.in_ret_pos = 0
@@ -8491,17 +8758,19 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
         tail_is_mut = c.last_is_mut
         tail_fty = c.last_field_ty
         if !discard_tail {
-            chk_consume_must_expr(mut c, tail)
-            if tail_prov != 0 {
-                // All of a local goes to whoever gets the value
-                let tk: i64 = g_n_kind[tail]
-                let t = if tk == NK_PATH { loc_find_sym(mut c, g_n_sym0[tail]) } else { -1 }
-                if tk != NK_BLOCK { c.blk_uid = if t < 0 { -1 } else if (c.loc_flags[t] & LF_ALIAS) != 0 && c.loc_own_e[t] >= 0 && g_n_kind[c.loc_own_e[t]] == NK_PATH && c.loc_pat[t] < 0 && chk_owner_of(c, t) > 0 { c.loc_uid[chk_owner_of(c, t) - 1] } else { c.loc_uid[t] } }
-                let before = tail_prov
-                tail_prov = prov_escape_inner_locals(mut c, tail_prov, mark)
-                if blk != c.cur_fn_body && tail_prov != before && !expr_always_exits(tail) { chk_block_escape(mut c, tail, mark, before, tail_ty, tail_tn, tail_tnode, tail_tup, tail_is_ref) }
+            if !blk_diverges {
+                chk_consume_must_expr(mut c, tail)
+                if tail_prov != 0 {
+                    // All of a local goes to whoever gets the value
+                    let tk: i64 = g_n_kind[tail]
+                    let t = if tk == NK_PATH { loc_find_sym(mut c, g_n_sym0[tail]) } else { -1 }
+                    if tk != NK_BLOCK { c.blk_uid = if t < 0 { -1 } else if (c.loc_flags[t] & LF_ALIAS) != 0 && c.loc_own_e[t] >= 0 && g_n_kind[c.loc_own_e[t]] == NK_PATH && c.loc_pat[t] < 0 && chk_owner_of(c, t) > 0 { c.loc_uid[chk_owner_of(c, t) - 1] } else { c.loc_uid[t] } }
+                    let before = tail_prov
+                    tail_prov = prov_escape_inner_locals(mut c, tail_prov, mark)
+                    if blk != c.cur_fn_body && tail_prov != before && !tail_div { chk_block_escape(mut c, tail, mark, before, tail_ty, tail_tn, tail_tnode, tail_tup, tail_is_ref) }
+                }
             }
-        } else if chk_is_must_tnode(tail_tnode) {
+        } else if !blk_diverges && chk_is_must_tnode(tail_tnode) {
             c_diag_error(mut c,
                 "unconsumed_must",
                 "discarded `must` linear value without consuming it",
@@ -8509,10 +8778,22 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
                 "bind it and consume via a `take self` method, return it, or bind with `use`"
             )
         }
-    } else if !expr_always_exits(blk) {
+    }
+    if blk_diverges {
+        tail_ty = TY_ANY
+        tail_tn = 0
+        tail_tnode = 0
+        tail_tup = 0
+        tail_ity = 0
+        tail_prov = 0
+        tail_arena = 0
+        tail_is_ref = 0
+        tail_is_mut = 0
+        tail_fty = -1
+    } else if tail < 0 {
         tail_ty = TY_UNIT
     }
-    if !expr_always_exits(blk) {
+    if !blk_diverges {
         chk_check_unconsumed_must(mut c, mark, c.loc_flags.len(), g_n_start[blk], g_n_end[blk])
         chk_hole_check_exit(mut c, mark, c.loc_flags.len(), g_n_start[blk], g_n_end[blk])
     }
@@ -8527,6 +8808,7 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     c.last_is_ref_val = tail_is_ref
     c.last_is_mut = tail_is_mut
     c.blk_fty = tail_fty
+    c.last_diverges = if blk_diverges { 1 } else { 0 }
     tail_ty
 }
 
@@ -8615,12 +8897,14 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
 }
 
 fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
+    c.last_diverges = 0
     if st_id < 0 { return }
     let k: i64 = g_n_kind[st_id]
     if k == NK_STMT_EXPR {
         let ex: i64 = g_n_i0[st_id]
         let _ = check_expr(mut c, ex, true)
-        if chk_is_must_tnode(c.last_tnode) && !expr_always_exits(ex) {
+        let ex_div = c.last_diverges != 0
+        if chk_is_must_tnode(c.last_tnode) && !ex_div {
             c_diag_error(mut c,
                 "unconsumed_must",
                 "discarded `must` linear value without consuming it",
@@ -8628,6 +8912,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 "bind it and consume via a `take self` method, return it, or bind with `use`"
             )
         }
+        c.last_diverges = if ex_div { 1 } else { 0 }
         return
     }
     if k == NK_STMT_LET || k == NK_STMT_VAR {
@@ -8636,6 +8921,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
         var init_ty_node: i64 = -1
         var init_fn_node: i64 = -1
         var init_view = false
+        var init_div = false
         var init_tn: i64 = 0
         var init_tnode: i64 = 0
         var init_tup: i64 = 0
@@ -8649,6 +8935,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
         if init_e >= 0 {
             if g_n_i2[st_id] == 0 && (g_n_i0[st_id] < 0 || g_n_kind[g_n_i0[st_id]] != NK_TY_REF) { chk_move_begin(mut c, init_e, MV_IF_OWNED, g_n_i0[st_id]) }
             init_ty = check_expr(mut c, init_e, false)
+            init_div = c.last_diverges != 0
             init_ty_node = c.last_field_ty
             init_fn_node = c.last_fn_node
             init_view = c.last_view != 0
@@ -8716,7 +9003,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 prov = chk_arg_borrow_origin(mut c, init_e, init_prov)
             }
         }
-        let vec_e = chk_value_leaf(init_e)
+        let vec_e = chk_value_leaf(mut c, init_e)
         if final_tn == 0 && vec_e >= 0 && ((g_n_kind[vec_e] == NK_METHOD_CALL && chk_is_vec_init(vec_e)) || (g_n_kind[vec_e] == NK_ARRAY_LIT && ty_node < 0)) {
             final_tn = SYM_VEC
             if final_tnode == TNODE_NONE { final_tnode = 0 - SYM_VEC - 100 }
@@ -8767,7 +9054,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 si_le += 1
             }
             let _ = check_block_with_void(mut c, else_blk, true)
-            if !expr_always_exits(else_blk) {
+            if c.last_diverges == 0 {
                 c_diag_error(mut c,
                     "let_else_must_diverge",
                     "`let ... else` block must diverge",
@@ -8796,6 +9083,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 }
                 bi_le += 1
             }
+            c.last_diverges = if init_div { 1 } else { 0 }
             return
         }
         let is_use_bind = g_n_sym1[st_id] == 1
@@ -8910,6 +9198,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 c.loc_last_use[lidx] = lu
             }
         }
+        c.last_diverges = if init_div { 1 } else { 0 }
         return
     }
     if k == NK_STMT_DEFER {
@@ -8944,12 +9233,14 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
             let _ = c.hole_st.pop()
             let _ = c.hole_en.pop()
         }
+        c.last_diverges = 0
         return
     }
     if k == NK_STMT_CHECK {
         let cond: i64 = g_n_i0[st_id]
         let else_e: i64 = g_n_i1[st_id]
         let cct = check_expr(mut c, cond, false)
+        let cond_div = c.last_diverges != 0
         if cct == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", "`check` condition must be `bool`, found `()`", g_n_start[cond], g_n_end[cond], "")
         }
@@ -8963,7 +9254,8 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
         }
         apply_dbm_neg_guard(mut c, cond)
         let _ = check_expr(mut c, else_e, false)
-        if expr_always_exits(else_e) {
+        let else_div = c.last_diverges != 0
+        if else_div {
             si = 0
             while si < nloc {
                 let pi = smark + si
@@ -8988,17 +9280,22 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
         }
         c.snap_fl.set_len(smark)
         c.snap_cv.set_len(smark)
+        let cond_is_false = cond >= 0 && g_n_kind[cond] == NK_LIT_BOOL && g_n_i0[cond] == 0
+        c.last_diverges = if cond_div || (else_div && cond_is_false) { 1 } else { 0 }
         return
     }
     if k == NK_STMT_ASSERT {
         let cond: i64 = g_n_i0[st_id]
         let act = check_expr(mut c, cond, false)
+        let cond_div = c.last_diverges != 0
         if act == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", "`assert` condition must be `bool`, found `()`", g_n_start[cond], g_n_end[cond], "")
         }
         let msg: i64 = g_n_i1[st_id]
         if msg >= 0 { let _ = check_expr(mut c, msg, false) }
         apply_dbm_guard(mut c, cond)
+        let cond_is_false = cond >= 0 && g_n_kind[cond] == NK_LIT_BOOL && g_n_i0[cond] == 0
+        c.last_diverges = if cond_div || cond_is_false { 1 } else { 0 }
         return
     }
 }
@@ -9523,6 +9820,7 @@ fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     let saved_acc = c.view_acc
     c.view_acc = 0
     var ty = check_expr_inner(mut c, e, discarded)
+    let saved_div = c.last_diverges
     let k: i64 = if e >= 0 { g_n_kind[e] } else { -1 }
     if k == NK_STRUCT_LIT && c.view_acc != 0 && c.last_tnode >= 1 { c.out_view.push(c.last_tnode - 1); c.out_view.push(e) }
     c.last_view = if k == NK_STRUCT_LIT || k == NK_TUPLE || chk_is_branching(e) { c.view_acc } else { 0 }
@@ -9584,6 +9882,7 @@ fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let i = loc_find_sym(mut c, g_n_sym0[e])
         if i >= 0 && c.loc_velem[i] != TY_ANY { c.val_el.insert(e, c.loc_velem_tnode[i] * 16 + c.loc_velem[i]) }
     }
+    c.last_diverges = saved_div
     ty
 }
 
@@ -9600,7 +9899,8 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     c.checking_tail = 0
     c.in_ret_pos = 0
     let ty = check_expr_typed(mut c, e, discarded)
-    if e >= 0 && k != NK_RETURN && k != NK_THROW && k != NK_BECOME && k != NK_BREAK && k != NK_CONTINUE {
+    let div = c.last_diverges
+    if e >= 0 && div == 0 {
         if was_ret != 0 && c.cur_fn_ret_is_ref == 0 && c.cur_fn_ret_has_prov == 0 && c.cur_fn_is_generic_tmpl == 0 { chk_returned(mut c, e, ty) }
         if was_ret != 0 && c.cur_fn_ret_is_ref == 0 && c.cur_fn_ret_has_prov != 0 && c.cur_fn_is_generic_tmpl == 0 && g_mod_is_rt[c.cur_mod] == 0 { chk_returned_view(mut c, e, ty) }
         if was_ret != 0 && c.cur_fn_ret_is_ref != 0 {
@@ -9628,6 +9928,7 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
     }
+    c.last_diverges = div
     ty
 }
 
@@ -9642,6 +9943,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     c.last_arena = 0
     c.last_is_ref_val = 0
     c.last_is_mut = 0
+    c.last_diverges = 0
     if e < 0 { return TY_ANY }
     let k: i64 = g_n_kind[e]
 
@@ -9804,6 +10106,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let mv_pty = c.mv_pty
         c.mv_e = -1
         let lt = check_expr(mut c, lhs, false)
+        let lhs_div = c.last_diverges != 0
         if moved_out { chk_move_out(mut c, lhs, lt, mv_take, mv_pty) }
         let ltn = c.last_tn
         let ltnode = c.last_tnode
@@ -9812,6 +10115,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let lprov = c.last_prov
         let larena = c.last_arena
         var rt: i64 = TY_ANY
+        var rhs_div = false
         var rtn: i64 = 0
         var rity: i64 = 0
         var rprov: i64 = 0
@@ -9834,6 +10138,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 apply_dbm_neg_guard(mut c, lhs)
             }
             rt = check_expr(mut c, rhs, false)
+            rhs_div = c.last_diverges != 0
             rtn = c.last_tn
             rity = c.last_ity
             rprov = c.last_prov
@@ -9858,12 +10163,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         } else {
             if moved_out { chk_move_begin(mut c, rhs, mv_take, mv_pty) }
             rt = check_expr(mut c, rhs, false)
+            rhs_div = c.last_diverges != 0
             if moved_out { chk_move_out(mut c, rhs, rt, mv_take, mv_pty) }
             rtn = c.last_tn
             rity = c.last_ity
             rprov = c.last_prov
             rarena = c.last_arena
         }
+        let bin_div = if op == BOP_AND || op == BOP_OR || op == BOP_COALESCE { lhs_div } else { lhs_div || rhs_div }
         var op_mfn: i64 = -1
         if lt == TY_NAMED && ltn > 0 {
             let oms = chk_op_method_sym(op)
@@ -9910,6 +10217,19 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         if op_mfn >= 0 { g_rp_a[e] = op_mfn + 1 }
+        if bin_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         if op == BOP_COALESCE {
             if ltnode >= 1 && g_n_kind[ltnode - 1] == NK_ENUM {
                 let en_n = ltnode - 1
@@ -9997,6 +10317,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.last_field_ty = -1
         let base_ty = check_expr(mut c, base, false)
+        let base_div = c.last_diverges != 0
         let b_tn = c.last_tn
         let b_tnode = c.last_tnode
         let b_field_ty = c.last_field_ty
@@ -10005,12 +10326,26 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let b_is_mut = c.last_is_mut
         chk_rp_ety(e, chk_rt_of_index(mut c, base, b_tn, b_tnode, c.last_field_ty))
         let idx_ty = check_expr(mut c, idx_e, false)
+        let idx_div = c.last_diverges != 0
         c.last_field_ty = -1
         if base_ty == TY_INT || base_ty == TY_FLOAT || base_ty == TY_BOOL || base_ty == TY_FN || base_ty == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", str.concat("cannot index a value of type `", str.concat(chk_ty_label(base_ty), "`")), g_n_start[e], g_n_end[e], "")
         } else if idx_ty == TY_UNIT || ((base_ty == TY_STR || b_tn == SYM_VEC || b_tn == SYM_STRVEC || b_tn == SYM_BYTES) && (idx_ty == TY_STR || (idx_ty == TY_FLOAT && base_ty == TY_STR) || idx_ty == TY_BOOL || idx_ty == TY_FN)) {
             c_diag_error(mut c, "type_mismatch", str.concat("expected an integer index, found `", str.concat(chk_ty_label(idx_ty), "`")), g_n_start[idx_e], g_n_end[idx_e], "")
         }
+        if base_div || idx_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         if idx_e >= 0 && g_n_kind[idx_e] == NK_RANGE {
             c.last_tn = 0
             c.last_tnode = 0
@@ -10138,6 +10473,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let into = if into_loc { MV_INTO + loc_find_sym(mut c, g_n_sym0[target]) } else { MV_IF_OWNED }
         if aop == AOP_ASSIGN { chk_move_begin(mut c, val, if into_vec { 0 } else if target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS { MV_STORED } else { into }, -1) }
         let vt = check_expr(mut c, val, false)
+        let val_div = c.last_diverges != 0
+        var tgt_div = false
         let vtn = c.last_tn
         let vtnode = c.last_tnode
         let vtup = c.last_tup
@@ -10153,7 +10490,18 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         check_place_mutable(mut c, target, g_n_start[target], g_n_end[target])
         check_active_borrows(mut c, target, false, g_n_start[target], g_n_end[target])
         // `x = x` does nothing
-        if into_loc && val >= 0 && g_n_kind[val] == NK_PATH && g_n_sym0[val] == g_n_sym0[target] { c.last_tn = 0; return TY_ANY }
+        if into_loc && val >= 0 && g_n_kind[val] == NK_PATH && g_n_sym0[val] == g_n_sym0[target] {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 0
+            return TY_UNIT
+        }
         if aop == AOP_ASSIGN && c.cur_fn_is_generic_tmpl == 0 {
             let trs = root_place_sym(target)
             let tidx = if trs > 0 { loc_find_sym(mut c, trs) } else { -1 }
@@ -10394,6 +10742,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if bidx_r >= 0 { chk_hole_clear(mut c, bidx_r, refill) }
             }
             let tt = check_expr(mut c, target, false)
+            tgt_div = c.last_diverges != 0
             let ttnode = c.last_tnode
             let ttup = c.last_tup
             let tity = c.last_ity
@@ -10462,7 +10811,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_tnode = 0
         c.last_tup = 0
         c.last_ity = 0
-        return TY_ANY
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        if val_div || tgt_div {
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
+        return TY_UNIT
     }
 
     if k == NK_CALL {
@@ -10473,6 +10831,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var csym: i64 = 0
         var is_known_callable = false
         var is_unit_builtin = false
+        var call_div = false
         var callee_ty_node: i64 = -1
         var callee_fn_node: i64 = -1
         var callee_cl_node: i64 = -1
@@ -10550,6 +10909,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         } else {
             let _ = check_expr(mut c, callee, false)
+            if c.last_diverges != 0 { call_div = true }
             callee_ty_node = c.last_field_ty
             callee_fn_node = c.last_fn_node
             if callee >= 0 && g_n_kind[callee] == NK_CLOSURE { callee_cl_node = callee }
@@ -10648,6 +11008,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
             if amode == PM_TAKE { chk_move_begin(mut c, aval, 1, param_ty_node) }
             let aty = check_expr(mut c, aval, false)
+            if c.last_diverges != 0 { call_div = true }
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
@@ -10749,6 +11110,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 check_call_preconds(mut c, fn_node, e, -1, c_sym_str(c, csym))
             }
             let rty_n: i64 = g_n_i1[fn_node]
+            if chk_is_never_type_node(mut c, rty_n) { call_div = true }
             let rprov = chk_call_subst_ret_prov(mut c, fn_node, e, -1, 0, aprov_mark, nargs)
             c.call_arg_provs.set_len(aprov_mark)
             c.call_arg_arenas.set_len(aprov_mark)
@@ -10765,7 +11127,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
             c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-            return res_ty
+            c.last_diverges = if call_div { 1 } else { 0 }
+            return if call_div { TY_ANY } else { res_ty }
         }
         c.call_arg_provs.set_len(aprov_mark)
         c.call_arg_arenas.set_len(aprov_mark)
@@ -10778,12 +11141,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_arena = 0
             c.last_is_ref_val = 0
             c.last_is_mut = 0
-            return TY_UNIT
+            c.last_diverges = if call_div { 1 } else { 0 }
+            return if call_div { TY_ANY } else { TY_UNIT }
         }
         if callee_fn_node >= 0 && g_n_kind[callee_fn_node] == NK_FN {
             let rty_n: i64 = g_n_i1[callee_fn_node]
             let sm = c.cur_mod
             if g_n_mod[callee_fn_node] >= 0 { c.cur_mod = g_n_mod[callee_fn_node] }
+            if chk_is_never_type_node(mut c, rty_n) { call_div = true }
             let res_ty = chk_fn_ret_ty_from_node(mut c, rty_n)
             let res_tn = chk_tname_from_type_node(mut c, rty_n)
             let res_tnode = chk_tnode_from_type_node(mut c, rty_n)
@@ -10799,7 +11164,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
             c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-            return res_ty
+            c.last_diverges = if call_div { 1 } else { 0 }
+            return if call_div { TY_ANY } else { res_ty }
         }
         if callee_ty_node >= 0 {
             var ct = chk_unwrap_type_alias(mut c, callee_ty_node)
@@ -10808,6 +11174,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let rty_n: i64 = g_n_i0[ct]
                 let sm = c.cur_mod
                 if rty_n >= 0 && g_n_mod[rty_n] >= 0 { c.cur_mod = g_n_mod[rty_n] }
+                if chk_is_never_type_node(mut c, rty_n) { call_div = true }
                 let res_ty = chk_fn_ret_ty_from_node(mut c, rty_n)
                 let res_tn = chk_tname_from_type_node(mut c, rty_n)
                 let res_tnode = chk_tnode_from_type_node(mut c, rty_n)
@@ -10823,7 +11190,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
                 c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
                 c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-                return res_ty
+                c.last_diverges = if call_div { 1 } else { 0 }
+                return if call_div { TY_ANY } else { res_ty }
             }
         }
         if callee_fn_node >= 0 && g_n_kind[callee_fn_node] == NK_CLOSURE && callee_cl_node < 0 {
@@ -10832,6 +11200,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if callee_cl_node >= 0 {
             let cl_rty_raw: i64 = g_n_i1[callee_cl_node]
             if cl_rty_raw > 0 && g_n_kind[cl_rty_raw] >= NK_TY_PATH && g_n_kind[cl_rty_raw] <= NK_TY_REFINED {
+                if chk_is_never_type_node(mut c, cl_rty_raw) { call_div = true }
                 let res_ty = chk_ty_from_type_node(mut c, cl_rty_raw)
                 let res_tn = chk_tname_from_type_node(mut c, cl_rty_raw)
                 let res_tnode = chk_tnode_from_type_node(mut c, cl_rty_raw)
@@ -10845,7 +11214,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_is_ref_val = if g_n_kind[cl_rty_raw] == NK_TY_REF { 1 } else { 0 }
                 c.last_is_mut = if g_n_kind[cl_rty_raw] == NK_TY_REF && g_n_i0[cl_rty_raw] != 0 { 1 } else { 0 }
                 c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-                return res_ty
+                c.last_diverges = if call_div { 1 } else { 0 }
+                return if call_div { TY_ANY } else { res_ty }
             }
             let crty = c.cl_ret_ty.get_or(callee_cl_node, TY_ANY)
             let cty_n = c.cl_ty.get_or(callee_cl_node, -1)
@@ -10863,7 +11233,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_is_ref_val = if g_n_kind[cty_n] == NK_TY_REF { 1 } else { 0 }
                 c.last_is_mut = if g_n_kind[cty_n] == NK_TY_REF && g_n_i0[cty_n] != 0 { 1 } else { 0 }
                 c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-                return res_ty
+                c.last_diverges = if call_div { 1 } else { 0 }
+                return if call_div { TY_ANY } else { res_ty }
             }
             c.last_tn = 0
             c.last_tnode = 0
@@ -10873,7 +11244,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_arena = 0
             c.last_is_ref_val = 0
             c.last_is_mut = 0
-            return crty
+            c.last_diverges = if call_div { 1 } else { 0 }
+            return if call_div { TY_ANY } else { crty }
         }
         c.last_tn = 0
         c.last_tnode = 0
@@ -10883,6 +11255,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_arena = 0
         c.last_is_ref_val = 0
         c.last_is_mut = 0
+        c.last_diverges = if call_div { 1 } else { 0 }
         return TY_ANY
     }
 
@@ -11018,6 +11391,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
 
         let recv_ty = check_expr(mut c, recv, false)
+        var mcall_div = c.last_diverges != 0
         let r_fty = c.last_field_ty
         c.call_recv_fty = r_fty
         let r_tn = c.last_tn
@@ -11503,6 +11877,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let into_vec = !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC && amode != PM_TAKE
             if amode == PM_TAKE || into_vec { chk_move_begin(mut c, aval, if into_vec { 0 } else { 1 }, param_ty_node) }
             let aty = check_expr(mut c, aval, false)
+            if c.last_diverges != 0 { mcall_div = true }
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
@@ -11739,6 +12114,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 check_call_preconds(mut c, mod_fn_node, e, -1, lbl)
             }
             let rty_n: i64 = g_n_i1[mod_fn_node]
+            if chk_is_never_type_node(mut c, rty_n) { mcall_div = true }
             let rprov = chk_call_subst_ret_prov(mut c, mod_fn_node, e, -1, 0, maprov_mark, nargs)
             c.call_arg_provs.set_len(maprov_mark)
             c.call_arg_arenas.set_len(maprov_mark)
@@ -11755,7 +12131,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
             c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-            return res_ty
+            c.last_diverges = if mcall_div { 1 } else { 0 }
+            return if mcall_div { TY_ANY } else { res_ty }
         } else if static_impl_fn >= 0 {
             if (g_n_i0[static_impl_fn] & FN_HAS_REQ) != 0 {
                 check_call_preconds(mut c, static_impl_fn, e, -1, c_sym_str(c, msym))
@@ -11765,6 +12142,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.call_arg_provs.set_len(maprov_mark)
             c.call_arg_arenas.set_len(maprov_mark)
             if rty_n >= 0 {
+                if chk_is_never_type_node(mut c, rty_n) { mcall_div = true }
                 let saved_osym = c.cur_owner_sym
                 let saved_otn = c.cur_owner_tnode
                 let osym = g_n_sym1[static_impl_fn]
@@ -11788,7 +12166,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_is_ref_val = if g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
                 c.last_is_mut = if g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
                 c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-                return res_ty
+                c.last_diverges = if mcall_div { 1 } else { 0 }
+                return if mcall_div { TY_ANY } else { res_ty }
             }
             c.last_tn = 0
             c.last_tnode = 0
@@ -11799,7 +12178,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_arena = 0
             c.last_is_ref_val = 0
             c.last_is_mut = 0
-            return TY_UNIT
+            c.last_diverges = if mcall_div { 1 } else { 0 }
+            return if mcall_div { TY_ANY } else { TY_UNIT }
         } else if impl_fn_node >= 0 {
             if (g_n_i0[impl_fn_node] & FN_HAS_REQ) != 0 {
                 check_call_preconds(mut c, impl_fn_node, e, recv, c_sym_str(c, msym))
@@ -11810,6 +12190,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if r_tnode >= 1 && !is_ui_handle {
                 let rty_n: i64 = g_n_i1[impl_fn_node]
                 if rty_n >= 0 {
+                    if chk_is_never_type_node(mut c, rty_n) { mcall_div = true }
                     let saved_osym = c.cur_owner_sym
                     let saved_otn = c.cur_owner_tnode
                     c.cur_owner_sym = g_n_sym0[r_tnode - 1]
@@ -11829,7 +12210,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.last_is_ref_val = if g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
                     c.last_is_mut = if g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
                     c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else if rprov != 0 { r_arena } else { 0 }
-                    return res_ty
+                    c.last_diverges = if mcall_div { 1 } else { 0 }
+                    return if mcall_div { TY_ANY } else { res_ty }
                 }
                 c.last_tn = 0
                 c.last_tnode = 0
@@ -11840,8 +12222,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_arena = 0
                 c.last_is_ref_val = 0
                 c.last_is_mut = 0
-                return TY_UNIT
+                c.last_diverges = if mcall_div { 1 } else { 0 }
+                return if mcall_div { TY_ANY } else { TY_UNIT }
             }
+            if g_n_i1[impl_fn_node] >= 0 && chk_is_never_type_node(mut c, g_n_i1[impl_fn_node]) { mcall_div = true }
         } else {
             c.call_arg_provs.set_len(maprov_mark)
             c.call_arg_arenas.set_len(maprov_mark)
@@ -11862,6 +12246,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             let rty_n: i64 = g_n_i0[fty]
                             let sm = c.cur_mod
                             if rty_n >= 0 && g_n_mod[rty_n] >= 0 { c.cur_mod = g_n_mod[rty_n] }
+                            if chk_is_never_type_node(mut c, rty_n) { mcall_div = true }
                             let res_ty = chk_fn_ret_ty_from_node(mut c, rty_n)
                             let res_tn = chk_tname_from_type_node(mut c, rty_n)
                             let res_tnode = chk_tnode_from_type_node(mut c, rty_n)
@@ -11877,7 +12262,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
                             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
                             c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(res_ty, res_tn, res_tnode, res_tup) { c.cur_arena_depth } else { 0 }
-                            return res_ty
+                            c.last_diverges = if mcall_div { 1 } else { 0 }
+                            return if mcall_div { TY_ANY } else { res_ty }
                         }
                     }
                 }
@@ -11889,6 +12275,20 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             }
         }
+        if mcall_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_call_ty = -1
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         if is_ui_handle && ui_method >= 0 && g_n_i1[ui_method] < 0 {
             c.last_tn = 0
             c.last_tnode = 0
@@ -12067,11 +12467,25 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let hole_fa = if c.hole_loc.len() > 0 { chk_hole_path(mut c, e) } else { 0 }
         c.suppress_hole_path = if hole_fa > 0 { 1 } else { 0 }
         let base_ty = check_expr(mut c, base, false)
+        let base_div = c.last_diverges != 0
         c.suppress_hole_path = saved_shp_fa
         if hole_fa > 0 && saved_shp_fa == 0 {
             let bidx_fa = loc_find_sym(mut c, root_place_sym(e))
             if bidx_fa >= 0 { chk_hole_check_field(mut c, bidx_fa, hole_fa, g_n_start[e], g_n_end[e]) }
         }
+        if base_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         let base_tn = c.last_tn
         let base_tnode = c.last_tnode
         let base_tup = c.last_tup
@@ -12291,6 +12705,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         if op == UOP_TAKE { chk_move_begin(mut c, inner, 1, -1) }
         let it = check_expr(mut c, inner, false)
+        let inner_div = c.last_diverges != 0
         let itn = c.last_tn
         let itnode = c.last_tnode
         let itup = c.last_tup
@@ -12311,7 +12726,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_ity = 0
             c.last_prov = 0
             c.last_arena = 0
-            return TY_BOOL
+            c.last_diverges = if inner_div { 1 } else { 0 }
+            return if inner_div { TY_ANY } else { TY_BOOL }
         } else if op == UOP_BITNOT {
             if it == TY_UNIT {
                 c_diag_error(mut c, "type_mismatch", "cannot apply `~` to `()`", g_n_start[e], g_n_end[e], "")
@@ -12322,7 +12738,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_ity = 0
             c.last_prov = 0
             c.last_arena = 0
-            return if it == TY_SIMD { TY_SIMD } else { TY_INT }
+            c.last_diverges = if inner_div { 1 } else { 0 }
+            return if inner_div { TY_ANY } else if it == TY_SIMD { TY_SIMD } else { TY_INT }
         } else if op == UOP_NEG && it == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", "cannot apply unary `-` to `()`", g_n_start[e], g_n_end[e], "")
             c.last_tn = 0
@@ -12331,8 +12748,21 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_ity = 0
             c.last_prov = 0
             c.last_arena = 0
+            c.last_diverges = if inner_div { 1 } else { 0 }
             return TY_ANY
         }
+        if inner_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         if op == UOP_MUT || op == UOP_TAKE {
             c.last_tn = itn
             c.last_tnode = itnode
@@ -12384,6 +12814,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let then_b: i64 = g_n_i1[e]
         let else_e: i64 = g_n_i2[e]
         let ct = check_expr(mut c, cond, false)
+        let cond_div = c.last_diverges != 0
         if ct != TY_ANY && ct != TY_BOOL {
             c_diag_error(mut c, "type_mismatch", str.concat("`if` condition must be `bool`, found `", str.concat(chk_ty_label(ct), "`")), g_n_start[cond], g_n_end[cond], "")
         }
@@ -12400,7 +12831,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         // Polonius CFG-aware branch loan liveness: when active refs exist and `then_b`
         // unconditionally exits (or is mutually exclusive with `else_e`), compute the
         // branch-local last-use so fall-through/sibling uses do not falsely block mutations!
-        let then_exits_pre = expr_always_exits(then_b)
+        let then_exits_pre = expr_always_exits(mut c, then_b)
         var pol_idx = Vec[i64].new()
         var pol_old_lu = Vec[i64].new()
         if c.active_ref_count > 0 && (then_exits_pre || else_e >= 0) {
@@ -12430,7 +12861,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let holes_pre = chk_holes_copy(c)
         if moved_out { chk_move_begin(mut c, then_b, mv_take, mv_pty) }
         let then_ty = check_block_with_void(mut c, then_b, discarded || else_e < 0)
-        let then_fty: i64 = if expr_always_exits(then_b) { -1 } else { c.blk_fty }
+        let then_exits = c.last_diverges != 0
+        let then_fty: i64 = if then_exits { -1 } else { c.blk_fty }
         chk_note_leaves(mut c, then_b)
         let holes_then = chk_holes_copy(c)
         if holes_pre.len() + holes_then.len() > 0 { chk_holes_reset(mut c, holes_pre) }
@@ -12460,7 +12892,6 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.loc_const[i] = c.snap_cv[pi]
             i += 1
         }
-        let then_exits = expr_always_exits(then_b)
         if else_e < 0 && then_exits {
             c.snap_fl.set_len(pre_mark)
             c.snap_cv.set_len(pre_mark)
@@ -12473,7 +12904,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_arena = 0
             c.last_is_ref_val = 0
             c.last_is_mut = 0
-            return TY_UNIT
+            c.last_diverges = if cond_div { 1 } else { 0 }
+            return if cond_div { TY_ANY } else { TY_UNIT }
         }
         if else_e < 0 && is_tail != 0 {
             if c.cur_fn_ret_refine >= 0 {
@@ -12482,6 +12914,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         var else_ty: i64 = TY_ANY
+        var else_exits = false
         var else_tn: i64 = 0
         var else_tnode: i64 = 0
         var else_tup: i64 = 0
@@ -12492,7 +12925,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var else_is_mut: i64 = 0
         if else_e >= 0 {
             apply_dbm_neg_guard(mut c, cond)
-            let else_exits_pre = expr_always_exits(else_e)
+            let else_exits_pre = expr_always_exits(mut c, else_e)
             var epol_idx = Vec[i64].new()
             var epol_old_lu = Vec[i64].new()
             if c.active_ref_count > 0 && else_exits_pre {
@@ -12510,7 +12943,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.in_ret_pos = in_ret
             if moved_out { chk_move_begin(mut c, else_e, mv_take, mv_pty) }
             else_ty = check_expr(mut c, else_e, discarded)
-            c.blk_fty = if then_fty >= 0 { then_fty } else { c.last_field_ty }
+            else_exits = c.last_diverges != 0
+            c.blk_fty = if then_fty >= 0 { then_fty } else if !else_exits { c.last_field_ty } else { -1 }
             var epri: i64 = 0
             while epri < epol_idx.len() {
                 c.loc_last_use[epol_idx[epri]] = epol_old_lu[epri]
@@ -12527,7 +12961,6 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             else_is_ref = c.last_is_ref_val
             else_is_mut = c.last_is_mut
         }
-        let else_exits = else_e >= 0 && expr_always_exits(else_e)
         if holes_then.len() > 0 && !then_exits {
             if else_exits { chk_holes_reset(mut c, holes_then) } else { chk_holes_join(mut c, holes_then) }
         }
@@ -12553,6 +12986,19 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.snap_fl.set_len(pre_mark)
         c.snap_cv.set_len(pre_mark)
+        if cond_div || (else_e >= 0 && then_exits && else_exits) {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         if then_exits && else_e >= 0 {
             c.last_tn = else_tn
             c.last_tnode = else_tnode
@@ -12611,6 +13057,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.checking_tail = need_tail
             c.in_ret_pos = if c.cur_fn_ret_ty == TY_UNIT { 0 } else { 1 }
             let rty = check_expr(mut c, rv, false)
+            let rv_div = c.last_diverges != 0
             c.checking_tail = 0
             c.in_ret_pos = 0
             let rtn = c.last_tn
@@ -12620,34 +13067,36 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let rprov = c.last_prov
             let rarena = c.last_arena
             let ris_mut = c.last_is_mut
-            if c.cur_fn_ret_ty == TY_UNIT {
-                if rty != TY_ANY && rty != TY_UNIT {
-                    let act_lbl = chk_type_label_full(mut c, rty, rtnode, rtup)
-                    let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
-                    let help = if c.cur_fn_ret_ty_node < 0 {
-                        str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature or remove the return value"))
-                    } else {
-                        str.concat("change the return type to `-> ", str.concat(sug_lbl, "` or remove the return value"))
+            if !rv_div {
+                if c.cur_fn_ret_ty == TY_UNIT {
+                    if rty != TY_ANY && rty != TY_UNIT {
+                        let act_lbl = chk_type_label_full(mut c, rty, rtnode, rtup)
+                        let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
+                        let help = if c.cur_fn_ret_ty_node < 0 {
+                            str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature or remove the return value"))
+                        } else {
+                            str.concat("change the return type to `-> ", str.concat(sug_lbl, "` or remove the return value"))
+                        }
+                        c_diag_error(mut c,
+                            "type_mismatch",
+                            str.concat("return type mismatch: expected `()`, found `", str.concat(act_lbl, "`")),
+                            g_n_start[e], g_n_end[e],
+                            help
+                        )
                     }
-                    c_diag_error(mut c,
-                        "type_mismatch",
-                        str.concat("return type mismatch: expected `()`, found `", str.concat(act_lbl, "`")),
-                        g_n_start[e], g_n_end[e],
-                        help
+                } else {
+                    check_return_ownership_and_escape(mut c, rv, rty, rtn, rtnode, rtup, rprov, rarena, ris_mut, g_n_start[e], g_n_end[e])
+                    let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { c.cur_fn_ret_ty_node }
+                    chk_check_value_against_type(mut c, 
+                        c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
+                        rty, rtnode, rtup, rity, rv, e,
+                        "return type mismatch: ", g_n_start[e], g_n_end[e]
                     )
                 }
-            } else {
-                check_return_ownership_and_escape(mut c, rv, rty, rtn, rtnode, rtup, rprov, rarena, ris_mut, g_n_start[e], g_n_end[e])
-                let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { c.cur_fn_ret_ty_node }
-                chk_check_value_against_type(mut c, 
-                    c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
-                    rty, rtnode, rtup, rity, rv, e,
-                    "return type mismatch: ", g_n_start[e], g_n_end[e]
-                )
-            }
-            chk_consume_must_expr(mut c, rv)
-            if c.cur_fn_ret_refine >= 0 && c.cur_fn_ret_ty_node >= 0 {
-                chk_check_int_lit_range_ty(mut c, c.cur_fn_ret_ty_node, rv, g_n_start[e], g_n_end[e])
+                chk_consume_must_expr(mut c, rv)
+                if c.cur_fn_ret_refine >= 0 && c.cur_fn_ret_ty_node >= 0 {
+                    chk_check_int_lit_range_ty(mut c, c.cur_fn_ret_ty_node, rv, g_n_start[e], g_n_end[e])
+                }
             }
         } else {
             if c.cur_fn_ret_ty != TY_ANY && c.cur_fn_ret_ty != TY_UNIT {
@@ -12671,10 +13120,15 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = 0
         c.last_prov = 0
         c.last_arena = 0
+        c.last_diverges = 1
         return TY_ANY
     }
 
-    if k == NK_BLOCK { return check_block(mut c, e) }
+    if k == NK_BLOCK {
+        let ty = check_block_with_void(mut c, e, discarded)
+        chk_note_leaves(mut c, e)
+        return ty
+    }
 
     if k == NK_WHILE {
         let cond: i64 = g_n_i0[e]
@@ -12686,6 +13140,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             dbm_prescan_loop_mutations(mut c, body, nloc)
         }
         let ct = check_expr(mut c, cond, false)
+        let cond_div = c.last_diverges != 0
         if ct != TY_ANY && ct != TY_BOOL {
             c_diag_error(mut c, "type_mismatch", str.concat("`while` condition must be `bool`, found `", str.concat(chk_ty_label(ct), "`")), g_n_start[cond], g_n_end[cond], "")
         }
@@ -12697,12 +13152,21 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             i += 1
         }
         c.loop_starts.push(g_n_start[e])
+        chk_loop_brk_push(mut c, 0)
         apply_dbm_guard(mut c, cond)
         bind_condition_locals(mut c, cond)
-        let _ = check_block(mut c, body)
+        let _ = check_block_with_void(mut c, body, true)
+        let body_exits = c.last_diverges != 0
+        let _ = c.loop_broke.pop()
+        let _ = c.loop_brk_ty.pop()
+        let _ = c.loop_brk_tn.pop()
+        let _ = c.loop_brk_tnode.pop()
+        let _ = c.loop_brk_tup.pop()
+        let _ = c.loop_brk_ity.pop()
+        let _ = c.loop_brk_mode.pop()
         loc_truncate(mut c, nloc)
         let _ = c.loop_starts.pop()
-        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_end[cond]) }
+        if !body_exits { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_end[cond]) }
         i = 0
         while i < nloc {
             let bfl: i64 = c.loc_flags[i]
@@ -12711,7 +13175,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[smark + i] != c.loc_const[i] {
                 joined_dbm = joined_dbm & ~LF_HAS_CONST
             }
-            let base_fl = (sfl & ~LF_DBM_MASK) | (if expr_always_exits(body) { 0 } else { bfl & LF_GONE })
+            let base_fl = (sfl & ~LF_DBM_MASK) | (if body_exits { 0 } else { bfl & LF_GONE })
             c.loc_flags[i] = base_fl | joined_dbm
             c.loc_const[i] = c.snap_cv[smark + i]
             i += 1
@@ -12720,7 +13184,19 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.snap_fl.set_len(smark)
         c.snap_cv.set_len(smark)
         c.last_tn = 0
-        return TY_ANY
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        if cond_div {
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
+        return TY_UNIT
     }
 
     if k == NK_LOOP {
@@ -12729,11 +13205,43 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if dbm_has_any_facts(mut c, nloc) { dbm_prescan_loop_mutations(mut c, body, nloc) }
         c.loop_starts.push(g_n_start[e])
         chk_loop_enter(mut c)
-        let _ = check_block(mut c, body)
+        chk_loop_brk_push(mut c, if discarded { 2 } else { 1 })
+        let _ = check_block_with_void(mut c, body, true)
+        let body_exits = c.last_diverges != 0
+        let broke = c.loop_broke.pop()
+        let brk_ty = c.loop_brk_ty.pop()
+        let brk_tn = c.loop_brk_tn.pop()
+        let brk_tnode = c.loop_brk_tnode.pop()
+        let brk_tup = c.loop_brk_tup.pop()
+        let brk_ity = c.loop_brk_ity.pop()
+        let _ = c.loop_brk_mode.pop()
         let _ = c.loop_starts.pop()
-        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
+        if !body_exits { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
         chk_loop_exit(mut c)
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        if broke == 0 {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
+        if brk_ty >= 0 {
+            c.last_tn = brk_tn
+            c.last_tnode = brk_tnode
+            c.last_tup = brk_tup
+            c.last_ity = brk_ity
+            return brk_ty
+        }
         c.last_tn = 0
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
         return TY_ANY
     }
 
@@ -12742,6 +13250,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let body: i64 = g_n_i1[e]
         let vsym: i64 = g_n_sym0[e]
         let iter_ty = check_expr(mut c, iter_e, false)
+        let iter_div = c.last_diverges != 0
         let iter_tn = c.last_tn
         let iter_tnode = c.last_tnode
         let iter_ety = chk_elem_ty_node(mut c, -1, c.last_field_ty)
@@ -12841,16 +13350,37 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.loc_own_for[mark + 1] = e
             }
         }
-        let _ = check_block(mut c, body)
+        chk_loop_brk_push(mut c, 0)
+        let _ = check_block_with_void(mut c, body, true)
+        let body_exits = c.last_diverges != 0
+        let _ = c.loop_broke.pop()
+        let _ = c.loop_brk_ty.pop()
+        let _ = c.loop_brk_tn.pop()
+        let _ = c.loop_brk_tnode.pop()
+        let _ = c.loop_brk_tup.pop()
+        let _ = c.loop_brk_ity.pop()
+        let _ = c.loop_brk_mode.pop()
         let _ = c.loop_starts.pop()
-        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
+        if !body_exits { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
         chk_loop_exit(mut c)
         if take_must_elem {
             chk_check_unconsumed_must(mut c, mark, mark + 1, g_n_start[e], g_n_end[e])
         }
         loc_truncate(mut c, mark)
         c.last_tn = 0
-        return TY_ANY
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        if iter_div {
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
+        return TY_UNIT
     }
 
     if k == NK_MATCH {
@@ -12862,7 +13392,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let mv_take = c.mv_take
         let mv_pty = c.mv_pty
         c.mv_e = -1
-        let _ = check_expr(mut c, g_n_i0[e], false)
+        let scrut_ty = check_expr(mut c, g_n_i0[e], false)
+        let scrut_div = c.last_diverges != 0
         let scrut_fty: i64 = c.last_field_ty
         let scrut_own = chk_scrut_owner(mut c, g_n_i0[e])
         let holes_pre = chk_holes_copy(c)
@@ -12871,9 +13402,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let scrut_tnode = c.last_tnode
         let scrut_tup = c.last_tup
         var scrut_en: i64 = -1
+        var enum_exhaustive = false
         if scrut_tnode >= 1 && g_n_kind[scrut_tnode - 1] == NK_ENUM {
             scrut_en = scrut_tnode - 1
-            chk_check_enum_exhaustiveness(mut c, e, scrut_en)
+            enum_exhaustive = chk_check_enum_exhaustiveness(mut c, e, scrut_en)
             if chk_is_must_tnode(scrut_tnode) {
                 chk_consume_must_expr(mut c, g_n_i0[e])
             }
@@ -12907,7 +13439,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var res_fty: i64 = -1
         var res_set = false
         var res_mixed = false
-        var has_irrefut = scrut_en >= 0
+        var has_irrefut = enum_exhaustive
+        var bool_mask: i64 = 0
         var i: i64 = 0
         while i < n {
             // Restore pre-match DBM state before EVERY arm!
@@ -12922,7 +13455,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let mark = c.loc_flags.len()
             c.cur_blk_depth += 1
             let gd: i64 = g_n_i1[arm]
-            if gd < 0 && chk_pat_is_irrefutable(mut c, g_n_i0[arm]) { has_irrefut = true }
+            if gd < 0 {
+                if chk_pat_is_irrefutable(mut c, g_n_i0[arm]) { has_irrefut = true }
+                if scrut_ty == TY_BOOL {
+                    bool_mask = bool_mask | chk_bool_pat_mask(mut c, g_n_i0[arm])
+                }
+            }
             bind_match_pat_locals(mut c, g_n_i0[arm], scrut_en, scrut_tup)
             chk_set_pat_owner(mut c, mark, scrut_own, g_n_i0[e], g_n_i0[arm], g_n_i2[arm])
             chk_pat_types(mut c, g_n_i0[arm], scrut_fty, mark)
@@ -12931,8 +13469,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.checking_tail = is_tail
             c.in_ret_pos = in_ret
             if moved_out { chk_move_begin(mut c, abody, mv_take, mv_pty) }
-            let aty = check_expr(mut c, abody, false)
-            if res_fty < 0 && !expr_always_exits(abody) { res_fty = c.last_field_ty }
+            let aty = check_expr(mut c, abody, discarded)
+            let arm_exits = c.last_diverges != 0
+            if res_fty < 0 && !arm_exits { res_fty = c.last_field_ty }
             if moved_out { chk_move_out(mut c, abody, aty, mv_take, mv_pty) }
             else if !discarded && c.cur_fn_is_generic_tmpl == 0 && chk_scrut_owner(mut c, abody) > 0 { chk_move_out(mut c, abody, aty, 0, -1) }
             c.checking_tail = 0
@@ -12940,7 +13479,6 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
-            let arm_exits = expr_always_exits(abody)
             if c.hole_loc.len() + holes_pre.len() > 0 {
                 if !arm_exits {
                     let holes_arm = chk_holes_copy(c)
@@ -13020,6 +13558,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             loc_truncate(mut c, mark)
             i += 1
         }
+        if scrut_ty == TY_BOOL && bool_mask == 3 { has_irrefut = true }
+        let match_diverges = scrut_div || (n > 0 && has_irrefut && !any_arm_falls)
         if is_tail != 0 && !has_irrefut {
             if c.cur_fn_ret_refine >= 0 {
                 c.out_refine_unproved.push(c.cur_fn_ret_refine)
@@ -13057,6 +13597,20 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.snap_fl.set_len(pre_mark)
         c.snap_cv.set_len(pre_mark)
+        if match_diverges {
+            c.blk_fty = -1
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         c.blk_fty = res_fty
         c.last_prov = res_prov
         c.last_arena = res_arena
@@ -13073,6 +13627,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_tnode = 0
         c.last_tup = 0
         c.last_ity = 0
+        if !any_arm_falls && !(scrut_en >= 0 && !enum_exhaustive) { return TY_UNIT }
         return TY_ANY
     }
 
@@ -13095,6 +13650,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var seen_syms = Vec.with_capacity(n)
         var lit_prov: i64 = 0
         var lit_arena: i64 = 0
+        var lit_div = false
         var i: i64 = 0
         while i < n {
             let ch = ast_child(e, i)
@@ -13106,6 +13662,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let moves = enum_owner >= 0 && pf >= 0 && !by_ref
                 if !by_ref { chk_move_begin(mut c, fval, if moves { 0 } else { MV_STORED }, if moves { g_n_i0[pf] } else { -1 }) }
                 let act_ty = check_expr(mut c, fval, false)
+                if c.last_diverges != 0 { lit_div = true }
                 if moves { chk_move_out(mut c, fval, act_ty, 0, g_n_i0[pf]) } else if enum_owner < 0 && !by_ref { chk_stored(mut c, fval, act_ty, c.last_tn, c.last_tnode, c.last_tup) }
                 if snode >= 0 && enum_owner < 0 && !by_ref && g_mod_is_rt[c.cur_mod] == 0 && c.cur_fn_is_generic_tmpl == 0 && pf >= 0 && chk_unknown(mut c, fval, act_ty, c.last_tnode, g_n_i0[pf]) { c.out_no_drop.push(snode) }
                 chk_consume_must_expr(mut c, fval)
@@ -13166,6 +13723,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             } else {
                 let _ = check_expr(mut c, ch, false)
+                if c.last_diverges != 0 { lit_div = true }
             }
             i += 1
         }
@@ -13212,6 +13770,15 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_arena = lit_arena
         c.last_is_ref_val = 0
         c.last_is_mut = 0
+        if lit_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         return TY_NAMED
     }
 
@@ -13226,6 +13793,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = 0
         c.last_prov = 0
         c.last_arena = 0
+        c.last_diverges = 0
         return if is_html { TY_STR } else { TY_NAMED }
     }
 
@@ -13233,11 +13801,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let n = ast_clen(e)
         var aprov: i64 = 0
         var aarena: i64 = 0
+        var arr_div = false
         var i: i64 = 0
         var els = Vec[i64].with_capacity(n * 4)
         while i < n {
             chk_move_begin(mut c, ast_child(e, i), 0, -1)
             let et = check_expr(mut c, ast_child(e, i), false)
+            if c.last_diverges != 0 { arr_div = true }
             chk_lit_elem_ty(mut c, e, 0, c.last_field_ty)
             els.push(et)
             els.push(c.last_tnode)
@@ -13272,6 +13842,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = 0
         c.last_prov = aprov
         c.last_arena = aarena
+        if arr_div {
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         return TY_NAMED
     }
 
@@ -13284,17 +13861,20 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_ity = 0
             c.last_prov = 0
             c.last_arena = 0
+            c.last_diverges = 0
             return TY_UNIT
         }
         var sb = StringBuilder.with_capacity(n * 4 + 2)
         sb.push_byte(40)
         var tprov: i64 = 0
         var tarena: i64 = if c.cur_arena_depth > 0 { c.cur_arena_depth } else { 0 }
+        var tup_div = false
         var i: i64 = 0
         while i < n {
             if i > 0 { sb.push_byte(44) }
             chk_move_begin(mut c, ast_child(e, i), MV_STORED, -1)
             let ety = check_expr(mut c, ast_child(e, i), false)
+            if c.last_diverges != 0 { tup_div = true }
             chk_lit_elem_ty(mut c, e, i, c.last_field_ty)
             chk_stored(mut c, ast_child(e, i), ety, c.last_tn, c.last_tnode, c.last_tup)
             if c.last_prov != 0 && chk_is_noncopy_type(ety, c.last_tn, c.last_tnode, c.last_tup) {
@@ -13305,17 +13885,29 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             i += 1
         }
         sb.push_byte(41)
+        if tup_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
         c.last_tn = 0
         c.last_tnode = TNODE_TUPLE
         c.last_tup = c_intern_local(mut c, sb.finish())
         c.last_ity = 0
         c.last_prov = tprov
         c.last_arena = tarena
+        c.last_diverges = 0
         return TY_NAMED
     }
 
     if k == NK_CAST {
         let _ = check_expr(mut c, g_n_i0[e], false)
+        let cast_div = c.last_diverges != 0
         let ty: i64 = g_n_i1[e]
         check_type_node(mut c, ty)
         c.last_tn = chk_tname_from_type_node(mut c, ty)
@@ -13325,25 +13917,43 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = chk_ity_from_type_node(mut c, ty)
         let cast_ty = chk_ty_from_type_node(mut c, ty)
         chk_rp_ety(e, if cast_ty == TY_INT { chk_rt_of_type(mut c, ty) } else { RT_OTHER })
+        if cast_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         return cast_ty
     }
 
     if k == NK_IS {
         let _ = check_expr(mut c, g_n_i0[e], false)
+        let is_div = c.last_diverges != 0
         c.is_scrut_ref = c.last_is_ref_val
         c.last_tn = 0
         c.last_tnode = 0
         c.last_tup = 0
         c.last_ity = 0
+        if is_div {
+            c.last_diverges = 1
+            return TY_ANY
+        }
+        c.last_diverges = 0
         return TY_BOOL
     }
 
     if k == NK_TRY || k == NK_COMPTIME {
         let inner_ty = check_expr(mut c, g_n_i0[e], false)
+        if k == NK_TRY && g_n_i1[e] == 1 {
+            c.last_diverges = 0
+        }
         return inner_ty
     }
 
-    if k == NK_THROW || k == NK_BECOME || k == NK_HANDLE {
+    if k == NK_THROW || k == NK_BECOME {
         if k == NK_BECOME {
             if c.cur_fn_ret_refine >= 0 {
                 c.out_refine_unproved.push(c.cur_fn_ret_refine)
@@ -13355,6 +13965,17 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_tnode = 0
         c.last_tup = 0
         c.last_ity = 0
+        c.last_diverges = 1
+        return TY_ANY
+    }
+
+    if k == NK_HANDLE {
+        let _ = check_expr(mut c, g_n_i0[e], false)
+        c.last_tn = 0
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
+        c.last_diverges = 0
         return TY_ANY
     }
 
@@ -13372,6 +13993,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let mv_pty = c.mv_pty
         c.mv_e = -1
         let ok_ty = check_expr(mut c, g_n_i0[e], false)
+        let ok_div = c.last_diverges != 0
         let ok_tn = c.last_tn
         let ok_tnode = c.last_tnode
         let ok_tup = c.last_tup
@@ -13421,6 +14043,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         if moved_out { chk_move_begin(mut c, g_n_i1[e], mv_take, mv_pty) }
         let c_ty = check_expr(mut c, g_n_i1[e], false)
+        let c_div = c.last_diverges != 0
         if moved_out { chk_move_out(mut c, g_n_i1[e], c_ty, mv_take, mv_pty) }
         let c_prov = c.last_prov
         let c_arena = c.last_arena
@@ -13438,12 +14061,23 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.snap_fl.set_len(smark)
         c.snap_cv.set_len(smark)
+        if ok_div && c_div {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
         c.last_tn = ok_tn
         c.last_tnode = ok_tnode
         c.last_tup = ok_tup
         c.last_ity = 0
         c.last_prov = prov_union(mut c, ok_prov, c_prov)
         c.last_arena = if c_arena > ok_arena { c_arena } else { ok_arena }
+        c.last_diverges = 0
         return ok_ty
     }
 
@@ -13451,10 +14085,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let lo_e: i64 = g_n_i0[e]
         let hi_e: i64 = g_n_i1[e]
         let lo_ty = check_expr(mut c, lo_e, false)
+        let lo_div = c.last_diverges != 0
         if lo_e >= 0 && lo_ty == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", "range bound cannot have type `()`", g_n_start[lo_e], g_n_end[lo_e], "")
         }
         let hi_ty = check_expr(mut c, hi_e, false)
+        let hi_div = c.last_diverges != 0
         if hi_e >= 0 && hi_ty == TY_UNIT {
             c_diag_error(mut c, "type_mismatch", "range bound cannot have type `()`", g_n_start[hi_e], g_n_end[hi_e], "")
         }
@@ -13464,11 +14100,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = 0
         c.last_prov = 0
         c.last_arena = 0
+        c.last_diverges = if lo_div || hi_div { 1 } else { 0 }
         return TY_ANY
     }
 
     if k == NK_CLOSURE {
         let mark = c.loc_flags.len()
+        let saved_loop_base = c.loop_base
+        c.loop_base = c.loop_broke.len()
         let saved_fn_node = c.cur_fn_node
         let saved_has_ens = c.cur_fn_has_ens
         let saved_ret_is_ref = c.cur_fn_ret_is_ref
@@ -13579,10 +14218,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let cl_discard = cl_rty >= 0 && c.cur_fn_ret_ty == TY_UNIT && cl_body >= 0 && g_n_kind[cl_body] == NK_BLOCK
         c.in_ret_pos = if cl_discard { 0 } else { 1 }
         let cl_bty = if cl_discard { check_block_with_void(mut c, cl_body, true) } else { check_expr(mut c, cl_body, false) }
+        let cl_body_div = c.last_diverges != 0
         if c.last_field_ty >= 0 { c.cl_ty.insert(e, c.last_field_ty) }
         if cl_rty >= 0 {
             c.cl_ret_ty.insert(e, c.cur_fn_ret_ty)
-        } else if cl_body >= 0 && !expr_always_exits(cl_body) {
+        } else if cl_body >= 0 && !cl_body_div {
             c.cl_ret_ty.insert(e, cl_bty)
         }
         c.in_ret_pos = 0
@@ -13593,7 +14233,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let cl_bprov = c.last_prov
         let cl_barena = c.last_arena
         let cl_bmut = c.last_is_mut
-        if cl_body >= 0 && !expr_always_exits(cl_body) {
+        if cl_body >= 0 && !cl_body_div {
             if !cl_discard {
                 check_return_ownership_and_escape(mut c, cl_body, cl_bty, cl_btn, cl_btnode, cl_btup, cl_bprov, cl_barena, cl_bmut, g_n_start[cl_body], g_n_end[cl_body])
                 if cl_rty >= 0 {
@@ -13606,6 +14246,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         let cap_prov = chk_scan_closure_free_prov(mut c, cl_body, mark)
+        c.loop_base = saved_loop_base
         c.cur_fn_node = saved_fn_node
         c.cur_fn_has_ens = saved_has_ens
         c.cur_fn_ret_is_ref = saved_ret_is_ref
@@ -13665,6 +14306,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.last_ity = 0
         c.last_prov = if g_n_i2[e] != 0 { 0 } else { cap_prov }
         c.last_arena = if c.cur_arena_depth > 0 { c.cur_arena_depth } else { 0 }
+        c.last_diverges = 0
         return TY_FN
     }
 
@@ -13672,6 +14314,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let nh = ast_clen(e)
         let mark = c.active_with_effs.len()
         var is_arena_with = false
+        var h_div = false
         var i: i64 = 0
         while i < nh {
             let h = ast_child(e, i)
@@ -13689,6 +14332,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         var ai_h: i64 = 0
                         while ai_h < ast_clen(h) {
                             let _ = check_expr(mut c, g_n_i0[ast_child(h, ai_h)], false)
+                            if c.last_diverges != 0 { h_div = true }
                             ai_h += 1
                         }
                         if str.eq(hrn, "env") { c.active_with_effs.push(sym_intern_str("Env")) }
@@ -13702,6 +14346,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
             if !is_att_cap_h {
                 let _ = check_expr(mut c, h, false)
+                if c.last_diverges != 0 { h_div = true }
             }
             if !is_att_cap_h && g_n_kind[h] == NK_METHOD_CALL {
                 let r: i64 = g_n_i0[h]
@@ -13740,6 +14385,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         let wblk: i64 = g_n_i0[e]
         let wty = check_block_with_void(mut c, wblk, discarded)
+        let wdiv = c.last_diverges != 0
         let wtn = c.last_tn
         let wtnode = c.last_tnode
         let wtup = c.last_tup
@@ -13748,7 +14394,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var warena = c.last_arena
         if is_arena_with {
             let this_depth = c.cur_arena_depth
-            if !discarded && wblk >= 0 && g_n_i0[wblk] >= 0 && !expr_always_exits(wblk) {
+            if !discarded && wblk >= 0 && g_n_i0[wblk] >= 0 && !wdiv {
                 if warena >= this_depth || chk_is_arena_alloc_type(wty, wtn, wtnode, wtup) {
                     if !chk_is_droppable_type(wty, wtn, wtnode) {
                         c_diag_error(mut c, 
@@ -13765,21 +14411,38 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if warena >= this_depth { warena = 0 }
         }
         c.active_with_effs.set_len(mark)
+        if h_div || wdiv {
+            c.last_tn = 0
+            c.last_tnode = 0
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_diverges = 1
+            return TY_ANY
+        }
         c.last_tn = wtn
         c.last_tnode = wtnode
         c.last_tup = wtup
         c.last_ity = wity
         c.last_prov = wprov
         c.last_arena = warena
+        c.last_diverges = 0
         return wty
     }
 
     if k == NK_INTERP_STR {
         let n = ast_clen(e)
+        var interp_div = false
         var i: i64 = 0
-        while i < n { let _ = check_expr(mut c, ast_child(e, i), false); i += 1 }
+        while i < n {
+            let _ = check_expr(mut c, ast_child(e, i), false)
+            if c.last_diverges != 0 { interp_div = true }
+            i += 1
+        }
         c.last_tn = 0
-        return TY_STR
+        c.last_diverges = if interp_div { 1 } else { 0 }
+        return if interp_div { TY_ANY } else { TY_STR }
     }
 
     if k == NK_LIT_TAGSTR {
@@ -13788,16 +14451,86 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if tsym == SYM_RE { check_regex_literal(mut c, body, g_n_start[e], g_n_end[e]) }
         else if tsym == SYM_SQL { check_sql_literal(mut c, body, g_n_i0[e], g_n_start[e], g_n_end[e]) }
         c.last_tn = 0
+        c.last_diverges = 0
         return TY_STR
     }
 
     if k == NK_BREAK {
-        if g_n_i0[e] >= 0 { let _ = check_expr(mut c, g_n_i0[e], false) }
+        var bty: i64 = TY_UNIT
+        var btn: i64 = 0
+        var btnode: i64 = 0
+        var btup: i64 = 0
+        var bity: i64 = 0
+        var bval_div = false
+        let bval: i64 = g_n_i0[e]
+        if bval >= 0 {
+            bty = check_expr(mut c, bval, false)
+            bval_div = c.last_diverges != 0
+            btn = c.last_tn
+            btnode = c.last_tnode
+            btup = c.last_tup
+            bity = c.last_ity
+        }
         chk_loop_break(mut c)
+        if c.loop_broke.len() > c.loop_base && !bval_div {
+            let top = c.loop_broke.len() - 1
+            c.loop_broke[top] = 1
+            let mode: i64 = c.loop_brk_mode[top]
+            if mode != 0 {
+                let prev_ty: i64 = c.loop_brk_ty[top]
+                if prev_ty == -1 {
+                    c.loop_brk_ty[top] = bty
+                    c.loop_brk_tn[top] = btn
+                    c.loop_brk_tnode[top] = btnode
+                    c.loop_brk_tup[top] = btup
+                    c.loop_brk_ity[top] = bity
+                } else if prev_ty >= 0 {
+                    if prev_ty == TY_ANY && bty != TY_ANY {
+                        c.loop_brk_ty[top] = bty
+                        c.loop_brk_tn[top] = btn
+                        c.loop_brk_tnode[top] = btnode
+                        c.loop_brk_tup[top] = btup
+                        c.loop_brk_ity[top] = bity
+                    } else if bty != TY_ANY {
+                        let mism = prev_ty != bty ||
+                            (prev_ty == TY_NAMED && c.loop_brk_tnode[top] != 0 && btnode != 0 && !chk_tnodes_same(c.loop_brk_tnode[top], btnode)) ||
+                            (prev_ty == TY_NAMED && c.loop_brk_tup[top] > 0 && btup > 0 && !chk_tup_compat(mut c, c.loop_brk_tup[top], btup))
+                        if mism {
+                            if mode == 1 {
+                                chk_check_value_against_type(mut c,
+                                    prev_ty, c.loop_brk_tnode[top], c.loop_brk_tup[top], c.loop_brk_ity[top], -1,
+                                    bty, btnode, btup, bity, -1,
+                                    e, "`break` value type mismatch: ", g_n_start[e], g_n_end[e]
+                                )
+                            }
+                            c.loop_brk_ty[top] = -2
+                        }
+                    }
+                }
+            }
+        }
+        c.last_tn = 0
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        c.last_diverges = 1
         return TY_ANY
     }
     if k == NK_CONTINUE {
         if c.loop_starts.len() > 0 { chk_loop_again(mut c, c.loop_starts[c.loop_starts.len() - 1], g_n_start[e], g_n_end[e]) }
+        c.last_tn = 0
+        c.last_tnode = 0
+        c.last_tup = 0
+        c.last_ity = 0
+        c.last_prov = 0
+        c.last_arena = 0
+        c.last_is_ref_val = 0
+        c.last_is_mut = 0
+        c.last_diverges = 1
         return TY_ANY
     }
 
@@ -14020,6 +14753,15 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.loop_starts.clear()
     c.loop_nloc.clear()
     c.loop_mv.clear()
+    c.loop_broke.clear()
+    c.loop_brk_ty.clear()
+    c.loop_brk_tn.clear()
+    c.loop_brk_tnode.clear()
+    c.loop_brk_tup.clear()
+    c.loop_brk_ity.clear()
+    c.loop_brk_mode.clear()
+    c.loop_base = 0
+    c.last_diverges = 0
     c.mv_log.clear()
     c.cap_log.clear()
     chk_flush_views(mut c)
@@ -14207,6 +14949,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         c.checking_tail = need_tail
         c.in_ret_pos = if !is_unit_ret { 1 } else { 0 }
         let bt = check_expr(mut c, body, false)
+        let body_div = c.last_diverges != 0
         c.checking_tail = 0
         c.in_ret_pos = 0
         let btn = c.last_tn
@@ -14216,32 +14959,34 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         let bprov = c.last_prov
         let barena = c.last_arena
         let bmut = c.last_is_mut
-        if is_unit_ret {
-            if bt != TY_ANY && bt != TY_UNIT {
-                let act_lbl = chk_type_label_full(mut c, bt, btnode, btup)
-                let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
-                let help = if ret_ty < 0 {
-                    str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature"))
-                } else {
-                    str.concat("change the return type to `-> ", str.concat(sug_lbl, "` or return `()`"))
+        if !body_div {
+            if is_unit_ret {
+                if bt != TY_ANY && bt != TY_UNIT {
+                    let act_lbl = chk_type_label_full(mut c, bt, btnode, btup)
+                    let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
+                    let help = if ret_ty < 0 {
+                        str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature"))
+                    } else {
+                        str.concat("change the return type to `-> ", str.concat(sug_lbl, "` or return `()`"))
+                    }
+                    c_diag_error(mut c,
+                        "type_mismatch",
+                        str.concat("return type mismatch: expected `()`, found `", str.concat(act_lbl, "`")),
+                        g_n_start[body], g_n_end[body],
+                        help
+                    )
                 }
-                c_diag_error(mut c,
-                    "type_mismatch",
-                    str.concat("return type mismatch: expected `()`, found `", str.concat(act_lbl, "`")),
-                    g_n_start[body], g_n_end[body],
-                    help
+            } else {
+                check_return_ownership_and_escape(mut c, body, bt, btn, btnode, btup, bprov, barena, bmut, g_n_start[body], g_n_end[body])
+                let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { ret_ty }
+                chk_check_value_against_type(mut c, 
+                    c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
+                    bt, btnode, btup, bity, body, f,
+                    "return type mismatch: ", g_n_start[body], g_n_end[body]
                 )
-            }
-        } else {
-            check_return_ownership_and_escape(mut c, body, bt, btn, btnode, btup, bprov, barena, bmut, g_n_start[body], g_n_end[body])
-            let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { ret_ty }
-            chk_check_value_against_type(mut c, 
-                c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
-                bt, btnode, btup, bity, body, f,
-                "return type mismatch: ", g_n_start[body], g_n_end[body]
-            )
-            if c.cur_fn_ret_refine >= 0 && ret_ty >= 0 {
-                chk_check_int_lit_range_ty(mut c, ret_ty, body, g_n_start[body], g_n_end[body])
+                if c.cur_fn_ret_refine >= 0 && ret_ty >= 0 {
+                    chk_check_int_lit_range_ty(mut c, ret_ty, body, g_n_start[body], g_n_end[body])
+                }
             }
         }
     } else {
@@ -14249,6 +14994,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         c.checking_tail = need_tail
         c.in_ret_pos = if !discard_tail { 1 } else { 0 }
         let tt = check_block_with_void(mut c, body, discard_tail)
+        let body_div = c.last_diverges != 0
         c.checking_tail = 0
         c.in_ret_pos = 0
         let ttn = c.last_tn
@@ -14260,7 +15006,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         let tmut = c.last_is_mut
         let tail: i64 = g_n_i0[body]
         if tail >= 0 {
-            if !discard_tail {
+            if !discard_tail && !body_div {
                 check_return_ownership_and_escape(mut c, tail, tt, ttn, ttnode, ttup, tprov, tarena, tmut, g_n_start[tail], g_n_end[tail])
                 let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { ret_ty }
                 chk_check_value_against_type(mut c, 
@@ -14272,7 +15018,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
                     chk_check_int_lit_range_ty(mut c, ret_ty, tail, g_n_start[tail], g_n_end[tail])
                 }
             }
-        } else if !expr_always_exits(body) {
+        } else if !body_div {
             if !discard_tail && c.cur_fn_ret_ty != TY_ANY && c.cur_fn_ret_ty != TY_UNIT {
                 chk_check_value_against_type(mut c,
                     c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, -1,
@@ -14285,7 +15031,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
                 c.out_refine_unproved.push(f)
             }
         }
-        if !expr_always_exits(body) {
+        if !body_div {
             chk_check_unconsumed_must(mut c, mark, c.loc_flags.len(), g_n_start[f], g_n_end[f])
             chk_hole_check_exit(mut c, mark, c.loc_flags.len(), g_n_start[f], g_n_end[f])
         }
@@ -14404,6 +15150,15 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
         c.cur_fn_is_main_or_test = 0
         c.cur_fn_effs.clear()
         c.active_with_effs.clear()
+        c.loop_broke.clear()
+        c.loop_brk_ty.clear()
+        c.loop_brk_tn.clear()
+        c.loop_brk_tnode.clear()
+        c.loop_brk_tup.clear()
+        c.loop_brk_ity.clear()
+        c.loop_brk_mode.clear()
+        c.loop_base = 0
+        c.last_diverges = 0
         let ty_n: i64 = g_n_i0[nid]
         let init_e: i64 = g_n_i1[nid]
         check_type_node(mut c, ty_n)
@@ -14454,6 +15209,15 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
         c.cur_fn_body = g_n_i0[nid]
         c.fn_has_velem = 0
         c.loop_starts.clear()
+        c.loop_broke.clear()
+        c.loop_brk_ty.clear()
+        c.loop_brk_tn.clear()
+        c.loop_brk_tnode.clear()
+        c.loop_brk_tup.clear()
+        c.loop_brk_ity.clear()
+        c.loop_brk_mode.clear()
+        c.loop_base = 0
+        c.last_diverges = 0
         c.cur_fn_is_main_or_test = 2
         c.cur_fn_ret_is_ref = 0
         c.cur_fn_ret_is_mut_ref = 0

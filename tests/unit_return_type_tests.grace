@@ -98,6 +98,8 @@ test "negative: unit return mismatches and invalid unit value uses" {
     expect_type_mismatch(d, "struct_field_fn_assign", "struct BoxCb { cb: fn() -> i64 }\nfn get_i64() -> i64 { 1 }\nfn noop() {}\nfn main() {\n    var s = BoxCb { cb: get_i64 }\n    s.cb = noop\n    println(s.cb())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "global_fn_assign", "fn get_i64() -> i64 { 1 }\nfn noop() {}\nstatic mut G_CB: fn() -> i64 = get_i64\nfn main() {\n    G_CB = noop\n    println(G_CB())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "index_fn_assign", "fn get_i64() -> i64 { 1 }\nfn noop() {}\nfn main() {\n    var arr: Vec[fn() -> i64] = [get_i64]\n    arr[0] = noop\n    println(arr[0]())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "method_ret_fn_val_mismatch", "struct Maker { x: i64 }\nfn noop() {}\nimpl Maker {\n    fn get_cb(self) -> fn() { noop }\n}\nfn main() {\n    let m = Maker { x: 1 }\n    let f: fn() -> i64 = m.get_cb()\n    println(f())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
+    expect_type_mismatch(d, "if_ret_fn_val_mismatch", "fn noop() {}\nfn main() {\n    let f: fn() -> i64 = if true { noop } else { noop }\n    println(f())\n}\n", "expected `fn(...) -> i64`, found `fn(...) -> ()`")
     expect_type_mismatch(d, "closure_unit_ret", "fn main() { let f = |x: i64| -> () { return x }; f(1) }\n", "expected `()`, found `i64`")
     expect_type_mismatch(d, "closure_unit_expr", "fn main() { let f = |x: i64| -> () x; f(1) }\n", "expected `()`, found `i64`")
 
@@ -133,6 +135,19 @@ test "negative: unit return mismatches and invalid unit value uses" {
     expect_type_mismatch(d, "missing_ret_empty", "fn f() -> i64 {}\nfn main() { println(f()) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "missing_ret_let", "struct Point { x: i64 }\nfn make_point() -> Point { let p = Point { x: 42 } }\nfn main() { let p = make_point(); println(p.x) }\n", "expected `Point`, found `()`")
     expect_type_mismatch(d, "missing_ret_semi", "fn f() -> i64 { 42; }\nfn main() { println(f()) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "match_const_pat_semi", "const A: i64 = 1\nfn f(x: i64) -> i64 { match x { A => { return 1 } }; }\nfn main() { println(f(1)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "match_const_pat_tail", "const A: i64 = 1\nfn f(x: i64) -> i64 { match x { A => { return 1 } } }\nfn main() { println(f(1)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "match_bool_incomplete", "fn f(b: bool) -> i64 { match b { true => { return 1 } }; }\nfn main() { println(f(true)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "match_bool_guarded", "fn f(b: bool, g: bool) -> i64 { match b { true if g => { return 1 }, false => { return 2 } }; }\nfn main() { println(f(true, true)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "match_tuple_refutable", "fn f(p: (i64, i64)) -> i64 { match p { (0, _) => { return 1 } }; }\nfn main() { println(f((0, 1))) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "loop_with_break_ret", "fn f(c: bool) -> i64 { loop { if c { break }; return 42 } }\nfn main() { println(f(false)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "loop_with_break_else_ret", "fn g(c: bool) -> i64 { loop { if c { break } else { return 1 } } }\nfn main() { println(g(false)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "loop_mixed_val_and_bare_break", "fn g(c: bool) -> i64 { loop { if c { break 42 } else { break } } }\nfn main() { println(g(true)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "while_fallthrough_ret", "fn h(c: bool) -> i64 { while c { return 1 } }\nfn main() { println(h(true)) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "for_fallthrough_ret", "fn k() -> i64 { for i in 0..3 { println(i) } }\nfn main() { println(k()) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "assign_tail_struct", "struct Point { x: i64 }\nfn make_point() -> Point { var x: i64 = 1; x = 2 }\nfn main() { let p = make_point(); println(p.x) }\n", "expected `Point`, found `()`")
+    expect_type_mismatch(d, "assign_expr_to_i64", "fn main() { var x: i64 = 1; let y: i64 = (x = 2); println(y) }\n", "expected `i64`, found `()`")
+    expect_type_mismatch(d, "closure_ret_does_not_diverge_outer", "fn f() -> i64 { let cb = || { return 1 }; cb(); }\nfn main() { println(f()) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "if_mixed_unit", "fn side_effect() {}\nfn main() { let x = if true { side_effect() } else { 1 }; println(x) }\n", "expected `()`, found `i64`")
     expect_type_mismatch(d, "if_no_else_unit", "fn main() { let x: i64 = if true { 1 }; println(x) }\n", "expected `i64`, found `()`")
     expect_type_mismatch(d, "match_unit", "fn side_effect() {}\nfn main() {\n    let x: i64 = match 1 { 1 => side_effect(), _ => side_effect() }\n    println(x)\n}\n", "expected `i64`, found `()`")
@@ -248,6 +263,181 @@ test "positive: unit returns, discarded tails, throws, Option/Result, closures, 
     build_and_check_exit(d, "unit_positive", src, 0)
     build_and_check_exit(d, "sys_exit_branch_taken", "use std.sys\nfn pick(c: bool) -> i64 { if c { sys.exit(9) } else { 42 } }\nfn main() -> i64 { pick(true) }\n", 9)
     build_and_check_exit(d, "sys_exit_match_taken", "use std.sys\nfn pick(x: i64) -> i64 { match x { 0 => sys.exit(13), _ => 42 } }\nfn main() -> i64 { pick(0) }\n", 13)
+
+    let div_src = "use std.prelude.{Option, Result}\n" +
+        "use std.sys\n" +
+        "enum Color { Red, Green, Blue }\n" +
+        "fn enum_match_semi(c: Color) -> i64 {\n" +
+        "    match c {\n" +
+        "        .Red => return 1,\n" +
+        "        .Green | .Blue => return 2,\n" +
+        "    };\n" +
+        "}\n" +
+        "fn enum_match_dead_stmt(c: Color) -> i64 {\n" +
+        "    match c {\n" +
+        "        .Red => return 10,\n" +
+        "        .Green => return 20,\n" +
+        "        .Blue => return 30,\n" +
+        "    };\n" +
+        "    println(\"unreachable\")\n" +
+        "}\n" +
+        "fn enum_match_in_if(flag: bool, c: Color) -> i64 {\n" +
+        "    if flag {\n" +
+        "        match c {\n" +
+        "            .Red => return 3,\n" +
+        "            .Green => return 4,\n" +
+        "            .Blue => return 5,\n" +
+        "        };\n" +
+        "    } else {\n" +
+        "        42\n" +
+        "    }\n" +
+        "}\n" +
+        "fn enum_match_in_with(c: Color) -> i64 {\n" +
+        "    with Arena.new() {\n" +
+        "        match c {\n" +
+        "            .Red => return 6,\n" +
+        "            .Green | .Blue => return 7,\n" +
+        "        };\n" +
+        "    };\n" +
+        "}\n" +
+        "fn opt_match_semi(o: Option[i64]) -> i64 {\n" +
+        "    match o {\n" +
+        "        .Some(v) => return v,\n" +
+        "        .None => return 0,\n" +
+        "    };\n" +
+        "}\n" +
+        "fn res_match_semi(r: Result[i64, str]) -> i64 {\n" +
+        "    match r {\n" +
+        "        .Ok(v) => return v,\n" +
+        "        .Err(_) => return -1,\n" +
+        "    };\n" +
+        "}\n" +
+        "fn bool_match_semi(b: bool) -> i64 {\n" +
+        "    match b {\n" +
+        "        true => return 100,\n" +
+        "        false => return 200,\n" +
+        "    };\n" +
+        "}\n" +
+        "fn bool_or_match_semi(b: bool) -> i64 {\n" +
+        "    match b { true | false => return 250 };\n" +
+        "}\n" +
+        "fn or_wild_match_semi(x: i64) -> i64 {\n" +
+        "    match x { 0 | _ => return x + 1 };\n" +
+        "}\n" +
+        "fn tuple_wild_match_semi(p: (i64, i64)) -> i64 {\n" +
+        "    match p { (_, _) => return p.0 + p.1 };\n" +
+        "}\n" +
+        "fn die() -> ! { sys.exit(1) }\n" +
+        "struct Fatal { code: i64 }\n" +
+        "trait Aborter { fn abort_now(self) -> ! }\n" +
+        "impl Fatal {\n" +
+        "    fn halt(self) -> ! { sys.exit(self.code) }\n" +
+        "}\n" +
+        "impl Aborter for Fatal {\n" +
+        "    fn abort_now(self) -> ! { sys.exit(self.code) }\n" +
+        "}\n" +
+        "fn exit_match_arm_semi(x: i64) -> i64 {\n" +
+        "    match x {\n" +
+        "        0 => { eprintln(\"fatal\"); sys.exit(1); },\n" +
+        "        _ => 42,\n" +
+        "    }\n" +
+        "}\n" +
+        "fn exit_if_semi(c: bool) -> i64 {\n" +
+        "    if c { sys.exit(1); } else { 42 }\n" +
+        "}\n" +
+        "fn exit_after_if(c: bool) -> i64 {\n" +
+        "    if c { return 42 };\n" +
+        "    sys.exit(1);\n" +
+        "}\n" +
+        "fn exit_else_semi(c: bool) -> i64 {\n" +
+        "    if c { return 1 } else { sys.exit(1) };\n" +
+        "}\n" +
+        "fn die_stmt(c: bool) -> i64 {\n" +
+        "    if c { return 77 };\n" +
+        "    die();\n" +
+        "}\n" +
+        "fn die_only() -> i64 { die(); }\n" +
+        "fn exit_only() -> i64 { sys.exit(1); }\n" +
+        "fn die_in_match_arm(x: i64) -> i64 {\n" +
+        "    match x {\n" +
+        "        0 => { die(); },\n" +
+        "        _ => 88,\n" +
+        "    }\n" +
+        "}\n" +
+        "fn die_in_if_branch(c: bool) -> i64 {\n" +
+        "    if c { die(); } else { 89 }\n" +
+        "}\n" +
+        "fn die_fn_val(c: bool) -> i64 {\n" +
+        "    if c { return 90 };\n" +
+        "    let f: fn() -> ! = die;\n" +
+        "    f();\n" +
+        "}\n" +
+        "fn die_method(c: bool) -> i64 {\n" +
+        "    if c { return 91 };\n" +
+        "    let ft = Fatal { code: 2 };\n" +
+        "    ft.halt();\n" +
+        "}\n" +
+        "fn die_dyn(c: bool, a: ref dyn Aborter) -> i64 {\n" +
+        "    if c { return 92 };\n" +
+        "    a.abort_now();\n" +
+        "}\n" +
+        "fn let_else_exit(o: Option[i64]) -> i64 {\n" +
+        "    let .Some(v) = o else { sys.exit(1); }\n" +
+        "    v\n" +
+        "}\n" +
+        "fn loop_ret_semi() -> i64 {\n" +
+        "    loop { return 42 };\n" +
+        "}\n" +
+        "fn loop_count_ret_semi() -> i64 {\n" +
+        "    var i: i64 = 0\n" +
+        "    loop {\n" +
+        "        if i > 10 { return i }\n" +
+        "        i += 1\n" +
+        "    };\n" +
+        "}\n" +
+        "fn loop_nested_breaks(c: bool) -> i64 {\n" +
+        "    loop {\n" +
+        "        while c { break }\n" +
+        "        for i in 0..3 { if i == 1 { break } }\n" +
+        "        return 55\n" +
+        "    };\n" +
+        "}\n" +
+        "fn loop_break_value(n: i64) -> i64 {\n" +
+        "    var i: i64 = 0\n" +
+        "    loop {\n" +
+        "        if i >= n { break i * 2 }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() {\n" +
+        "    assert enum_match_semi(Color.Red) == 1 && enum_match_semi(Color.Blue) == 2\n" +
+        "    assert enum_match_dead_stmt(Color.Green) == 20\n" +
+        "    assert enum_match_in_if(true, Color.Red) == 3 && enum_match_in_if(false, Color.Red) == 42\n" +
+        "    assert enum_match_in_with(Color.Green) == 7\n" +
+        "    assert opt_match_semi(Option[i64].Some(19)) == 19 && opt_match_semi(Option[i64].None) == 0\n" +
+        "    assert res_match_semi(Result[i64, str].Ok(21)) == 21 && res_match_semi(Result[i64, str].Err(\"e\")) == -1\n" +
+        "    assert bool_match_semi(true) == 100 && bool_match_semi(false) == 200\n" +
+        "    assert bool_or_match_semi(true) == 250\n" +
+        "    assert or_wild_match_semi(9) == 10\n" +
+        "    assert tuple_wild_match_semi((3, 4)) == 7\n" +
+        "    assert exit_match_arm_semi(1) == 42\n" +
+        "    assert exit_if_semi(false) == 42\n" +
+        "    assert exit_after_if(true) == 42\n" +
+        "    assert exit_else_semi(true) == 1\n" +
+        "    assert die_stmt(true) == 77\n" +
+        "    assert die_in_match_arm(1) == 88\n" +
+        "    assert die_in_if_branch(false) == 89\n" +
+        "    assert die_fn_val(true) == 90\n" +
+        "    assert die_method(true) == 91\n" +
+        "    let ft = Fatal { code: 2 }\n" +
+        "    assert die_dyn(true, ft) == 92\n" +
+        "    assert let_else_exit(Option[i64].Some(61)) == 61\n" +
+        "    assert loop_ret_semi() == 42\n" +
+        "    assert loop_count_ret_semi() == 11\n" +
+        "    assert loop_nested_breaks(true) == 55\n" +
+        "    assert loop_break_value(6) == 12\n" +
+        "}\n"
+    build_and_check_exit(d, "divergence_exhaustive_positive", div_src, 0)
 }
 
 test "fn main() exits 0 while fn main() -> i64 returns exit code (native & wasm32)" {
