@@ -2,6 +2,18 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the local release process.
 
+## Unreleased
+
+### Added
+- **Direct static Linux ELF linking for self-contained C archives:** `compiler/elf_linker.grace` and `compiler/arm64_elf.grace` emit static Linux ELF executables without `PT_INTERP` / `libc.so.6` when linked `.o`/`.a` inputs have no unresolved dynamic symbols, eliminating ~2 MB of dynamic linker and glibc RSS overhead.
+- **Hot/cold code & `.rodata` layout (`compiler/x64_isel.grace`, `compiler/mir.grace`, `compiler/mir_opt.grace`):** separates `@cold` functions and cold read-only data from hot startup/runtime paths so CLI programs fault far fewer executable folios.
+- **Deferred SQLite table loading & on-disk B-tree index seeks (`std/sqlite.grace`, `std/rt_sqlite_pager.grace`):** large sparse databases defer loading table B-trees on open and execute primary-key, secondary-index, `ORDER BY ... LIMIT`, and correlated `COUNT` queries directly against on-disk B-tree pages with bounded page eviction. Read-only `BEGIN` transactions pin the OS snapshot lock (`pages_hold`) without eagerly loading tables or large values, while writable transactions load deferred table skeletons atomically under busy-timeout retries.
+- **Low-level read-only file descriptor helpers (`std/fs.grace`):** added `fs.open_readonly`, `fs.fd_size`, and `fs.read_at_into` across Linux, macOS, and Windows (plus `std/rt_web.grace` stubs) for streaming reads into reusable `Bytes` buffers without per-file allocation.
+
+### Fixed
+- **Linux `getdents64` directory listing leak (`std/rt_fs_sys_time.grace`):** `read_dir_entries_fd` now constructs directory entry names directly from the NUL-terminated kernel buffer via `__mem.str_from_ptr` instead of leaking sliced temporary strings.
+- **SQLite `pages_hold` busy-timeout retry & rollback dirty state (`std/sqlite.grace`, `std/rt_sqlite_pager.grace`):** `pages_hold` retries transient `SQLITE_BUSY` lock contention up to `busy_timeout_ms`, and `SqliteStmt.exec()` no longer overwrites `tx_dirty` during transactions.
+
 ## v0.5.6
 
 ### Changed

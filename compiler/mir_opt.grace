@@ -23000,11 +23000,13 @@ pub fn mir_optimize_into_shards(
         fid += 1
     }
 
-    mir_optimize_shards_body(
+    let rc = mir_optimize_shards_body(
         m, opt_level, verify_after, op_mask, fn_kind, main_fid, init_fid,
         n_fns, n_ro, n_glob, n_ext, tp0, tp_ext, prof,
         mut out_shards, out_fids, out_starts, out_lens, out_owner
     )
+    if rc > 0 { mir_pack_cold_rodata(mut m) }
+    rc
 }
 
 /// Optimizes already-sharded `MirMod`s directly from parallel lowering (zero `ext` copy!).
@@ -23043,11 +23045,13 @@ pub fn mir_optimize_shards_direct(
     })
     let tp_ext = if prof { time.now_ns() } else { 0 }
 
-    mir_optimize_shards_body(
+    let rc = mir_optimize_shards_body(
         m, opt_level, verify_after, op_mask, fn_kind, main_fid, init_fid,
         n_fns, n_ro, n_glob, n_ext, tp0, tp_ext, prof,
         mut out_shards, out_fids, out_starts, out_lens, out_owner
     )
+    if rc > 0 { mir_pack_cold_rodata(mut m) }
+    rc
 }
 
 fn mir_optimize_shards_body(
@@ -23368,6 +23372,7 @@ pub fn mir_optimize(mut m: MirMod, opt_level: i64) {
     let rc = mir_optimize_into_shards(mut m, opt_level, false, mut shards, mut fids, mut starts, mut lens, mut owner)
     if rc == 0 {
         mir_optimize_seq(mut m, opt_level)
+        mir_pack_cold_rodata(mut m)
         return
     }
     let op_mask = mir_op_mask_table()

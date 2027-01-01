@@ -6,7 +6,7 @@
 use std.rt_common.*
 use std.simd.{u8x32}
 use std.rt_os.{OS_PAGE_SIZE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
-    os_map, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
+    os_map, os_map_sparse, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
 
 // ===========================================================================
 // 1. Runtime Startup Globals (`argc`, `argv`, `envp`) & Arena Fast-Path Cursors
@@ -1156,6 +1156,24 @@ fn rt_alloc_large(bytes: i64, need_zero: bool) -> i64 {
     let p = base + ALLOC_HDR_SIZE
     rt_str_cache_invalidate_tc(tc_l, p)
     p
+}
+
+/// Allocates a page-backed sparse buffer without transparent huge pages, so
+/// touching its header or individual pages never faults a 2 MiB huge page.
+pub fn grace_alloc_sparse(bytes: i64) -> i64 {
+    if bytes <= 0 { return grace_alloc(1) }
+    if bytes > RT_I64_MAX - ALLOC_HDR_SIZE - OS_PAGE_SIZE {
+        grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("allocation size overflow"))
+    }
+    let raw = bytes + ALLOC_HDR_SIZE
+    let map_size = (raw + OS_PAGE_SIZE - 1) & (~(OS_PAGE_SIZE - 1))
+    let base = os_map_sparse(map_size)
+    if base == 0 {
+        grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to allocate memory"))
+    }
+    __mem.store_i64(base, 0, ALLOC_MAGIC_MMAP)
+    __mem.store_i64(base, 8, map_size)
+    base + ALLOC_HDR_SIZE
 }
 
 /// Allocates at least `bytes` bytes of 16-byte aligned memory. Traps on OOM.

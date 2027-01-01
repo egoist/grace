@@ -24,7 +24,7 @@ use std.fs
 use std.sys
 use std.time
 use std.sync.{AtomicI64}
-use std.collections.{HashMap}
+use std.collections.{HashMap, StrMap}
 use compiler.mir.*
 use compiler.par.{par_worker_count, par_run, par_for}
 use compiler.x64_enc.*
@@ -7251,13 +7251,262 @@ fn x64_codegen_fids_shard(
 
 /// Compiles L2-resident `MirMod` shards directly in parallel with dynamic work-stealing
 /// and stitches machine code in exact `fid = 0..n_fns-1` order for deterministic layout.
+fn x64_is_trap_fn_name(nm: str) -> bool {
+    str.eq(nm, "grace_trap") || str.eq(nm, "grace_trap_at") || str.eq(nm, "grace_assert_fail") ||
+    str.ends_with(nm, "__grace_trap") || str.ends_with(nm, "__grace_trap_at") || str.ends_with(nm, "__grace_assert_fail")
+}
+
+fn x64_is_rt_entry_name(nm: str) -> bool {
+    str.ends_with(nm, "__grace_rt_init") || str.ends_with(nm, "__grace_rt_set_args") ||
+    str.ends_with(nm, "__rt_tls_init") || str.ends_with(nm, "__grace_thread_trampoline") ||
+    str.ends_with(nm, "__rt_alloc_thread_exit") || str.ends_with(nm, "__grace_fiber_trampoline")
+}
+
+fn x64_mod_prefix(nm: str) -> str {
+    if str.starts_with(nm, "gm_") {
+        let p = str.find(nm, "__")
+        if p > 0 { return str.slice(nm, 0, p) }
+    }
+    if str.starts_with(nm, "grace_thunk_") { return "__thunks" }
+    if str.ends_with(nm, "___drop") { return "__drops" }
+    ""
+}
+
+fn x64_is_core_crypto_name(nm: str) -> bool {
+    str.contains(nm, "sha256") || str.contains(nm, "random_bytes") ||
+    str.contains(nm, "fill_random") || str.contains(nm, "cp_hex_encode")
+}
+
+fn x64_is_heavy_std_prefix(nm: str) -> bool {
+    if x64_is_core_crypto_name(nm) { return false }
+    str.starts_with(nm, "gm_std_crypto") || str.starts_with(nm, "gm_std_tls__") ||
+    str.starts_with(nm, "gm_std_h2__") || str.starts_with(nm, "gm_std_http__") ||
+    str.starts_with(nm, "gm_std_compress__") || str.starts_with(nm, "gm_std_regex") ||
+    str.starts_with(nm, "gm_std_sse__") || str.starts_with(nm, "gm_std_ws__") ||
+    str.starts_with(nm, "gm_std_net__") || str.starts_with(nm, "gm_std_url__") ||
+    str.starts_with(nm, "gm_std_rt_unet_")
+}
+
+fn x64_warm_fn_tier(nm: str, fl: i64, fid: i64, entry_fn: i64, init_fn: i64) -> i64 {
+    if fid == init_fn || fid == entry_fn { return 0 }
+    if str.starts_with(nm, "gm_std_") {
+        if x64_is_core_crypto_name(nm) { return 0 }
+        if x64_is_heavy_std_prefix(nm) { return 4 }
+        if str.starts_with(nm, "gm_std_rt_usqlite_") { return 1 }
+        if str.starts_with(nm, "gm_std_sqlite__") {
+            return if (fl & MF_HOT) != 0 { 1 } else { 2 }
+        }
+        if str.starts_with(nm, "gm_std_sync__") || str.starts_with(nm, "gm_std_thread__") { return 2 }
+        if str.starts_with(nm, "gm_std_rt_") ||
+           str.starts_with(nm, "gm_std_str__") || str.starts_with(nm, "gm_std_sys__") ||
+           str.starts_with(nm, "gm_std_fs__") || str.starts_with(nm, "gm_std_time__") ||
+           str.starts_with(nm, "gm_std_bits__") || str.starts_with(nm, "gm_std_math__") ||
+           str.starts_with(nm, "gm_std_hash__") || str.starts_with(nm, "gm_std_collections__") ||
+           str.starts_with(nm, "gm_std_term__") || str.starts_with(nm, "gm_std_json") ||
+           str.starts_with(nm, "gm_std_enc__") {
+            return 0
+        }
+        return 4
+    }
+    if (fl & MF_HOT) != 0 { return 0 }
+    if !str.starts_with(nm, "gm_") {
+        if str.starts_with(nm, "grace_thunk_") || str.ends_with(nm, "___drop") { return 3 }
+        return 0
+    }
+    3
+}
+
+/// Computes a locality-optimized function emission order using static call-graph
+/// cold-cone propagation (from `@cold` and trap boundaries) and per-tier module clustering.
+fn x64_order_fids(
+    m: MirMod,
+    shards: Vec[MirMod],
+    owner: Vec[i64],
+    fn_code_ln: Vec[i64],
+    fn_rel_st: Vec[i64],
+    fn_rel_ln: Vec[i64],
+    fn_asm_w: Vec[i64],
+    shard_asms: Vec[X64Asm],
+    n_fns: i64,
+    entry_fn: i64,
+    init_fn: i64,
+) -> Vec[i64] {
+    var order = Vec[i64].with_capacity(n_fns)
+    if n_fns < 64 || entry_fn < 0 || m.fn_names.len() < n_fns {
+        var i: i64 = 0
+        while i < n_fns { order.push(i); i += 1 }
+        return order
+    }
+
+    var flags = Vec[i64].zeroed(n_fns)
+    var is_cold = Bytes.zeroed(n_fns)
+    var fid: i64 = 0
+    while fid < n_fns {
+        if fn_code_ln[fid] > 0 {
+            let ow = if fid < owner.len() { owner[fid] } else { -1 }
+            let fl = if ow >= 0 && ow < shards.len() && fid < shards[ow].fn_flags.len() {
+                m.fn_flags[fid] | shards[ow].fn_flags[fid]
+            } else { m.fn_flags[fid] }
+            flags[fid] = fl
+            if fid != entry_fn && fid != init_fn && ((fl & MF_COLD) != 0 || x64_is_trap_fn_name(m.fn_names.get(fid))) {
+                is_cold[fid] = 1
+            }
+        }
+        fid += 1
+    }
+
+    // BFS reachability from non-cold roots without crossing `@cold`/trap boundaries.
+    var warm = Bytes.zeroed(n_fns)
+    var q = Vec[i64].with_capacity(n_fns)
+    if init_fn >= 0 && init_fn < n_fns && fn_code_ln[init_fn] > 0 {
+        warm[init_fn] = 1; q.push(init_fn)
+    }
+    if entry_fn >= 0 && entry_fn < n_fns && fn_code_ln[entry_fn] > 0 && warm[entry_fn] == 0 {
+        warm[entry_fn] = 1; q.push(entry_fn)
+    }
+    fid = 0
+    while fid < n_fns {
+        if fn_code_ln[fid] > 0 && is_cold[fid] == 0 && warm[fid] == 0 {
+            let nm = m.fn_names.get(fid)
+            if (flags[fid] & MF_EXPORT) != 0 || x64_is_rt_entry_name(nm) {
+                warm[fid] = 1; q.push(fid)
+            }
+        }
+        fid += 1
+    }
+    var qh: i64 = 0
+    while qh < q.len() {
+        let u = q[qh]
+        qh += 1
+        let aw = fn_asm_w[u]
+        let rst = fn_rel_st[u]
+        let rend = rst + fn_rel_ln[u]
+        var ri = rst
+        while ri < rend {
+            let rk = shard_asms[aw].rel_kind[ri]
+            if rk == REL_PC32_FN || rk == REL_ABS64_FN {
+                let v = shard_asms[aw].rel_sym[ri]
+                if v >= 0 && v < n_fns && fn_code_ln[v] > 0 && is_cold[v] == 0 && warm[v] == 0 {
+                    warm[v] = 1
+                    q.push(v)
+                }
+            }
+            ri += 1
+        }
+    }
+
+    // Assign tiers: 0=startup/core, 1=hot sqlite, 2=warm app (DFS-clustered), 3=warm sqlite/sync, 4=heavy std, 5=cold cone
+    var fn_tier = Vec[i64].zeroed(n_fns)
+    fid = 0
+    while fid < n_fns {
+        if fn_code_ln[fid] > 0 {
+            if warm[fid] == 0 {
+                fn_tier[fid] = 5
+            } else {
+                fn_tier[fid] = x64_warm_fn_tier(m.fn_names.get(fid), flags[fid], fid, entry_fn, init_fn)
+            }
+        } else {
+            fn_tier[fid] = -1
+        }
+        fid += 1
+    }
+
+    // Compute iterative DFS call-discovery order from entry_fn so callers & their
+    // subsystem modules (e.g. cli_tui -> cli_screen -> cli_keys) cluster together.
+    var dfs_seen = Bytes.zeroed(n_fns)
+    var dfs_order = Vec[i64].with_capacity(n_fns)
+    var stk = Vec[i64].with_capacity(256)
+    if entry_fn >= 0 && entry_fn < n_fns && fn_code_ln[entry_fn] > 0 {
+        stk.push(entry_fn)
+    }
+    while stk.len() > 0 {
+        let u = stk.pop()
+        if dfs_seen[u] != 0 { continue }
+        dfs_seen[u] = 1
+        dfs_order.push(u)
+        let aw = fn_asm_w[u]
+        let rst = fn_rel_st[u]
+        let rend = rst + fn_rel_ln[u]
+        var ri = rend - 1
+        while ri >= rst {
+            let rk = shard_asms[aw].rel_kind[ri]
+            if rk == REL_PC32_FN || rk == REL_ABS64_FN {
+                let v = shard_asms[aw].rel_sym[ri]
+                if v >= 0 && v < n_fns && fn_code_ln[v] > 0 && warm[v] != 0 && dfs_seen[v] == 0 {
+                    stk.push(v)
+                }
+            }
+            ri -= 1
+        }
+    }
+    fid = 0
+    while fid < n_fns {
+        if fn_code_ln[fid] > 0 && dfs_seen[fid] == 0 {
+            dfs_order.push(fid)
+        }
+        fid += 1
+    }
+
+    // Emit init_fn and entry_fn at the very front of Tier 0, then cluster each tier by module prefix.
+    var emitted = Bytes.zeroed(n_fns)
+    if init_fn >= 0 && init_fn < n_fns && fn_code_ln[init_fn] > 0 {
+        order.push(init_fn); emitted[init_fn] = 1
+    }
+    if entry_fn >= 0 && entry_fn < n_fns && fn_code_ln[entry_fn] > 0 && emitted[entry_fn] == 0 {
+        order.push(entry_fn); emitted[entry_fn] = 1
+    }
+
+    var tier: i64 = 0
+    while tier < 6 {
+        var mod_map = StrMap.with_capacity(64)
+        var mod_heads = Vec[i64].with_capacity(64)
+        var mod_tails = Vec[i64].with_capacity(64)
+        var next_in_mod = Vec[i64].with_capacity(n_fns)
+        var ni: i64 = 0
+        while ni < n_fns { next_in_mod.push(-1); ni += 1 }
+        var di: i64 = 0
+        while di < dfs_order.len() {
+            let cf = dfs_order[di]
+            if fn_tier[cf] == tier && emitted[cf] == 0 {
+                let mp = x64_mod_prefix(m.fn_names.get(cf))
+                var mid = mod_map.get_or(mp, -1)
+                if mid < 0 {
+                    mid = mod_heads.len()
+                    mod_map.insert(mp, mid)
+                    mod_heads.push(cf)
+                    mod_tails.push(cf)
+                } else {
+                    next_in_mod[mod_tails[mid]] = cf
+                    mod_tails[mid] = cf
+                }
+            }
+            di += 1
+        }
+        var mi: i64 = 0
+        while mi < mod_heads.len() {
+            var cur = mod_heads[mi]
+            while cur >= 0 {
+                order.push(cur)
+                emitted[cur] = 1
+                cur = next_in_mod[cur]
+            }
+            mi += 1
+        }
+        tier += 1
+    }
+    order
+}
+
 pub fn x64_codegen_from_shards_into(
+    m: MirMod,
     shards: Vec[MirMod],
     fids: Vec[i64],
     starts: Vec[i64],
     lens: Vec[i64],
     owner: Vec[i64],
     n_fns: i64,
+    entry_fn: i64,
+    init_fn: i64,
     fast_o0: bool,
     mut a: X64Asm
 ) {
@@ -7369,29 +7618,41 @@ pub fn x64_codegen_from_shards_into(
         w += 1
     }
 
-    // Compute exact deterministic 16-byte-aligned output layout in `fid = 0..n_fns-1` order.
+    // Compute exact deterministic 16-byte-aligned output layout in hot/cold clustered order.
+    let layout_order = if fast_o0 {
+        var id_ord = Vec[i64].with_capacity(n_fns)
+        var ii: i64 = 0
+        while ii < n_fns { id_ord.push(ii); ii += 1 }
+        id_ord
+    } else {
+        x64_order_fids(m, shards, owner, fn_code_ln, fn_rel_st, fn_rel_ln, fn_asm_w, shard_asms, n_fns, entry_fn, init_fn)
+    }
     var out_off = Vec[i64].with_capacity(n_fns)
     var out_pad_prev = Vec[i64].with_capacity(n_fns)
     var out_rel_off = Vec[i64].with_capacity(n_fns)
-    var total_code: i64 = 0
-    var total_rels: i64 = 0
     var fid: i64 = 0
     while fid < n_fns {
-        let ln = fn_code_ln[fid]
+        out_off.push(-1)
+        out_pad_prev.push(-1)
+        out_rel_off.push(0)
+        fid += 1
+    }
+    var total_code: i64 = 0
+    var total_rels: i64 = 0
+    var li: i64 = 0
+    while li < layout_order.len() {
+        let f = layout_order[li]
+        let ln = fn_code_ln[f]
         if ln > 0 {
-            out_pad_prev.push(total_code)
+            out_pad_prev[f] = total_code
             let rem = total_code & 15
             if rem != 0 { total_code += 16 - rem }
-            out_off.push(total_code)
-            out_rel_off.push(total_rels)
+            out_off[f] = total_code
+            out_rel_off[f] = total_rels
             total_code += ln
-            total_rels += fn_rel_ln[fid]
-        } else {
-            out_pad_prev.push(-1)
-            out_off.push(-1)
-            out_rel_off.push(0)
+            total_rels += fn_rel_ln[f]
         }
-        fid += 1
+        li += 1
     }
 
     a.code = Bytes.zeroed(total_code)
@@ -7514,7 +7775,7 @@ pub fn x64_codegen_shards_module_link(
     inp.pthread_create_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_create", -1)
     inp.pthread_join_global = m.glob_name_map.get_or("gm_std_rt_ulinux__g_linux_pthread_join", -1)
     let t0 = if sys.has_env("GRACE_PROFILE") { time.now_ns() } else { 0 }
-    x64_codegen_from_shards_into(shards, fids, starts, lens, owner, m.fn_entry_bb.len(), fast_o0, mut inp.asm)
+    x64_codegen_from_shards_into(m, shards, fids, starts, lens, owner, m.fn_entry_bb.len(), entry_fn, init_fn, fast_o0, mut inp.asm)
     if str.len(inp.asm.error) != 0 { return 0 }
     let t1 = if t0 != 0 { time.now_ns() } else { 0 }
 
@@ -7543,6 +7804,7 @@ pub fn x64_codegen_shards_module_link(
 
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
+    inp.ro_cold_split = m.ro_cold_split
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {
@@ -7798,6 +8060,7 @@ pub fn x64_codegen_module_link(
 
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
+    inp.ro_cold_split = m.ro_cold_split
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {

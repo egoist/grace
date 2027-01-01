@@ -1,9 +1,10 @@
 // Persistent SQLite snapshots. Lock bytes and rollback record checksums
 // follow SQLite's on-disk protocol. Locks are held only while taking a
 // snapshot or publishing it, except for BEGIN IMMEDIATE reservations.
-use std.rt_fs_sys_time.{sql_open, sql_close, sql_lock, sql_size, sql_file_stamp, sql_read, sql_read_into, sql_write, sql_write_slice, sql_sync, sql_data_sync, sql_truncate, sql_sync_parent}
+use std.rt_fs_sys_time.{sql_open, sql_close, sql_lock, sql_size, sql_file_stamp, sql_read, sql_read_into, sql_read_at, sql_write, sql_write_slice, sql_sync, sql_data_sync, sql_truncate, sql_sync_parent}
 use std.rt_sqlite_wal.{wal_replay_count, wal_locate, wal_transaction, wal_transaction_dirty, wal_transaction_dirty_into, changed_pages, wal_index_sum}
 use std.rt_os.{os_monotonic_ns, os_sleep_ns, os_discard, os_sparse}
+use std.rt_alloc.{grace_alloc_sparse, grace_free}
 use std.crypto
 use std.enc
 use std.str
@@ -356,7 +357,7 @@ pub struct PageMap {
     pub untried: bool,  // a commit replaced the image: see pages_find
     loaded: Bytes,      // one byte per page
     at: Vec[i64],       // where the newest content of a page is in the log, or -1
-    count: i64,
+    pub count: i64,
     pub failed: i64,    // why the last page_need did not load a page, or 0
     pub fd: i64,        // open and locked between the first read and pages_end
     index: i64,
@@ -425,13 +426,59 @@ pub fn pages_drop(mut map: PageMap, image: Bytes) {
     map.count = 1
 }
 
+// Forget loaded pages except page 0 and `pinned` (0-based page numbers currently on a B-tree walk stack).
+pub fn pages_drop_unpinned(mut map: PageMap, image: Bytes, pinned: Vec[i64]) {
+    if map.size < 4096 || map.count < 32 { return }
+    let data = __mem.load_i64(__mem.ptr_of(image), 0)
+    let npgs = map.loaded.len()
+    let npin = pinned.len()
+    var pg: i64 = 1
+    var kept: i64 = if map.loaded[0] != 0 { 1 } else { 0 }
+    while pg < npgs {
+        var is_pin = false
+        var pi: i64 = 0
+        while pi < npin {
+            if pinned[pi] == pg { is_pin = true; break }
+            pi += 1
+        }
+        if is_pin {
+            if map.loaded[pg] != 0 { kept += 1 }
+            pg += 1
+            continue
+        }
+        let lo = pg
+        var any = false
+        while pg < npgs {
+            var p2 = false
+            var k: i64 = 0
+            while k < npin {
+                if pinned[k] == pg { p2 = true; break }
+                k += 1
+            }
+            if p2 { break }
+            if map.loaded[pg] != 0 { any = true }
+            pg += 1
+        }
+        if any {
+            let safe_start = (data + lo * map.size + 4095) & ~4095
+            let safe_end = (data + pg * map.size) & ~4095
+            if safe_end > safe_start { os_discard(safe_start, safe_end - safe_start) }
+            var j = lo
+            while j < pg {
+                map.loaded[j] = 0
+                j += 1
+            }
+        }
+    }
+    map.count = kept
+}
+
 fn page_read(mut map: PageMap, mut image: Bytes, pg: i64) -> bool {
     let logged = map.at[pg] >= 0
     let fd = if logged { map.log } else { map.fd }
     let off = if logged { map.at[pg] } else { pg * map.size }
-    let data = sql_read(fd, off, map.size)
-    if data.len() != map.size { return false }
-    image.copy_from(pg * map.size, data, 0, map.size)
+    let dst = __mem.load_i64(__mem.ptr_of(image), 0) + pg * map.size
+    if !sql_read_at(fd, off, dst, map.size) { return false }
     map.loaded[pg] = 1
     map.count += 1
     true
@@ -470,9 +517,15 @@ pub fn page_need(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: B
 }
 
 // Keep the snapshot locked until `pages_end`, so that nobody can replace it meanwhile.
-pub fn pages_hold(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool {
+pub fn pages_hold(path: str, ms: i64, mut map: PageMap, image: Bytes, mark: Bytes) -> bool {
     if map.size == 0 || map.fd >= 0 { return true }
-    if open_locked(path, mut map) != 0 { return false }
+    var rc = open_locked(path, mut map)
+    if rc == BUSY {
+        let start = os_monotonic_ns()
+        let wait = if ms < 250 { 250 } else { ms }
+        while rc == BUSY && retry(start, wait) { rc = open_locked(path, mut map) }
+    }
+    if rc != 0 { return false }
     if unchanged(path, image, mark, map) { return true }
     pages_end(mut map)
     false
@@ -546,13 +599,14 @@ fn sparse_snapshot(path: str, mut image: Bytes, mut mark: Bytes, mut map: PageMa
     if committed < 0 || (committed > 0 && (hdr[18] != 2 || (map.index < 0 && tail.len() != 16))) ||
        (map.index >= 0 && map.header.read_u32_le(16) != committed) { return -98 }
     let pages = map.at.len()
-    image.clear()
-    // Room to grow: moving the image would touch all of it.
-    image.reserve(pages * size + pages * size / 4 + SPARSE_ROOM)
-    image.set_len(pages * size)
-    let data = __mem.load_i64(__mem.ptr_of(image), 0)
-    let from = (data + 4095) & ~4095
-    os_sparse(from, ((data + pages * size + pages * size / 4 + SPARSE_ROOM) & ~4095) - from)
+    let cap = pages * size + pages * size / 4 + SPARSE_ROOM
+    let img_hdr = __mem.ptr_of(image)
+    let old_ptr = __mem.load_i64(img_hdr, 0)
+    if old_ptr != 0 { grace_free(old_ptr) }
+    let data = grace_alloc_sparse(cap)
+    __mem.store_i64(img_hdr, 0, data)
+    __mem.store_i64(img_hdr, 8, pages * size)
+    __mem.store_i64(img_hdr, 16, cap)
     map.size = size
     map.count = 0
     map.loaded = Bytes.zeroed(pages)

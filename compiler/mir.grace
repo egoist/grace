@@ -709,6 +709,7 @@ pub struct MirMod {
     pub ro_offs: Vec[i64],
     pub ro_lens: Vec[i64],
     pub ro_str_map: StrMap,
+    pub ro_cold_split: i64,
 
     // Globals
     pub glob_names: StrVec,
@@ -839,6 +840,7 @@ pub fn mir_new() -> MirMod {
         ro_offs: Vec[i64].with_capacity(64),
         ro_lens: Vec[i64].with_capacity(64),
         ro_str_map: StrMap.with_capacity(64),
+        ro_cold_split: -1,
 
         glob_names: StrVec.with_capacity(32),
         glob_name_map: StrMap.with_capacity(32),
@@ -903,6 +905,7 @@ pub fn mir_empty_stub() -> MirMod {
         ro_offs: Vec[i64].new(),
         ro_lens: Vec[i64].new(),
         ro_str_map: StrMap.new(),
+        ro_cold_split: -1,
 
         glob_names: StrVec.new(),
         glob_name_map: StrMap.new(),
@@ -999,6 +1002,90 @@ pub fn mir_intern_bytes(mut m: MirMod, b: Bytes) -> i64 {
     m.ro_offs.push(off)
     m.ro_lens.push(blen)
     ro_id
+}
+
+fn mir_ro_is_trap_loc(buf: Bytes, off: i64, len: i64) -> bool {
+    if len < 14 || len > 512 { return false }
+    let view = str.slice_from_bytes(buf).slice(off, off + len)
+    view.find(".grace:") >= 0 && view.find(" | ") >= 0
+}
+
+/// Packs hot `.rodata` (normal strings & small literals) at the start of `m.rodata`,
+/// followed by page-aligned cold trap location strings, followed by large blobs (>= 4 KiB)
+/// at the very end so cold assets & panic lines are never faulted into RSS at startup.
+pub fn mir_pack_cold_rodata(mut m: MirMod) {
+    let n = m.ro_offs.len()
+    if n == 0 || m.rodata.len() < 16384 { return }
+    var tiers = Vec[i64].with_capacity(n)
+    var has_cold = false
+    var i: i64 = 0
+    while i < n {
+        let len = m.ro_lens[i]
+        let off = m.ro_offs[i]
+        let tier = if len >= 4096 { 2 }
+                   else if mir_ro_is_trap_loc(m.rodata, off, len) { 1 }
+                   else { 0 }
+        if tier != 0 { has_cold = true }
+        tiers.push(tier)
+        i += 1
+    }
+    if !has_cold { return }
+
+    let old_ro = m.rodata
+    let old_len = old_ro.len()
+    var new_ro = Bytes.with_capacity(old_len + 8192)
+    var new_offs = Vec[i64].zeroed(n)
+    var tier: i64 = 0
+    var cold_split: i64 = -1
+    while tier < 3 {
+        if tier == 1 {
+            while (new_ro.len() & 31) != 0 { new_ro.push(0) }
+            cold_split = new_ro.len()
+        }
+        if tier > 0 && new_ro.len() > 0 {
+            let rem = new_ro.len() & 4095
+            if rem != 0 {
+                var p: i64 = 0
+                let pad = 4096 - rem
+                while p < pad { new_ro.push(0); p += 1 }
+            }
+        }
+        i = 0
+        while i < n {
+            if tiers[i] == tier {
+                let off = m.ro_offs[i]
+                let len = m.ro_lens[i]
+                // Preserve alignment for multi-byte entries (>= 8B) that were aligned
+                if len >= 16 && (off & 15) == 0 {
+                    while (new_ro.len() & 15) != 0 { new_ro.push(0) }
+                } else if len >= 8 && (off & 7) == 0 {
+                    while (new_ro.len() & 7) != 0 { new_ro.push(0) }
+                }
+                let dst = new_ro.len()
+                new_offs[i] = dst
+                // Copy payload + trailing NUL (all mir_intern_* append 1 NUL byte)
+                var copy_n = len
+                if off + len < old_len && old_ro[off + len] == 0 {
+                    copy_n = len + 1
+                }
+                if copy_n > 0 {
+                    new_ro.push_bytes_slice(old_ro, off, copy_n)
+                }
+                if copy_n == len {
+                    new_ro.push(0)
+                }
+            }
+            i += 1
+        }
+        tier += 1
+    }
+    m.rodata = take new_ro
+    m.ro_cold_split = cold_split
+    i = 0
+    while i < n {
+        m.ro_offs[i] = new_offs[i]
+        i += 1
+    }
 }
 
 /// Adds a global variable (zero or integer initialized); deduplicates by name.
@@ -6829,6 +6916,7 @@ pub fn mir_shard_new(
         ro_offs: Vec[i64].new(),
         ro_lens: Vec[i64].new(),
         ro_str_map: StrMap.new(),
+        ro_cold_split: -1,
 
         glob_names: StrVec.new(),
         glob_name_map: StrMap.new(),

@@ -409,6 +409,14 @@ pub fn os_map(bytes: i64) -> i64 {
     ptr
 }
 
+pub fn os_map_sparse(bytes: i64) -> i64 {
+    let ptr = linux_mmap_anon(bytes)
+    if ptr != 0 {
+        let _ = __sys.call3(SYS_MADVISE, ptr, bytes, 15) // MADV_NOHUGEPAGE before first touch
+    }
+    ptr
+}
+
 // The pages stay mapped. Their contents are lost and they take no memory until the next use.
 /// Fresh memory that will be used here and there: no huge pages, which make 2 MB
 /// resident at the first touch.

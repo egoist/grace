@@ -13,7 +13,6 @@ static mut g_x64_cpu_caps: i64 = 0
 //   bit 4 (16): AVX-512F + AVX-512BW + AVX-512VBMI
 //   bit 5 (32): PCLMULQDQ
 //   bit 6 (64): AES-NI + PCLMULQDQ + SSSE3
-@cold
 fn rt_x64_detect_caps(regs_ptr: i64) -> i64 {
     var caps: i64 = 1
     let max_leaf = __cpu.cpuid(0, 0, regs_ptr)

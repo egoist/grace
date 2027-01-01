@@ -984,9 +984,9 @@ pub fn arm64_elf_link_bytes_link(
             g0 += 1
         }
     }
-    let static_rel_count = if android && !dynamic { ro_rel_count + num_obj_abs64_def } else { 0 }
+    let static_rel_count = if android && !dynamic { ro_rel_count + num_obj_abs64_def + num_local_got } else { 0 }
     let has_ro = m.rodata.len() > 0 || obj_has_ro || dynamic || static_rel_count > 0
-    let has_rw = n > 0 || obj_has_rw || dynamic
+    let has_rw = n > 0 || obj_has_rw || dynamic || total_got > 0
 
     var phnum = 2 // RX plus non-executable PT_GNU_STACK
     if has_ro { phnum += 1 }
@@ -1094,6 +1094,11 @@ pub fn arm64_elf_link_bytes_link(
     let rw_off = align_up(prev_end, 16)
     let rw_vdelta = next_vdelta(base, prev_last_vpage, prev_vdelta, rw_off)
     let rw_vaddr = base + rw_off + rw_vdelta
+    if !dynamic && total_got > 0 {
+        got_rw_off = align_up(rw.len(), 8)
+        pad_to(mut rw, got_rw_off + total_got * 8)
+        got_vaddr = rw_vaddr + got_rw_off
+    }
 
     // Lay out initialized globals + static `.o` RW sections first, then zero-initialized globals + static `.o` BSS/COMMON.
     var globals = Vec[i64].zeroed(n)
@@ -1244,7 +1249,7 @@ pub fn arm64_elf_link_bytes_link(
     // Emit RW: .dynamic + .got.plt + .got + Grace .data + static .o RW
     if has_rw {
         pad_to(mut elf, rw_off)
-        if dynamic { elf.push_bytes(rw) }
+        if dynamic || rw.len() > 0 { elf.push_bytes(rw) }
         pad_to(mut elf, end)
         ssi = 0
         while ssi < st.sec_seg.len() {
@@ -1280,9 +1285,15 @@ pub fn arm64_elf_link_bytes_link(
         if !ok_v { return link_error(mut a, "unresolved local GOT symbol in AArch64 object") }
         let slot_foff = rw_off + got_rw_off + (num_dyn_got + lgi) * 8
         elf.write_u64_le(slot_foff, sv)
-        if android && dynamic {
-            rel_rel_offs.push(got_vaddr + (num_dyn_got + lgi) * 8)
-            rel_rel_adds.push(sv)
+        if android {
+            if dynamic {
+                rel_rel_offs.push(got_vaddr + (num_dyn_got + lgi) * 8)
+                rel_rel_adds.push(sv)
+            } else {
+                elf.write_u64_le(spos, got_vaddr + (num_dyn_got + lgi) * 8)
+                elf.write_u64_le(spos + 8, sv)
+                spos += 16
+            }
         }
         lgi += 1
     }

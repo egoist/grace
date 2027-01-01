@@ -278,6 +278,12 @@ pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool {
     true
 }
 
+pub fn sql_read_at(fd: i64, off: i64, dst: i64, n: i64) -> bool {
+    if n == 0 { return true }
+    if fd < 0 || off < 0 || n < 0 || dst == 0 || off > RT_I64_MAX - n { return false }
+    sql_transfer(fd, off, dst, n, false)
+}
+
 pub fn sql_write(fd: i64, off: i64, data: Bytes) -> bool {
     let n = data.len()
     if fd < 0 || off < 0 || off > RT_I64_MAX - n { return false }

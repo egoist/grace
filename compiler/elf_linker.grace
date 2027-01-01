@@ -69,6 +69,7 @@ pub struct ElfLinkInput {
     pub init_fn: i64,
     pub rodata: Bytes,
     pub ro_offs: Vec[i64],
+    pub ro_cold_split: i64,
     pub glob_sizes: Vec[i64],
     pub glob_init_i64: Vec[i64],
     pub glob_ro_id: Vec[i64],
@@ -117,6 +118,7 @@ pub fn elf_input_new(entry_fn: i64, init_fn: i64) -> ElfLinkInput {
         init_fn: init_fn,
         rodata: Bytes.with_capacity(256),
         ro_offs: Vec.with_capacity(16),
+        ro_cold_split: -1,
         glob_sizes: Vec.with_capacity(16),
         glob_init_i64: Vec.with_capacity(16),
         glob_ro_id: Vec.with_capacity(16),
@@ -847,7 +849,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     let base_vaddr = if inp.shared { 0 } else { ELF_BASE_VADDR }
     let pack_ro_in_rx = !is_dyn && ro_used && (inp.rodata.len() > 0 || obj_has_ro)
     let has_ro = is_dyn
-    let has_rw = is_dyn || data_sz > 0 || bss_sz > 0 || obj_has_rw || has_so_init
+    let has_rw = is_dyn || total_got > 0 || data_sz > 0 || bss_sz > 0 || obj_has_rw || has_so_init
     var phnum: i64 = 2 // PT_LOAD(RX) + PT_GNU_STACK
     if inp.shared {
         phnum = 5 // PT_LOAD(RX), PT_LOAD(RO), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK
@@ -870,9 +872,35 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     } else {
         start_asm.code.len()
     }
-    let text_off = if compact_tiny { start_off + stub_len } else { align_up(start_off + stub_len, 16) }
+    // In pure static executables with hot/cold split `.rodata`, place hot `.rodata`
+    // immediately before `.text` (same startup folio as `_start` + `main`) and cold
+    // `.rodata` (trap strings + large embedded blobs) immediately after `.text`,
+    // followed by static `.o` RX/RO (e.g. cold C archives like libquickjs.a).
+    let split_ro = pack_ro_in_rx && inp.ro_cold_split > 0 && inp.ro_cold_split < inp.rodata.len()
+    var rodata_off: i64 = 0
+    var rodata_vaddr: i64 = 0
+    var rodata_cold_off: i64 = 0
+    var rodata_cold_vaddr: i64 = 0
+    var rodata_end: i64 = 0
+    var text_off: i64 = 0
+    if split_ro {
+        rodata_off = align_up(start_off + stub_len, 32)
+        rodata_vaddr = base_vaddr + rodata_off
+        text_off = align_up(rodata_off + inp.ro_cold_split, 16)
+    } else {
+        text_off = if compact_tiny { start_off + stub_len } else { align_up(start_off + stub_len, 16) }
+    }
     let text_vaddr = base_vaddr + text_off
     var rx_cur = text_off + inp.asm.code.len()
+    if split_ro {
+        rodata_cold_off = align_up(rx_cur, 32)
+        rodata_cold_vaddr = base_vaddr + rodata_cold_off
+        rx_cur = rodata_cold_off + (inp.rodata.len() - inp.ro_cold_split)
+    } else if pack_ro_in_rx {
+        rodata_off = align_up(rx_cur, 32)
+        rodata_vaddr = base_vaddr + rodata_off
+        rx_cur = rodata_off + inp.rodata.len()
+    }
 
     // Assign static `.o` RX section offsets & vaddrs
     ssi = 0
@@ -921,14 +949,9 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     var rela_plt_off: i64 = 0
     var rela_plt_vaddr: i64 = 0
     var rela_plt_sz: i64 = 0
-    var rodata_off: i64 = 0
-    var rodata_vaddr: i64 = 0
-    var rodata_end: i64 = 0
 
     if pack_ro_in_rx {
-        rodata_off = align_up(rx_end, 32)
-        rodata_vaddr = base_vaddr + rodata_off
-        var pcur = rodata_off + inp.rodata.len()
+        var pcur = rx_end
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1063,13 +1086,13 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
                 got_plt_sz = (3 + num_plt) * 8
                 cur += got_plt_sz
             }
-            if total_got > 0 {
-                cur = align_up(cur, 8)
-                got_off = cur
-                got_vaddr = base_vaddr + got_off + seg3_vdelta
-                got_sz = total_got * 8
-                cur += got_sz
-            }
+        }
+        if total_got > 0 {
+            cur = align_up(cur, 8)
+            got_off = cur
+            got_vaddr = base_vaddr + got_off + seg3_vdelta
+            got_sz = total_got * 8
+            cur += got_sz
         }
         cur = align_up(cur, 16)
         data_off = cur
@@ -1246,9 +1269,22 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         }
     }
 
-    // 14. Emit Grace `.text`, static `.o` RX sections, `.plt`, and packed RO (if pure static)
-    pad_to(mut elf, text_off)
-    elf.push_bytes(inp.asm.code)
+    // 14. Emit [hot Grace `.rodata`], Grace `.text`, [cold Grace `.rodata`], static `.o` RX, `.plt`, and packed `.o` RO
+    if split_ro {
+        pad_to(mut elf, rodata_off)
+        elf.push_bytes_slice(inp.rodata, 0, inp.ro_cold_split)
+        pad_to(mut elf, text_off)
+        elf.push_bytes(inp.asm.code)
+        pad_to(mut elf, rodata_cold_off)
+        elf.push_bytes_slice(inp.rodata, inp.ro_cold_split, inp.rodata.len() - inp.ro_cold_split)
+    } else {
+        pad_to(mut elf, text_off)
+        elf.push_bytes(inp.asm.code)
+        if pack_ro_in_rx {
+            pad_to(mut elf, rodata_off)
+            elf.push_bytes(inp.rodata)
+        }
+    }
     ssi = 0
     while ssi < st.sec_seg.len() {
         if st.sec_seg[ssi] == OBJ_SEG_RX {
@@ -1280,8 +1316,6 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     }
 
     if pack_ro_in_rx {
-        pad_to(mut elf, rodata_off)
-        elf.push_bytes(inp.rodata)
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1429,32 +1463,31 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
                     gi_plt += 1
                 }
             }
-
-            if total_got > 0 {
-                pad_to(mut elf, got_off)
-                // Dynamic GOT slots (filled at runtime via R_X86_64_GLOB_DAT)
-                var zi: i64 = 0
-                while zi < num_dyn_got {
-                    elf.push_u64_le(0)
-                    zi += 1
+        }
+        if total_got > 0 {
+            pad_to(mut elf, got_off)
+            // Dynamic GOT slots (filled at runtime via R_X86_64_GLOB_DAT)
+            var zi: i64 = 0
+            while zi < num_dyn_got {
+                elf.push_u64_le(0)
+                zi += 1
+            }
+            // Local (defined-symbol) GOT slots
+            var lgi: i64 = 0
+            while lgi < num_local_got {
+                let (ok_v, sv) = resolve_obj_sym_defined_vaddr(
+                    st, local_got_obj[lgi], local_got_sym[lgi], gexp_map, inp, text_vaddr,
+                )
+                if !ok_v { return Bytes.new() }
+                if inp.shared {
+                    elf.push_u64_le(sv)
+                    rela_dyn_offs.push(got_vaddr + (num_dyn_got + lgi) * 8)
+                    rela_dyn_infos.push(R_X86_64_RELATIVE)
+                    rela_dyn_adds.push(sv)
+                } else {
+                    elf.push_u64_le(sv)
                 }
-                // Local (defined-symbol) GOT slots
-                var lgi: i64 = 0
-                while lgi < num_local_got {
-                    let (ok_v, sv) = resolve_obj_sym_defined_vaddr(
-                        st, local_got_obj[lgi], local_got_sym[lgi], gexp_map, inp, text_vaddr,
-                    )
-                    if !ok_v { return Bytes.new() }
-                    if inp.shared {
-                        elf.push_u64_le(sv)
-                        rela_dyn_offs.push(got_vaddr + (num_dyn_got + lgi) * 8)
-                        rela_dyn_infos.push(R_X86_64_RELATIVE)
-                        rela_dyn_adds.push(sv)
-                    } else {
-                        elf.push_u64_le(sv)
-                    }
-                    lgi += 1
-                }
+                lgi += 1
             }
         }
 
@@ -1485,7 +1518,12 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
                     }
                 } else if ro_id >= 0 {
                     if ro_id >= inp.ro_offs.len() { return Bytes.new() }
-                    let rv = rodata_vaddr + inp.ro_offs[ro_id]
+                    let roff = inp.ro_offs[ro_id]
+                    let rv = if split_ro && roff >= inp.ro_cold_split {
+                        rodata_cold_vaddr + (roff - inp.ro_cold_split)
+                    } else {
+                        rodata_vaddr + roff
+                    }
                     elf.push_u64_le(rv)
                     if inp.shared {
                         rela_dyn_offs.push(target_vaddr)
@@ -1536,7 +1574,12 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
             {
                 return Bytes.new()
             }
-            base = rodata_vaddr + inp.ro_offs[sym]
+            let roff = inp.ro_offs[sym]
+            base = if split_ro && roff >= inp.ro_cold_split {
+                rodata_cold_vaddr + (roff - inp.ro_cold_split)
+            } else {
+                rodata_vaddr + roff
+            }
         } else if kind == REL_PC32_GLOB {
             if sym < 0 || sym >= num_globs { return Bytes.new() }
             base = glob_vaddrs[sym]

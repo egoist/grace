@@ -1488,7 +1488,6 @@ fn parse_fast_leaf(src_ptr: i64, end_m16: i64, tptr: i64, tlim: i64, state_ptr: 
 
 // Cold-path container unwind after `parse_string_node` or `parse_number_node`.
 // Updates state_ptr [0]=p, [8]=tlen, [16]=sp. Returns 0=root done, 1=ready for next value, <0=error (doc.err_* set).
-@cold
 fn unwind_after_cold(
     doc: PureJsonDoc, src_ptr: i64, end: i64,
     tape_hdr: i64, stk_ptr: i64, state_ptr: i64,

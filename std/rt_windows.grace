@@ -65,6 +65,8 @@ pub fn os_map(bytes: i64) -> i64 {
     VirtualAlloc(0, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
 }
 
+pub fn os_map_sparse(bytes: i64) -> i64 { os_map(bytes) }
+
 // The pages stay committed. Their contents are lost and they leave the working set.
 pub fn os_sparse(base: i64, bytes: i64) { os_discard(base, bytes) }
 

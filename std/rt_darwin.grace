@@ -91,6 +91,8 @@ pub fn os_map(bytes: i64) -> i64 {
     base
 }
 
+pub fn os_map_sparse(bytes: i64) -> i64 { os_map(bytes) }
+
 // The pages stay mapped. Their contents may be lost and they no longer count as used.
 pub fn os_sparse(base: i64, bytes: i64) { os_discard(base, bytes) }
 

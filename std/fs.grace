@@ -4,6 +4,7 @@
 //! and seamlessly mockable in tests with `with fs.memory(...)`.
 
 use std.str
+use std.rt_fs_sys_time.{sql_open, sql_close, sql_size, sql_read_into}
 
 /// Atomically creates a private directory under the system temporary directory.
 /// Returns the path, or an empty string if creation fails. The caller owns
@@ -361,4 +362,26 @@ pub fn read_dir_entries(path: str) -> DirEntries with fs.Read {
     var kinds = Bytes.with_capacity(32)
     let _ = __rt.fs_read_dir_typed(path, mut names, mut kinds)
     DirEntries { names: names, kinds: kinds }
+}
+
+/// Opens an existing file read-only and returns a raw handle (`< 0` on error).
+/// Close it with `close_fd`.
+pub fn open_readonly(path: str) -> i64 with fs.Read {
+    sql_open(path, 0)
+}
+
+/// Closes a raw handle returned by `open_readonly`.
+pub fn close_fd(fd: i64) {
+    sql_close(fd)
+}
+
+/// Returns the byte length of the open file handle (`-1` on error).
+pub fn fd_size(fd: i64) -> i64 with fs.Read {
+    sql_size(fd)
+}
+
+/// Reads `n` bytes starting at byte offset `off` from `fd` directly into `out`
+/// (replacing its contents and reusing its existing capacity).
+pub fn read_at_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool with fs.Read {
+    sql_read_into(fd, off, n, mut out)
 }

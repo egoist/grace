@@ -565,13 +565,23 @@ fn read_dir_entries_fd(fd: i64, mut names: StrVec, mut types: Vec) -> bool {
         if nread == 0 { break }
         var pos: i64 = 0
         while pos + 19 <= nread {
-            let reclen = __mem.load_u16(bytes_data(buf), pos + 16)
+            let reclen = __mem.load_u16(bptr, pos + 16)
             if reclen < 20 || pos + reclen > nread { return false }
             let dtype = buf[pos + 18]
-            let name = read_cstr_in_bytes(buf, pos + 19, pos + reclen)
-            if !str.eq(name, ".") && !str.eq(name, "..") && str.len(name) > 0 {
-                names.push(name)
-                types.push(dtype)
+            let noff = pos + 19
+            let nlim = pos + reclen
+            var nend = noff
+            while nend < nlim && __mem.load_u8(bptr, nend) != 0 {
+                nend += 1
+            }
+            let nlen = nend - noff
+            if nend < nlim && nlen > 0 {
+                let is_dot = (nlen == 1 && __mem.load_u8(bptr, noff) == 46) ||
+                             (nlen == 2 && __mem.load_u8(bptr, noff) == 46 && __mem.load_u8(bptr, noff + 1) == 46)
+                if !is_dot {
+                    names.push(__mem.str_from_ptr(bptr + noff))
+                    types.push(dtype)
+                }
             }
             pos += reclen
         }
@@ -979,6 +989,14 @@ pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool {
     if !sql_transfer(pread64, fd, off, bytes_data(out), n) { return false }
     out.set_len(n)
     true
+}
+
+/// Reads exactly n bytes directly into caller-provided memory `dst` with zero allocation.
+pub fn sql_read_at(fd: i64, off: i64, dst: i64, n: i64) -> bool {
+    if n == 0 { return true }
+    if fd < 0 || off < 0 || n < 0 || dst == 0 || off > RT_I64_MAX - n { return false }
+    let pread64 = if LINUX_ARM64 == 1 { 67 } else { 17 }
+    sql_transfer(pread64, fd, off, dst, n)
 }
 
 pub fn sql_write(fd: i64, off: i64, data: Bytes) -> bool {

@@ -250,3 +250,184 @@ test "large values and pages stay on disk" {
     assert(resident_kb() - opened < 8000, "while reading: " + str.from_i64(resident_kb() - opened) + " KB")
     again.close()
 }
+
+test "lazy table loading and index-only correlated count leave big tables on disk" {
+    let dir = fs.make_temp_dir("grace-lazy-")
+    defer { assert(fs.remove_all(dir)) }
+    let path = fs.path_join(dir, "lazy.db")
+    var db = Sqlite.open(path)
+    assert(db.exec(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT);" +
+        "CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT);" +
+        "CREATE INDEX idx_ev_sid ON events(session_id);" +
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+    ), db.last_error())
+    assert(db.begin_immediate())
+    for s in 1..6 {
+        let sid = "s_" + str.from_i64(s)
+        var st = db.prepare("INSERT INTO sessions VALUES(?, ?)")
+        assert(st.arg_str(sid).arg_str("title " + str.from_i64(s)).run(), db.last_error())
+        for e in 0..(s * 10) {
+            var se = db.prepare("INSERT INTO events VALUES(?, ?, ?)")
+            let eid = "e_" + str.from_i64(s) + "_" + str.from_i64(e)
+            assert(se.arg_str(eid).arg_str(sid).arg_str(body(s * 100 + e, 0, 8000)).run(), db.last_error())
+        }
+    }
+    assert(db.commit(), db.last_error())
+    assert(db.checkpoint())
+    db.close()
+
+    // Read-only open + correlated COUNT(*) walks only sessions + idx_ev_sid, never loading events
+    var ro = Sqlite.open_readonly(path)
+    assert(ro.is_valid(), ro.last_error())
+    let before_kb = resident_kb()
+    var rows = ro.query("SELECT id, title, (SELECT COUNT(*) FROM events WHERE session_id = sessions.id) FROM sessions ORDER BY id")
+    assert(rows.len() == 5, ro.last_error())
+    for r in 0..5 {
+        let s = r + 1
+        assert(rows.str(r, 0) == "s_" + str.from_i64(s))
+        assert(rows.i64(r, 2) == s * 10, "count mismatch for s_" + str.from_i64(s))
+    }
+    assert(resident_kb() - before_kb < 2000, "lazy count used " + str.from_i64(resident_kb() - before_kb) + " KB")
+    // Now actually touch events on demand and verify payload integrity
+    assert(ro.query_str("SELECT payload FROM events WHERE id = 'e_3_7'") == body(307, 0, 8000))
+    ro.close()
+
+    // Mid-transaction lazy load + rollback must not corrupt or lose data
+    var rw = Sqlite.open(path)
+    assert(rw.is_valid(), rw.last_error())
+    assert(rw.begin_immediate())
+    // Touch sessions first, then lazily load events inside the active transaction
+    assert(rw.exec("UPDATE sessions SET title = 'changed' WHERE id = 's_1'"), rw.last_error())
+    assert(rw.query_i64("SELECT COUNT(*) FROM events WHERE session_id = 's_2'") == 20)
+    assert(rw.exec("INSERT INTO events VALUES('e_new', 's_1', 'hello')"), rw.last_error())
+    assert(rw.rollback())
+    assert(rw.query_str("SELECT title FROM sessions WHERE id = 's_1'") == "title 1")
+    assert(rw.query_i64("SELECT COUNT(*) FROM events WHERE session_id = 's_1'") == 10)
+    assert(rw.query_str("PRAGMA integrity_check") == "ok")
+    rw.close()
+}
+
+test "deferred on-disk B-tree index seek covers PK, secondary index, ORDER BY, LIMIT, overflow, and transactions" {
+    let dir = fs.make_temp_dir("grace-seek-")
+    defer { assert(fs.remove_all(dir)) }
+    let path = fs.path_join(dir, "seek.db")
+    var db = Sqlite.open(path)
+    assert(db.exec(
+        "CREATE TABLE items(" +
+        "  pk INTEGER PRIMARY KEY," +
+        "  code TEXT UNIQUE NOT NULL," +
+        "  grp TEXT NOT NULL," +
+        "  parent TEXT," +
+        "  seq INTEGER NOT NULL," +
+        "  body TEXT NOT NULL" +
+        ");" +
+        "CREATE INDEX idx_grp_parent ON items(grp, parent);" +
+        "CREATE INDEX idx_grp_code ON items(grp, code);" +
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+    ), db.last_error())
+    assert(db.begin_immediate())
+    // 20 groups x 25 rows with 6 KB overflow payloads (~3 MB DB)
+    var pk: i64 = 1
+    for g in 1..21 {
+        let gs = "g_" + (if g < 10 { "0" } else { "" }) + str.from_i64(g)
+        for j in 0..25 {
+            let cs = "c_" + gs + "_" + (if j < 10 { "0" } else { "" }) + str.from_i64(j)
+            var st = db.prepare("INSERT INTO items VALUES(?, ?, ?, ?, ?, ?)")
+            let pay = body(pk, 0, 6200)
+            let _ = st.arg_i64(pk).arg_str(cs).arg_str(gs)
+            if j == 0 { let _ = st.arg_null() } else { let _ = st.arg_str("p_" + str.from_i64(j - 1)) }
+            assert(st.arg_i64(25 - j).arg_str(pay).run(), db.last_error())
+            pk += 1
+        }
+    }
+    assert(db.commit(), db.last_error())
+    assert(db.checkpoint())
+    db.close()
+
+    // Read-only handle: deferred seeks must return exact rows without materializing the 3 MB table
+    var ro = Sqlite.open_readonly(path)
+    assert(ro.is_valid(), ro.last_error())
+    let base_kb = resident_kb()
+
+    // 1. INTEGER PRIMARY KEY point seek with >4 KB overflow payload
+    var st_pk = ro.prepare("SELECT code, grp, seq, body FROM items WHERE pk = ?")
+    var r_pk = st_pk.arg_i64(260).query()
+    assert(r_pk.len() == 1 && r_pk.str(0, 0) == "c_g_11_09" && r_pk.str(0, 1) == "g_11" && r_pk.i64(0, 2) == 16)
+    assert(r_pk.str_eq(0, 3, body(260, 0, 6200)))
+
+    // 2. TEXT UNIQUE index point seek (FP_IDX_SELECT)
+    var st_code = ro.prepare("SELECT pk, grp, body FROM items WHERE code = ?")
+    var r_code = st_code.arg_str("c_g_07_24").query()
+    assert(r_code.len() == 1 && r_code.i64(0, 0) == 175 && r_code.str(0, 1) == "g_07")
+    assert(r_code.str_eq(0, 2, body(175, 0, 6200)))
+
+    // 3. Covered composite index ORDER BY (prefers idx_grp_code over idx_grp_parent) + LIMIT
+    var st_ord = ro.prepare("SELECT pk, code, body FROM items WHERE grp = ? ORDER BY code LIMIT 5")
+    var r_ord = st_ord.arg_str("g_05").query()
+    assert(r_ord.len() == 5, ro.last_error())
+    for k in 0..5 {
+        let want_pk = 4 * 25 + k + 1
+        let want_code = "c_g_05_0" + str.from_i64(k)
+        assert(r_ord.i64(k, 0) == want_pk && r_ord.str(k, 1) == want_code)
+        assert(r_ord.str_eq(k, 2, body(want_pk, 0, 6200)))
+    }
+
+    // 4. Non-covered ORDER BY column DESC + LIMIT (must sort matching group rows properly)
+    var st_desc = ro.prepare("SELECT pk, seq FROM items WHERE grp = ? ORDER BY seq DESC LIMIT 3")
+    var r_desc = st_desc.arg_str("g_03").query()
+    assert(r_desc.len() == 3 && r_desc.i64(0, 1) == 25 && r_desc.i64(1, 1) == 24 && r_desc.i64(2, 1) == 23)
+    assert(r_desc.i64(0, 0) == 51 && r_desc.i64(1, 0) == 52 && r_desc.i64(2, 0) == 53)
+
+    // 5. Empty match & NULL probe
+    var r_miss = st_code.arg_str("c_does_not_exist").query()
+    assert(r_miss.len() == 0)
+    var st_null = ro.prepare("SELECT pk FROM items WHERE code = ?")
+    var r_null = st_null.arg_null().query()
+    assert(r_null.len() == 0)
+    var r_pk_miss = st_pk.arg_i64(999999).query()
+    assert(r_pk_miss.len() == 0)
+
+    // Verify RSS stayed flat (deferred table stayed on disk)
+    assert(resident_kb() - base_kb < 2500, "deferred seek used " + str.from_i64(resident_kb() - base_kb) + " KB")
+    ro.close()
+
+    // 6. Transaction INSERT OR IGNORE via stmt.exec() (FP_INSERT_FAST) + UPDATE / DELETE on deferred table
+    var rw = Sqlite.open(path)
+    assert(rw.is_valid(), rw.last_error())
+    // Verify stmt.query_str / stmt.query_i64 / stmt.step on deferred table
+    var st_qstr = rw.prepare("SELECT code FROM items WHERE pk = ?")
+    assert(st_qstr.arg_i64(10).query_str() == "c_g_01_09")
+    var st_qi64 = rw.prepare("SELECT seq FROM items WHERE pk = ?")
+    assert(st_qi64.arg_i64(10).query_i64() == 16)
+    assert(rw.begin_immediate())
+    // First write on deferred table uses stmt.exec() FP_INSERT_FAST inside active tx!
+    var st_dup = rw.prepare("INSERT OR IGNORE INTO items(pk, code, grp, parent, seq, body) VALUES(?, ?, ?, ?, ?, ?)")
+    assert(st_dup.arg_i64(1).arg_str("c_g_01_00").arg_str("g_01").arg_null().arg_i64(25).arg_str("dup").exec() == 0, rw.last_error())
+    var st_new = rw.prepare("INSERT OR IGNORE INTO items(pk, code, grp, parent, seq, body) VALUES(?, ?, ?, ?, ?, ?)")
+    assert(st_new.arg_i64(501).arg_str("c_g_05_99").arg_str("g_05").arg_str("p_24").arg_i64(99).arg_str("fresh").exec() == 1, rw.last_error())
+    assert(rw.exec("UPDATE items SET seq = 777 WHERE code = 'c_g_05_00'"), rw.last_error())
+    assert(rw.exec("DELETE FROM items WHERE pk = 102"), rw.last_error())
+    var r_tx = rw.query("SELECT pk, code, seq FROM items WHERE grp = 'g_05' ORDER BY code LIMIT 3")
+    assert(r_tx.len() == 3 && r_tx.i64(0, 0) == 101 && r_tx.i64(0, 2) == 777 && r_tx.i64(1, 0) == 103)
+    assert(rw.query_str("SELECT body FROM items WHERE pk = 501") == "fresh")
+    assert(rw.commit(), rw.last_error())
+    assert(rw.query_str("PRAGMA integrity_check") == "ok")
+    rw.close()
+
+    // Read-only BEGIN pins the OS snapshot without eagerly loading deferred tables,
+    // and releases the lock on COMMIT so a subsequent writer succeeds immediately.
+    var ro_tx = Sqlite.open_readonly(path)
+    assert(ro_tx.is_valid(), ro_tx.last_error())
+    assert(ro_tx.begin(), ro_tx.last_error())
+    var r_ro = ro_tx.query("SELECT pk, seq FROM items WHERE grp = 'g_05' ORDER BY code LIMIT 2")
+    assert(r_ro.len() == 2 && r_ro.i64(0, 0) == 101 && r_ro.i64(0, 1) == 777 && r_ro.i64(1, 0) == 103)
+    assert(ro_tx.commit(), ro_tx.last_error())
+    ro_tx.close()
+
+    var rw2 = Sqlite.open(path)
+    assert(rw2.is_valid(), rw2.last_error())
+    assert(rw2.exec("UPDATE items SET seq = 888 WHERE pk = 101"), rw2.last_error())
+    assert(rw2.query_i64("SELECT seq FROM items WHERE pk = 101") == 888)
+    rw2.close()
+}
