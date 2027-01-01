@@ -607,6 +607,38 @@ test "Cli and PureCli collect strict diagnostics in order and reset on reparse" 
     assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
 }
 
+test "Cli and PureCli expose individual diagnostics in argument order" {
+    var cmd = Cli.new("demo", "1", "")
+    var pure = PureCli.new("demo", "1", "")
+    cmd.strict(true)
+    pure.strict(true)
+    assert cmd.error_count() == 0 && pure.error_count() == 0
+    assert str.eq(cmd.error(0), "") && str.eq(pure.error(0), "")
+
+    var args = StrVec.new()
+    args.push("--bad")
+    args.push("-xy")
+    assert !cmd.parse_args(args) && !pure.parse_args(args)
+    assert cmd.error_count() == 3 && pure.error_count() == 3
+    assert str.eq(cmd.error(-1), "") && str.eq(pure.error(-1), "")
+    assert str.eq(cmd.error(3), "") && str.eq(pure.error(3), "")
+    assert str.eq(cmd.error(2), "unknown option: -y")
+    assert str.eq(cmd.error(0), "unknown option: --bad")
+    assert str.eq(cmd.error(1), "unknown option: -x")
+    for i in 0..cmd.error_count() {
+        assert str.eq(cmd.error(i), pure.error(i))
+    }
+
+    let first = cmd.error(0)
+    let other = pure.error(0)
+    var good = StrVec.new()
+    good.push("file")
+    assert cmd.parse_args(good) && pure.parse_args(good)
+    assert cmd.error_count() == 0 && pure.error_count() == 0
+    assert str.eq(cmd.error(0), "") && str.eq(pure.error(0), "")
+    assert str.eq(first, "unknown option: --bad") && str.eq(first, other)
+}
+
 test "strict short clusters prefer registered flags over help and version" {
     var cmd = Cli.new("demo", "1", "")
     var pure = PureCli.new("demo", "1", "")

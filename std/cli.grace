@@ -47,6 +47,10 @@ impl Cli {
     pub fn strict(mut self, enabled: bool)
     /// Returns newline-separated diagnostics from the last parse, or `""` on success.
     pub fn errors(self) -> str
+    /// Returns the number of diagnostics from the last parse.
+    pub fn error_count(self) -> i64
+    /// Returns the diagnostic at zero-based index `idx`, or `""` if out of range.
+    pub fn error(self, idx: i64) -> str
 }
 
 /// Returns `true` if stdout is attached to an interactive terminal (TTY).

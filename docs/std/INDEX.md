@@ -6,7 +6,7 @@
 | [`std.bigint`](bigint.md) | 53 | Grace Arbitrary-Precision Signed Integers (`std.bigint`). |
 | [`std.bits`](bits.md) | 44 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
-| [`std.cli`](cli.md) | 37 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
+| [`std.cli`](cli.md) | 39 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
 | [`std.collections`](collections.md) | 141 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |

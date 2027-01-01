@@ -23,7 +23,7 @@ Declarative CLI argument, flag, option, and subcommand parser (RAII-freed at sco
 
 ## Functions
 
-### `is_tty` · [L54](https://github.com/egoist/grace/blob/master/std/cli.grace#L54)
+### `is_tty` · [L58](https://github.com/egoist/grace/blob/master/std/cli.grace#L58)
 
 ```grace
 pub fn is_tty() -> bool
@@ -32,7 +32,7 @@ pub fn is_tty() -> bool
 Returns `true` if stdout is attached to an interactive terminal (TTY).
 To check stdin instead, use `std.term.is_tty_fd(0)`.
 
-### `term_width` · [L59](https://github.com/egoist/grace/blob/master/std/cli.grace#L59)
+### `term_width` · [L63](https://github.com/egoist/grace/blob/master/std/cli.grace#L63)
 
 ```grace
 pub fn term_width() -> i64
@@ -40,7 +40,7 @@ pub fn term_width() -> i64
 
 Returns current terminal column width (defaults to 80 when not a TTY).
 
-### `color_enabled` · [L64](https://github.com/egoist/grace/blob/master/std/cli.grace#L64)
+### `color_enabled` · [L68](https://github.com/egoist/grace/blob/master/std/cli.grace#L68)
 
 ```grace
 pub fn color_enabled() -> bool
@@ -48,7 +48,7 @@ pub fn color_enabled() -> bool
 
 Returns `true` if ANSI colors should be emitted (honors `NO_COLOR` and `FORCE_COLOR`).
 
-### `style` · [L69](https://github.com/egoist/grace/blob/master/std/cli.grace#L69)
+### `style` · [L73](https://github.com/egoist/grace/blob/master/std/cli.grace#L73)
 
 ```grace
 pub fn style(code: str, s: str) -> str
@@ -56,7 +56,7 @@ pub fn style(code: str, s: str) -> str
 
 Wraps `s` in ANSI SGR escape `code` when terminal color is enabled.
 
-### `bold` · [L74](https://github.com/egoist/grace/blob/master/std/cli.grace#L74)
+### `bold` · [L78](https://github.com/egoist/grace/blob/master/std/cli.grace#L78)
 
 ```grace
 pub fn bold(s: str) -> str
@@ -64,7 +64,7 @@ pub fn bold(s: str) -> str
 
 Formats `s` in bold when terminal color is enabled.
 
-### `dim` · [L76](https://github.com/egoist/grace/blob/master/std/cli.grace#L76)
+### `dim` · [L80](https://github.com/egoist/grace/blob/master/std/cli.grace#L80)
 
 ```grace
 pub fn dim(s: str) -> str
@@ -72,7 +72,7 @@ pub fn dim(s: str) -> str
 
 Formats `s` in dim/faint style when terminal color is enabled.
 
-### `red` · [L78](https://github.com/egoist/grace/blob/master/std/cli.grace#L78)
+### `red` · [L82](https://github.com/egoist/grace/blob/master/std/cli.grace#L82)
 
 ```grace
 pub fn red(s: str) -> str
@@ -80,7 +80,7 @@ pub fn red(s: str) -> str
 
 Formats `s` in red foreground when terminal color is enabled.
 
-### `green` · [L80](https://github.com/egoist/grace/blob/master/std/cli.grace#L80)
+### `green` · [L84](https://github.com/egoist/grace/blob/master/std/cli.grace#L84)
 
 ```grace
 pub fn green(s: str) -> str
@@ -88,7 +88,7 @@ pub fn green(s: str) -> str
 
 Formats `s` in green foreground when terminal color is enabled.
 
-### `yellow` · [L82](https://github.com/egoist/grace/blob/master/std/cli.grace#L82)
+### `yellow` · [L86](https://github.com/egoist/grace/blob/master/std/cli.grace#L86)
 
 ```grace
 pub fn yellow(s: str) -> str
@@ -96,7 +96,7 @@ pub fn yellow(s: str) -> str
 
 Formats `s` in yellow foreground when terminal color is enabled.
 
-### `blue` · [L84](https://github.com/egoist/grace/blob/master/std/cli.grace#L84)
+### `blue` · [L88](https://github.com/egoist/grace/blob/master/std/cli.grace#L88)
 
 ```grace
 pub fn blue(s: str) -> str
@@ -104,7 +104,7 @@ pub fn blue(s: str) -> str
 
 Formats `s` in blue foreground when terminal color is enabled.
 
-### `magenta` · [L86](https://github.com/egoist/grace/blob/master/std/cli.grace#L86)
+### `magenta` · [L90](https://github.com/egoist/grace/blob/master/std/cli.grace#L90)
 
 ```grace
 pub fn magenta(s: str) -> str
@@ -112,7 +112,7 @@ pub fn magenta(s: str) -> str
 
 Formats `s` in magenta foreground when terminal color is enabled.
 
-### `cyan` · [L88](https://github.com/egoist/grace/blob/master/std/cli.grace#L88)
+### `cyan` · [L92](https://github.com/egoist/grace/blob/master/std/cli.grace#L92)
 
 ```grace
 pub fn cyan(s: str) -> str
@@ -120,7 +120,7 @@ pub fn cyan(s: str) -> str
 
 Formats `s` in cyan foreground when terminal color is enabled.
 
-### `gray` · [L90](https://github.com/egoist/grace/blob/master/std/cli.grace#L90)
+### `gray` · [L94](https://github.com/egoist/grace/blob/master/std/cli.grace#L94)
 
 ```grace
 pub fn gray(s: str) -> str
@@ -128,7 +128,7 @@ pub fn gray(s: str) -> str
 
 Formats `s` in gray foreground when terminal color is enabled.
 
-### `strip_ansi` · [L93](https://github.com/egoist/grace/blob/master/std/cli.grace#L93)
+### `strip_ansi` · [L97](https://github.com/egoist/grace/blob/master/std/cli.grace#L97)
 
 ```grace
 pub fn strip_ansi(s: str) -> str
@@ -136,7 +136,7 @@ pub fn strip_ansi(s: str) -> str
 
 Strips all ANSI CSI escape sequences from `s`.
 
-### `prompt` · [L98](https://github.com/egoist/grace/blob/master/std/cli.grace#L98)
+### `prompt` · [L102](https://github.com/egoist/grace/blob/master/std/cli.grace#L102)
 
 ```grace
 pub fn prompt(label: str) -> str
@@ -144,7 +144,7 @@ pub fn prompt(label: str) -> str
 
 Displays `label` and reads a single line from stdin.
 
-### `confirm` · [L103](https://github.com/egoist/grace/blob/master/std/cli.grace#L103)
+### `confirm` · [L107](https://github.com/egoist/grace/blob/master/std/cli.grace#L107)
 
 ```grace
 pub fn confirm(label: str, default_yes: bool) -> bool
@@ -313,4 +313,20 @@ pub fn errors(self) -> str
 ```
 
 Returns newline-separated diagnostics from the last parse, or `""` on success.
+
+### `Cli.error_count` · [L51](https://github.com/egoist/grace/blob/master/std/cli.grace#L51)
+
+```grace
+pub fn error_count(self) -> i64
+```
+
+Returns the number of diagnostics from the last parse.
+
+### `Cli.error` · [L53](https://github.com/egoist/grace/blob/master/std/cli.grace#L53)
+
+```grace
+pub fn error(self, idx: i64) -> str
+```
+
+Returns the diagnostic at zero-based index `idx`, or `""` if out of range.
 
