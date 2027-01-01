@@ -498,6 +498,7 @@ pub static mut SYM_JSON: i64 = 0
 pub static mut SYM_QUERY_I64: i64 = 0
 pub static mut SYM_OK: i64 = 0
 pub static mut SYM_HELP_TEXT: i64 = 0
+pub static mut SYM_ERRORS: i64 = 0
 pub static mut SYM_POS: i64 = 0
 pub static mut SYM_SUBCOMMAND: i64 = 0
 pub static mut SYM_TAG: i64 = 0
@@ -1191,6 +1192,7 @@ pub fn sym_init() {
     SYM_QUERY_I64 = sym_intern_str("query_i64")
     SYM_OK = sym_intern_str("ok")
     SYM_HELP_TEXT = sym_intern_str("help_text")
+    SYM_ERRORS = sym_intern_str("errors")
     SYM_POS = sym_intern_str("pos")
     SYM_SUBCOMMAND = sym_intern_str("subcommand")
     SYM_TAG = sym_intern_str("tag")
@@ -1479,6 +1481,7 @@ pub fn sym_init() {
     let _ = sym_add_flag("body", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("param", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("help_text", SYMF_MTH_RET_STR)
+    let _ = sym_add_flag("errors", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("get_ssr_data", SYMF_MTH_RET_STR)
 
     let _ = sym_add_flag("parse_f64", SYMF_MTH_RET_FLOAT)

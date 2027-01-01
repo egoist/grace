@@ -109,6 +109,8 @@ pub struct PureCli {
     vl_next: Vec,
     // Positionals (cleared on each parse)
     pos_str: Vec,
+    error_str: Vec,
+    strict_mode: bool,
     wants_help_flag: i64,
     wants_ver_flag: i64,
 }
@@ -191,11 +193,20 @@ fn cli_record_val(mut c: PureCli, sp: i64, vw: i64) {
     }
 }
 
+fn cli_record_error(mut c: PureCli, message: str) {
+    var slab = c.dyn_slab
+    let entry = cli_slab_push(mut slab, message)
+    var errors = c.error_str
+    errors.push(entry)
+}
+
 fn cli_reset_parsed(mut c: PureCli) {
     var dsl = c.dyn_slab
     dsl.clear()
     var p = c.pos_str
     p.clear()
+    var errors = c.error_str
+    errors.clear()
     var vls = c.vl_str
     vls.clear()
     var vln = c.vl_next
@@ -238,6 +249,8 @@ impl PureCli {
             vl_str: Vec.new(),
             vl_next: Vec.new(),
             pos_str: Vec.with_capacity(8),
+            error_str: Vec.new(),
+            strict_mode: false,
             wants_help_flag: 0,
             wants_ver_flag: 0,
         }
@@ -263,6 +276,7 @@ impl PureCli {
         __rt.vec_free(self.vl_str)
         __rt.vec_free(self.vl_next)
         __rt.vec_free(self.pos_str)
+        __rt.vec_free(self.error_str)
     }
 
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
@@ -274,6 +288,24 @@ impl PureCli {
     /// Options can be passed multiple times and inspected via `get_list`.
     pub fn opt(mut self, long_name: str, short_name: str, default_val: str, help: str) {
         cli_add_spec(mut self, long_name, short_name, 1, default_val, help)
+    }
+
+    /// Enables strict argument validation for subsequent parses. Off by default.
+    pub fn strict(mut self, enabled: bool) {
+        self.strict_mode = enabled
+    }
+
+    /// Returns newline-separated diagnostics from the last parse, or `""` on success.
+    pub fn errors(self) -> str {
+        var sb = StringBuilder.with_capacity(64)
+        var i: i64 = 0
+        while i < self.error_str.len() {
+            if i > 0 { sb.push_byte(10) }
+            let entry = self.error_str[i]
+            sb.push_bytes_slice(self.dyn_slab, cli_off(entry), cli_len(entry))
+            i += 1
+        }
+        sb.finish()
     }
 
     /// Parses process command-line arguments from `std.sys.argc()` / `std.sys.arg(...)`.
@@ -310,12 +342,12 @@ impl PureCli {
                 i += 1
                 continue
             }
-            if str.eq(arg, "-h") || str.eq(arg, "--help") {
+            if (!self.strict_mode && str.eq(arg, "-h")) || str.eq(arg, "--help") {
                 self.wants_help_flag = 1
                 i += 1
                 continue
             }
-            if str.eq(arg, "-V") || str.eq(arg, "--version") {
+            if (!self.strict_mode && str.eq(arg, "-V")) || str.eq(arg, "--version") {
                 self.wants_ver_flag = 1
                 i += 1
                 continue
@@ -347,7 +379,20 @@ impl PureCli {
                             var dsl = self.dyn_slab
                             let vw = cli_slab_push(mut dsl, next_arg)
                             cli_record_val(mut self, sp, vw)
+                        } else if self.strict_mode {
+                            cli_record_error(mut self, "missing value for " + arg)
                         }
+                    } else if self.strict_mode && eq_pos >= 0 {
+                        cli_record_error(mut self, "flag takes no value: " + str.slice(arg, 0, eq_pos))
+                    }
+                } else if self.strict_mode {
+                    let name = str.slice(arg, 0, 2 + nlen)
+                    if str.eq(name, "--help") || str.eq(name, "--version") {
+                        cli_record_error(mut self, "flag takes no value: " + name)
+                    } else if nlen == 0 {
+                        cli_record_error(mut self, "missing option name before '='")
+                    } else {
+                        cli_record_error(mut self, "unknown option: " + name)
                     }
                 }
                 i += 1
@@ -372,8 +417,18 @@ impl PureCli {
                                 var dsl = self.dyn_slab
                                 let vw = cli_slab_push(mut dsl, next_arg)
                                 cli_record_val(mut self, sp, vw)
+                            } else if self.strict_mode {
+                                cli_record_error(mut self, "missing value for -" + str.slice(arg, k, k + 1))
                             }
                             break
+                        }
+                    } else if self.strict_mode {
+                        if arg[k] == 104 { // h
+                            self.wants_help_flag = 1
+                        } else if arg[k] == 86 { // V
+                            self.wants_ver_flag = 1
+                        } else {
+                            cli_record_error(mut self, "unknown option: -" + str.slice(arg, k, k + 1))
                         }
                     }
                     k += 1
@@ -388,7 +443,7 @@ impl PureCli {
             pos.push(pw)
             i += 1
         }
-        true
+        self.error_str.len() == 0
     }
 
     /// Returns `true` if flag or option `name` was supplied on the command line.

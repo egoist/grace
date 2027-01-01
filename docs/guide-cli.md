@@ -20,9 +20,10 @@ fn main() -> i64 {
     cmd.flag("line-number", "n", "Print 1-based line numbers")
     cmd.flag("count", "c", "Print match count per file")
 
+    cmd.strict(true)
     if !cmd.parse() {
-        eprintln(cmd.help_text())
-        return 1
+        eprintln(cmd.errors())
+        return 2
     }
     if cmd.wants_help() {
         println(cmd.help_text())
@@ -85,6 +86,20 @@ Build and run it right away:
 grace build ggrep.grace --release -o ggrep
 ./ggrep -g "*.grace" -n "pub struct" std
 ```
+
+## Strict argument parsing
+
+By default, the parser ignores unknown options. Call `cmd.strict(true)` before
+`parse()` or `parse_args(args)` to reject unknown options, values attached to
+boolean flags (such as `--verbose=no`), and missing option values at the end
+of the argument list. Both methods return `false` if any errors occur.
+`cmd.errors()` returns all messages in argument order, separated by newlines.
+
+Each parse clears previous messages. The setting persists until you call
+`cmd.strict(false)`. A value-taking option consumes the next argument even
+when it begins with a dash, so `--offset -42` works. In strict mode, short
+clusters recognize `h` and `V` as help and version unless you register those
+letters yourself. Use `--` before positional arguments that start with a dash.
 
 ## Subcommands, Short Flag Bundling & `--`
 

@@ -6724,7 +6724,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             return LK_STR
         }
         if rk == LK_HTTP_RESP { ml.infer_owned = 0; return LK_HTTP_RESP }
-        if rk == LK_CLI && (msym == SYM_HELP_TEXT || msym == SYM_POS || msym == SYM_SUBCOMMAND) {
+        if rk == LK_CLI && (msym == SYM_HELP_TEXT || msym == SYM_ERRORS || msym == SYM_POS || msym == SYM_SUBCOMMAND) {
             ml.infer_owned = 1
             return LK_OWNED_STR
         }
@@ -10592,7 +10592,7 @@ fn ml_emit_instance_stdlib_sym(mut ml: MlCtx, mut m: MirMod, rk: i64, rv: i64, m
         }
         return ml_emit_rt_call_sym(mut ml, mut m, rsym, MT_I64, ml.tmp_args)
     } else if rk == LK_CLI {
-        let is_str = msym == SYM_GET || msym == SYM_POS || msym == SYM_SUBCOMMAND || msym == SYM_HELP_TEXT
+        let is_str = msym == SYM_GET || msym == SYM_POS || msym == SYM_SUBCOMMAND || msym == SYM_HELP_TEXT || msym == SYM_ERRORS
         let rty = if is_str { MT_PTR } else if msym == SYM_GET_F64 { MT_F64 } else { MT_I64 }
         return ml_emit_rt_call_sym(mut ml, mut m, ml_inst_rt_sym(mut ml, rk, "grace_cli_", msym), rty, ml.tmp_args)
     } else if rk == LK_HTTP {
