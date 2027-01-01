@@ -1,6 +1,6 @@
 //! wasm32 platform module for std.rt_net_os. A wasm module has no sockets
 //! and no event loop, so every entry point fails the way a host with no
-//! network does: socket() and accept() answer -1, poll() 0, evloop_create()
+//! network does: socket(), accept(), and poll() answer -1, evloop_create()
 //! 0. Programs that merely link std.net (and the routing groups built on it)
 //! still build for wasm32; they just cannot reach the network.
 
@@ -23,10 +23,7 @@ pub fn os_net_scope(fd: i64, name: str) -> i64 { -1 }
 
 pub fn os_net_error(fd: i64) -> i64 { -1 }
 
-pub fn os_net_poll(fd: i64, events: i64, timeout_ms: i64) -> i64 {
-    if fd < 0 { return -1 }
-    0
-}
+pub fn os_net_poll(fd: i64, events: i64, timeout_ms: i64) -> i64 { -1 }
 
 pub fn os_net_nonblocking(fd: i64, nb: i64) -> i64 { 0 }
 
@@ -85,7 +82,7 @@ pub fn os_net_resolvers() -> Bytes { Bytes.new() }
 
 pub fn os_net_dns_fallback(host: str, ipv6: i64) -> Bytes { Bytes.new() }
 
-pub fn os_net_system_ca() -> str { "" }
+pub fn os_net_system_ca() -> str { str.concat("", "") }
 
 pub fn os_net_root(path: str) -> i64 { -1 }
 

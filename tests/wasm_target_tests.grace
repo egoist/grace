@@ -281,13 +281,126 @@ test "std.wasm_sandbox survives corrupted modules" {
 }
 
 // A program that links std.net still builds for wasm32: std.rt_net_os is
-// mapped to std.rt_net_web there, whose socket() answers -1 the way a host
-// with no network does.
-test "wasm32 compiles a program linking std.net and a failed socket answers -1" {
+// mapped to std.rt_net_web there, whose socket/connect/bind/poll stubs fail
+// closed (-1), event loop reports "none", and system_ca_pem() returns a
+// heap-owned empty string that drops cleanly without trapping.
+test "wasm32 compiles and runs std.net stubs cleanly at -O0 and --release" {
     let dir = scratch("net")
     defer { let _ = fs.remove_all(dir) }
-    let image = build_source(dir, "net",
+    let _ = build_source(dir, "net_unix",
         "use std.net.TcpStream\n\npub fn main() -> i64 {\n    let s = TcpStream.connect_unix(\"/tmp/nonexistent-grace-wasm.sock\", 50)\n    if s.is_valid() { return 0 }\n    1\n}\n",
         "--target wasm32")
-    node(fs.path_join(dir, "net.wasm"), "const e=new WebAssembly.Instance(mod).exports;assert.equal(e.main(),1n)")
+    node(fs.path_join(dir, "net_unix.wasm"),
+        "assert.deepEqual(WebAssembly.Module.imports(mod),[]);" +
+        "const e=new WebAssembly.Instance(mod).exports;assert.equal(e.main(),1n)")
+    let src = "use std.net\n" +
+        "use std.net.{EventLoop, TcpListener, TcpStream}\n" +
+        "use std.rt_net_os.{os_net_poll, os_net_system_ca}\n" +
+        "use std.str\n\n" +
+        "pub fn ca_pem() -> i64 {\n" +
+        "    let ca = net.system_ca_pem()\n" +
+        "    str.len(ca)\n" +
+        "}\n\n" +
+        "pub fn os_ca() -> i64 {\n" +
+        "    let ca = os_net_system_ca()\n" +
+        "    str.len(ca)\n" +
+        "}\n\n" +
+        "pub fn connect_unix() -> i64 {\n" +
+        "    let s = TcpStream.connect_unix(\"/tmp/nonexistent-grace-wasm.sock\", 50)\n" +
+        "    if s.is_valid() { return 0 }\n" +
+        "    if s.fd != -1 { return 2 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn connect_tcp() -> i64 {\n" +
+        "    let s4 = TcpStream.connect(\"127.0.0.1\", 80)\n" +
+        "    let s6 = TcpStream.connect(\"::1\", 80)\n" +
+        "    let sh = TcpStream.connect(\"example.invalid\", 80)\n" +
+        "    if s4.is_valid() || s6.is_valid() || sh.is_valid() { return 0 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn bind_listener() -> i64 {\n" +
+        "    let l4 = TcpListener.bind(\"127.0.0.1\", 0)\n" +
+        "    let l6 = TcpListener.bind(\"::1\", 0)\n" +
+        "    if l4.is_valid() || l6.is_valid() { return 0 }\n" +
+        "    if l4.fd != -1 || l4.port != 0 || l6.fd != -1 || l6.port != 0 { return 2 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn evloop() -> i64 {\n" +
+        "    var el = EventLoop.new()\n" +
+        "    let backend = el.backend()\n" +
+        "    if !str.eq(backend, \"none\") { return 2 }\n" +
+        "    if el.add(0, net.NET_READABLE, 1) { return 3 }\n" +
+        "    if el.mod_fd(0, net.NET_WRITABLE, 2) { return 4 }\n" +
+        "    if el.del(0) { return 5 }\n" +
+        "    var tokens = Vec[i64].new()\n" +
+        "    var events = Vec[i64].new()\n" +
+        "    let n = el.poll(mut tokens, mut events, 8, 0)\n" +
+        "    el.wake()\n" +
+        "    if n != 0 || tokens.len() != 0 || events.len() != 0 { return 6 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn dns() -> i64 {\n" +
+        "    let local = net.dns_lookup(\"localhost\")\n" +
+        "    let lit = net.dns_lookup(\"127.0.0.1\")\n" +
+        "    let missing = net.dns_lookup(\"example.invalid\")\n" +
+        "    if local.len() != 2 || lit.len() != 1 || missing.len() != 0 { return 0 }\n" +
+        "    if !str.eq(lit.get(0), \"127.0.0.1\") { return 2 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn poll_fail_closed() -> i64 {\n" +
+        "    if os_net_poll(0, net.NET_READABLE, 0) != -1 { return 2 }\n" +
+        "    if os_net_poll(42, net.NET_WRITABLE, 10) != -1 { return 3 }\n" +
+        "    if os_net_poll(-1, net.NET_READABLE, 0) != -1 { return 4 }\n" +
+        "    if net.fd_poll_readable(0, 0) { return 5 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn sandbox_all() -> i64 {\n" +
+        "    if os_ca() != 0 { return 10 }\n" +
+        "    if connect_unix() != 1 { return 11 }\n" +
+        "    if connect_tcp() != 1 { return 12 }\n" +
+        "    if bind_listener() != 1 { return 13 }\n" +
+        "    if evloop() != 1 { return 14 }\n" +
+        "    if dns() != 1 { return 15 }\n" +
+        "    if poll_fail_closed() != 1 { return 16 }\n" +
+        "    1\n" +
+        "}\n\n" +
+        "pub fn main() -> i64 {\n" +
+        "    if ca_pem() != 0 { return 9 }\n" +
+        "    sandbox_all()\n" +
+        "}\n"
+    for flags in ["-O0", "--release"] {
+        let wasm = build_source(dir, "net", src, "--target wasm32 " + flags)
+        var sb = WasmSandbox.load(wasm)
+        assert(!sb.trapped(), sb.last_trap())
+        for _ in 0..2 {
+            assert sb.call("os_ca", []) == 0
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("connect_unix", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("connect_tcp", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("bind_listener", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("evloop", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("dns", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("poll_fail_closed", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            assert sb.call("sandbox_all", []) == 1
+            assert(!sb.trapped(), sb.last_trap())
+        }
+        node(fs.path_join(dir, "net.wasm"),
+            "let e;e=new WebAssembly.Instance(mod,{grace:{" +
+            "grace_js_read(){return 0n}," +
+            "grace_js_random(p,n){new Uint8Array(e.memory.buffer,Number(p),Number(n)).fill(90);return n}," +
+            "grace_js_monotonic_ns(){return 0n}," +
+            "grace_js_write(fd,p,n){return n}," +
+            "grace_js_exit(c){throw new Error('exit '+c)}}}).exports;" +
+            "for(let i=0;i<2;i++){assert.equal(e.ca_pem(),0n);assert.equal(e.os_ca(),0n);" +
+            "assert.equal(e.connect_unix(),1n);assert.equal(e.connect_tcp(),1n);" +
+            "assert.equal(e.bind_listener(),1n);assert.equal(e.evloop(),1n);" +
+            "assert.equal(e.dns(),1n);assert.equal(e.poll_fail_closed(),1n);" +
+            "assert.equal(e.sandbox_all(),1n);assert.equal(e.main(),1n)}")
+    }
 }
