@@ -362,6 +362,17 @@ impl PureCli {
         sb.finish()
     }
 
+    /// Returns the number of diagnostics from the last parse.
+    pub fn error_count(self) -> i64 {
+        self.error_str.len()
+    }
+
+    /// Returns the diagnostic at zero-based index `idx`, or `""` if out of range.
+    pub fn error(self, idx: i64) -> str {
+        if idx < 0 || idx >= self.error_str.len() { return str.concat("", "") }
+        cli_slab_str(self.dyn_slab, self.error_str[idx])
+    }
+
     /// Parses process command-line arguments from `std.sys.argc()` / `std.sys.arg(...)`.
     pub fn parse(mut self) -> bool {
         let argc = sys.argc()

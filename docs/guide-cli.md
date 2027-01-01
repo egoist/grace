@@ -94,6 +94,14 @@ By default, the parser ignores unknown options. Call `cmd.strict(true)` before
 boolean flags (such as `--verbose=no`), and missing option values at the end
 of the argument list. Both methods return `false` if any errors occur.
 `cmd.errors()` returns all messages in argument order, separated by newlines.
+To read individual messages, use `cmd.error_count()` and `cmd.error(idx)`.
+Indices start at zero. An out-of-range index returns `""`.
+
+```grace
+for i in 0..cmd.error_count() {
+    eprintln(cmd.error(i))
+}
+```
 
 Each parse clears previous messages. The setting persists until you call
 `cmd.strict(false)`. A value-taking option consumes the next argument even
