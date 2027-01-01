@@ -282,9 +282,11 @@ fn cli_reset_parsed(mut c: PureCli) {
 }
 
 fn cli_append_version(c: PureCli, mut sb: StringBuilder) {
-    sb.push_bytes_slice(c.slab, cli_off(c.app_name), cli_len(c.app_name))
-    sb.push_byte(32)
-    sb.push_bytes_slice(c.slab, cli_off(c.app_ver), cli_len(c.app_ver))
+    let nlen = cli_len(c.app_name)
+    let vlen = cli_len(c.app_ver)
+    if nlen > 0 { sb.push_bytes_slice(c.slab, cli_off(c.app_name), nlen) }
+    if nlen > 0 && vlen > 0 { sb.push_byte(32) }
+    if vlen > 0 { sb.push_bytes_slice(c.slab, cli_off(c.app_ver), vlen) }
 }
 
 impl PureCli {
@@ -353,7 +355,7 @@ impl PureCli {
         cli_slab_str(self.slab, self.app_desc)
     }
 
-    /// Returns the application name and version separated by a space, without a trailing newline.
+    /// Returns the application name and version, separated by a space only when both are non-empty, without a trailing newline.
     pub fn version_text(self) -> str {
         var sb = StringBuilder.with_capacity(cli_len(self.app_name) + cli_len(self.app_ver) + 1)
         cli_append_version(self, mut sb)

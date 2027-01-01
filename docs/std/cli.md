@@ -192,7 +192,7 @@ Returns the application description.
 pub fn version_text(self) -> str
 ```
 
-Returns the application name and version separated by a space, without a trailing newline.
+Returns the application name and version, separated by a space only when both are non-empty, without a trailing newline.
 
 ### `Cli.flag` · [L21](https://github.com/egoist/grace/blob/master/std/cli.grace#L21)
 

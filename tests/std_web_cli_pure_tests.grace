@@ -401,6 +401,56 @@ test "web_pure: document, island_tag, and islands_runtime_js exact parity" {
 // 4. `PureCli` Argument Parser Tests + Differential Verification vs Legacy `Cli`
 // ===========================================================================
 
+fn cli_name_after_drop() -> str {
+    let cmd = Cli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    cmd.name()
+}
+
+fn cli_version_after_drop() -> str {
+    let cmd = Cli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    cmd.version()
+}
+
+fn cli_desc_after_drop() -> str {
+    let cmd = Cli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    cmd.description()
+}
+
+fn cli_vtext_after_drop() -> str {
+    let cmd = Cli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    cmd.version_text()
+}
+
+fn cli_empty_vtext_after_drop() -> str {
+    let cmd = Cli.new("", "", "")
+    cmd.version_text()
+}
+
+fn pure_name_after_drop() -> str {
+    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    pure.name()
+}
+
+fn pure_version_after_drop() -> str {
+    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    pure.version()
+}
+
+fn pure_desc_after_drop() -> str {
+    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    pure.description()
+}
+
+fn pure_vtext_after_drop() -> str {
+    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
+    pure.version_text()
+}
+
+fn pure_empty_vtext_after_drop() -> str {
+    let pure = PureCli.new("", "", "")
+    pure.version_text()
+}
+
 test "Cli and PureCli expose constructor metadata and the help header" {
     var cmd = Cli.new("gg", "0.1.0", "Recursive regex file search")
     var pure = PureCli.new("gg", "0.1.0", "Recursive regex file search")
@@ -420,6 +470,120 @@ test "Cli and PureCli expose constructor metadata and the help header" {
     let empty = Cli.new("tool", "dev", "")
     assert str.eq(empty.description(), "")
     assert str.eq(empty.version_text(), "tool dev")
+}
+
+test "Cli and PureCli handle empty name and version combinations cleanly" {
+    // Non-empty name, empty version
+    let c_name = Cli.new("app", "", "")
+    let p_name = PureCli.new("app", "", "")
+    assert str.eq(c_name.name(), "app") && str.eq(p_name.name(), "app")
+    assert str.eq(c_name.version(), "") && str.eq(p_name.version(), "")
+    assert str.eq(c_name.description(), "") && str.eq(p_name.description(), "")
+    assert str.eq(c_name.version_text(), "app")
+    assert str.eq(p_name.version_text(), "app")
+    assert str.eq(c_name.help_text(), p_name.help_text())
+    assert str.starts_with(c_name.help_text(), "app\n\nUSAGE:\n  app [OPTIONS]")
+    assert str.starts_with(c_name.help_text(), c_name.version_text() + "\n")
+    assert str.starts_with(p_name.help_text(), p_name.version_text() + "\n")
+
+    // Empty name, non-empty version
+    let c_ver = Cli.new("", "1.0.0", "")
+    let p_ver = PureCli.new("", "1.0.0", "")
+    assert str.eq(c_ver.name(), "") && str.eq(p_ver.name(), "")
+    assert str.eq(c_ver.version(), "1.0.0") && str.eq(p_ver.version(), "1.0.0")
+    assert str.eq(c_ver.description(), "") && str.eq(p_ver.description(), "")
+    assert str.eq(c_ver.version_text(), "1.0.0")
+    assert str.eq(p_ver.version_text(), "1.0.0")
+    assert str.eq(c_ver.help_text(), p_ver.help_text())
+    assert str.starts_with(c_ver.help_text(), "1.0.0\n\nUSAGE:\n")
+    assert str.starts_with(c_ver.help_text(), c_ver.version_text() + "\n")
+    assert str.starts_with(p_ver.help_text(), p_ver.version_text() + "\n")
+
+    // Both name and version empty (owned empty string, no stray space)
+    let c_empty = Cli.new("", "", "")
+    let p_empty = PureCli.new("", "", "")
+    assert str.eq(c_empty.name(), "") && str.eq(p_empty.name(), "")
+    assert str.eq(c_empty.version(), "") && str.eq(p_empty.version(), "")
+    assert str.eq(c_empty.description(), "") && str.eq(p_empty.description(), "")
+    assert str.eq(c_empty.version_text(), "")
+    assert str.eq(p_empty.version_text(), "")
+    assert !c_empty.version_text().contains(" ")
+    assert !p_empty.version_text().contains(" ")
+    assert str.eq(c_empty.help_text(), p_empty.help_text())
+    assert str.starts_with(c_empty.help_text(), "\n\nUSAGE:\n")
+    assert str.starts_with(c_empty.help_text(), c_empty.version_text() + "\n")
+    assert str.starts_with(p_empty.help_text(), p_empty.version_text() + "\n")
+
+    // Empty name and version with non-empty description
+    let c_desc = Cli.new("", "", "Only description")
+    let p_desc = PureCli.new("", "", "Only description")
+    assert str.eq(c_desc.version_text(), "") && str.eq(p_desc.version_text(), "")
+    assert str.eq(c_desc.description(), "Only description")
+    assert str.eq(c_desc.help_text(), p_desc.help_text())
+    assert str.starts_with(c_desc.help_text(), "\nOnly description\n\nUSAGE:\n")
+    assert str.starts_with(c_desc.help_text(), c_desc.version_text() + "\n")
+}
+
+test "Cli and PureCli metadata: UTF-8, whitespace, chained string methods, and survival after drop" {
+    let raw_name = "  grâce tool  "
+    let raw_ver = " 1.2.3-β 🚀 "
+    let raw_desc = "Line 1 — café\n\tLine 2  "
+    let exp_vtext = "  grâce tool    1.2.3-β 🚀 "
+
+    var cmd = Cli.new(raw_name, raw_ver, raw_desc)
+    var pure = PureCli.new(raw_name, raw_ver, raw_desc)
+    assert str.eq(cmd.name(), raw_name) && str.eq(pure.name(), raw_name)
+    assert str.eq(cmd.version(), raw_ver) && str.eq(pure.version(), raw_ver)
+    assert str.eq(cmd.description(), raw_desc) && str.eq(pure.description(), raw_desc)
+    assert str.eq(cmd.version_text(), exp_vtext) && str.eq(pure.version_text(), exp_vtext)
+    assert str.eq(cmd.help_text(), pure.help_text())
+    assert str.starts_with(cmd.help_text(), exp_vtext + "\n" + raw_desc + "\n")
+
+    // Whitespace-only name and version are non-empty, so the separator space is included
+    let c_ws = Cli.new(" ", " ", " ")
+    let p_ws = PureCli.new(" ", " ", " ")
+    assert str.eq(c_ws.name(), " ") && str.eq(p_ws.name(), " ")
+    assert str.eq(c_ws.version(), " ") && str.eq(p_ws.version(), " ")
+    assert str.eq(c_ws.description(), " ") && str.eq(p_ws.description(), " ")
+    assert str.eq(c_ws.version_text(), "   ") && str.eq(p_ws.version_text(), "   ")
+
+    // Chained string methods directly on returned owned metadata
+    assert cmd.name().contains("grâce") && pure.name().contains("grâce")
+    assert str.eq(cmd.name().trim(), "grâce tool") && str.eq(pure.name().trim(), "grâce tool")
+    assert cmd.version().contains("β 🚀") && pure.version().contains("β 🚀")
+    assert cmd.description().contains("café") && pure.description().contains("café")
+    assert cmd.description().lines().len() == 2 && pure.description().lines().len() == 2
+    assert cmd.version_text().contains("grâce tool") && pure.version_text().contains("grâce tool")
+    assert cmd.version_text().contains("1.2.3-β") && pure.version_text().contains("1.2.3-β")
+
+    // Repeated chained metadata calls + reparses exercise owned-str cleanup and slab stability
+    var i: i64 = 0
+    while i < 100 {
+        var args = StrVec.new()
+        args.push("item-" + str.from_i64(i))
+        assert cmd.parse_args(args) && pure.parse_args(args)
+        assert cmd.version_text().contains("🚀") && pure.version_text().contains("🚀")
+        assert str.eq(cmd.name(), raw_name) && str.eq(pure.version(), raw_ver)
+        i += 1
+    }
+
+    // Returned metadata strings remain valid after the parser is dropped
+    let cn = cli_name_after_drop()
+    let cv = cli_version_after_drop()
+    let cd = cli_desc_after_drop()
+    let ct = cli_vtext_after_drop()
+    let ce = cli_empty_vtext_after_drop()
+    let pn = pure_name_after_drop()
+    let pv = pure_version_after_drop()
+    let pd = pure_desc_after_drop()
+    let pt = pure_vtext_after_drop()
+    let pe = pure_empty_vtext_after_drop()
+    assert str.eq(cn, "grâce-cli") && str.eq(pn, cn)
+    assert str.eq(cv, "2.0.0-β") && str.eq(pv, cv)
+    assert str.eq(cd, "  Fast UTF-8 🚀 search  ") && str.eq(pd, cd)
+    assert str.eq(ct, "grâce-cli 2.0.0-β") && str.eq(pt, ct)
+    assert str.eq(ce, "") && str.eq(pe, "")
+    assert ct.contains("2.0.0-β") && pt.contains("2.0.0-β")
 }
 
 test "PureCli: flags, options, clusters, --, positionals, subcommand, help_text parity" {

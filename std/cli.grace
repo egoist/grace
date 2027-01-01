@@ -15,7 +15,7 @@ impl Cli {
     pub fn version(self) -> str
     /// Returns the application description.
     pub fn description(self) -> str
-    /// Returns the application name and version separated by a space, without a trailing newline.
+    /// Returns the application name and version, separated by a space only when both are non-empty, without a trailing newline.
     pub fn version_text(self) -> str
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
     pub fn flag(mut self, long_name: str, short_name: str, help: str)
