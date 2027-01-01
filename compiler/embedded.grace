@@ -93,6 +93,7 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "rt_net_darwin")   { return include_str("std/rt_net_darwin.grace") }
     if str.eq(name, "rt_net_linux")    { return include_str("std/rt_net_linux.grace") }
     if str.eq(name, "rt_net_windows")  { return include_str("std/rt_net_windows.grace") }
+    if str.eq(name, "rt_net_web")      { return include_str("std/rt_net_web.grace") }
     if str.eq(name, "rt_posix_paths")  { return include_str("std/rt_posix_paths.grace") }
     if str.eq(name, "rt_windows")      { return include_str("std/rt_windows.grace") }
     if str.eq(name, "rt_windows_fs")   { return include_str("std/rt_windows_fs.grace") }

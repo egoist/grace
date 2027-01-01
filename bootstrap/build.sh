@@ -124,7 +124,7 @@ for f in examples/*.grace std/*.grace; do
         std/rt_linux*|std/rt_net_linux*|std/rt_ui_gtk*|std/rt_fs_sys_time*) target=linux-x64 ;;
         std/rt_darwin_ios*) target=ios-arm64 ;;
         std/rt_darwin*|std/rt_net_darwin*|std/rt_ui_appkit*) target=macos-arm64 ;;
-        std/rt_web*|std/rt_ui_browser*|std/rt_ui_web*) target=web ;;
+        std/rt_web*|std/rt_net_web*|std/rt_ui_browser*|std/rt_ui_web*) target=web ;;
         std/rt_ui_*) target=linux-x64 ;;
         *) target=native ;;
     esac

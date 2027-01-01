@@ -107,6 +107,7 @@ pub fn platform_module(target: i64, key: str) -> str {
     if target_wasm(target) {
         if str.eq(key, "std.rt_os") || str.eq(key, "std.rt_fs_sys_time") { return "std.rt_web" }
         if str.eq(key, "std.rt_sqlite_pager") { return "std.rt_web" }
+        if str.eq(key, "std.rt_net_os") { return "std.rt_net_web" }
         if str.eq(key, "std.rt_arch") { return "std.rt_arch_wasm" }
     }
     if target == NATIVE_WEB {

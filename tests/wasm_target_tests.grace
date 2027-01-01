@@ -279,3 +279,15 @@ test "std.wasm_sandbox survives corrupted modules" {
         for name in ["gcd", "fib", "sum_vec", "text"] { let _ = sb.call(name, [7, 3]) }
     }
 }
+
+// A program that links std.net still builds for wasm32: std.rt_net_os is
+// mapped to std.rt_net_web there, whose socket() answers -1 the way a host
+// with no network does.
+test "wasm32 compiles a program linking std.net and a failed socket answers -1" {
+    let dir = scratch("net")
+    defer { let _ = fs.remove_all(dir) }
+    let image = build_source(dir, "net",
+        "use std.net.TcpStream\n\npub fn main() -> i64 {\n    let s = TcpStream.connect_unix(\"/tmp/nonexistent-grace-wasm.sock\", 50)\n    if s.is_valid() { return 0 }\n    1\n}\n",
+        "--target wasm32")
+    node(fs.path_join(dir, "net.wasm"), "const e=new WebAssembly.Instance(mod).exports;assert.equal(e.main(),1n)")
+}
