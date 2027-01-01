@@ -205,6 +205,64 @@ test "std.wasm_sandbox runs what wasm32 emits, and reports output, exits and mis
     assert str.contains(sb.last_trap(), "call_stack_exhausted")
 }
 
+test "std.wasm_sandbox runs tuple destructuring and enum pattern matching at every level" {
+    let dir = scratch("patterns")
+    defer { let _ = fs.remove_all(dir) }
+    for flags in ["-O0", "-O1", "-O2", "-O3", "-O3 --checked-arith"] {
+        var sb = WasmSandbox.load(build("tests/wasm_target.grace", "--target wasm32 " + flags, fs.path_join(dir, "language.wasm")))
+        assert(!sb.trapped(), sb.last_trap())
+        for _ in 0..2 {
+            assert sb.call("tuple_str_bool", [0]) == 112466
+            assert sb.call("tuple_str_bool", [1]) == 221565
+            assert sb.call("tuple_str_bool", [12]) == 211576
+            assert sb.call("tuple_bind", [0]) == 12122
+            assert sb.call("tuple_bind", [3]) == 12158
+            assert sb.call("tuple_var_mut", [3]) == 11387
+            assert sb.call("tuple_var_mut", [4]) == 1507
+            assert sb.call("tuple_nested_wild", [3]) == 2660
+            assert sb.call("tuple_nested_wild", [4]) == 12871
+            assert math.f64_from_bits(sb.call("tuple_mixed", [3])) == 23.0
+            assert math.f64_from_bits(sb.call("tuple_mixed", [4])) == 40.5
+            assert sb.call("tuple_match_repro", [0]) == 410626
+            assert sb.call("tuple_match_repro", [1]) == 1500605
+            assert sb.call("tuple_match_repro", [2]) == 1510605
+            assert sb.call("tuple_match_patterns", [0, 0]) == 2001
+            assert sb.call("tuple_match_patterns", [0, 7]) == 2017
+            assert sb.call("tuple_match_patterns", [5, 0]) == 1025
+            assert sb.call("tuple_match_patterns", [4, 4]) == 1104
+            assert sb.call("tuple_match_patterns", [9, 3]) == 1206
+            assert sb.call("tuple_match_patterns", [2, 8]) == 1308
+            assert sb.call("tuple_for", [0]) == 0
+            assert sb.call("tuple_for", [1]) == 115
+            assert sb.call("tuple_for", [4]) == 546
+            assert sb.call("enum_unit_payload_match", [0]) == -1
+            assert sb.call("enum_unit_payload_match", [1]) == 10
+            assert sb.call("enum_unit_payload_match", [2]) == 20
+            assert sb.call("enum_nested_match", [0]) == -1
+            assert sb.call("enum_nested_match", [1]) == 11
+            assert sb.call("enum_nested_match", [2]) == 27
+            assert sb.call("enum_nested_match", [3]) == 23
+            assert sb.call("enum_nested_match", [4]) == 105
+            assert sb.call("enum_deep_match", [0]) == 0
+            assert sb.call("enum_deep_match", [1]) == 1
+            assert sb.call("enum_deep_match", [2]) == 17
+            assert sb.call("enum_deep_match", [3]) == 23
+            assert sb.call("enum_deep_match", [4]) == 35
+            assert sb.call("enum_in_tuple_match", [0, 1]) == 4000
+            assert sb.call("enum_in_tuple_match", [0, 0]) == 5000
+            assert sb.call("enum_in_tuple_match", [1, 1]) == 1111
+            assert sb.call("enum_in_tuple_match", [1, 0]) == 11
+            assert sb.call("enum_in_tuple_match", [2, 1]) == 1027
+            assert sb.call("enum_in_tuple_match", [2, 0]) == 27
+            assert sb.call("enum_in_tuple_match", [3, 1]) == 1023
+            assert sb.call("enum_in_tuple_match", [3, 0]) == 23
+            assert sb.call("enum_in_tuple_match", [4, 1]) == 1105
+            assert sb.call("enum_in_tuple_match", [4, 0]) == 105
+            assert(!sb.trapped(), sb.last_trap())
+        }
+    }
+}
+
 test "std.wasm_sandbox survives corrupted modules" {
     let dir = scratch("corrupt")
     defer { let _ = fs.remove_all(dir) }

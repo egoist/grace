@@ -9,7 +9,10 @@ const e = new WebAssembly.Instance(mod, {grace: {
     }
 }}).exports
 const exported = Object.keys(e)
-for (const name of ['private_fn', 'area', 'same', 'start', 'main']) assert(!exported.includes(name), name)
+for (const name of [
+    'private_fn', 'area', 'same', 'start', 'main',
+    'str_bool_static', 'str_bool_owned', 'str_bool_branch', 'make_mixed_tuple', 'unit_id', 'id_of', 'make_outer',
+]) assert(!exported.includes(name), name)
 
 const range = n => [...Array(n).keys()]
 const sum = list => list.reduce((a, b) => a + b, 0)
@@ -35,6 +38,52 @@ for (let round = 0; round < 3; round++) {
     assert.equal(e.hidden_name(1n), 2n)
     assert.equal(e.tail(1000000n), 1n)
     assert.equal(e.generic(4n), 7n)
+    assert.equal(e.tuple_str_bool(0n), 112466n)
+    assert.equal(e.tuple_str_bool(1n), 221565n)
+    assert.equal(e.tuple_str_bool(12n), 211576n)
+    assert.equal(e.tuple_bind(0n), 12122n)
+    assert.equal(e.tuple_bind(3n), 12158n)
+    assert.equal(e.tuple_var_mut(3n), 11387n)
+    assert.equal(e.tuple_var_mut(4n), 1507n)
+    assert.equal(e.tuple_nested_wild(3n), 2660n)
+    assert.equal(e.tuple_nested_wild(4n), 12871n)
+    assert.equal(e.tuple_mixed(3n), 23)
+    assert.equal(e.tuple_mixed(4n), 40.5)
+    assert.equal(e.tuple_match_repro(0n), 410626n)
+    assert.equal(e.tuple_match_repro(1n), 1500605n)
+    assert.equal(e.tuple_match_repro(2n), 1510605n)
+    assert.equal(e.tuple_match_patterns(0n, 0n), 2001n)
+    assert.equal(e.tuple_match_patterns(0n, 7n), 2017n)
+    assert.equal(e.tuple_match_patterns(5n, 0n), 1025n)
+    assert.equal(e.tuple_match_patterns(4n, 4n), 1104n)
+    assert.equal(e.tuple_match_patterns(9n, 3n), 1206n)
+    assert.equal(e.tuple_match_patterns(2n, 8n), 1308n)
+    assert.equal(e.tuple_for(0n), 0n)
+    assert.equal(e.tuple_for(1n), 115n)
+    assert.equal(e.tuple_for(4n), 546n)
+    assert.equal(e.enum_unit_payload_match(0n), -1n)
+    assert.equal(e.enum_unit_payload_match(1n), 10n)
+    assert.equal(e.enum_unit_payload_match(2n), 20n)
+    assert.equal(e.enum_nested_match(0n), -1n)
+    assert.equal(e.enum_nested_match(1n), 11n)
+    assert.equal(e.enum_nested_match(2n), 27n)
+    assert.equal(e.enum_nested_match(3n), 23n)
+    assert.equal(e.enum_nested_match(4n), 105n)
+    assert.equal(e.enum_deep_match(0n), 0n)
+    assert.equal(e.enum_deep_match(1n), 1n)
+    assert.equal(e.enum_deep_match(2n), 17n)
+    assert.equal(e.enum_deep_match(3n), 23n)
+    assert.equal(e.enum_deep_match(4n), 35n)
+    assert.equal(e.enum_in_tuple_match(0n, 1n), 4000n)
+    assert.equal(e.enum_in_tuple_match(0n, 0n), 5000n)
+    assert.equal(e.enum_in_tuple_match(1n, 1n), 1111n)
+    assert.equal(e.enum_in_tuple_match(1n, 0n), 11n)
+    assert.equal(e.enum_in_tuple_match(2n, 1n), 1027n)
+    assert.equal(e.enum_in_tuple_match(2n, 0n), 27n)
+    assert.equal(e.enum_in_tuple_match(3n, 1n), 1023n)
+    assert.equal(e.enum_in_tuple_match(3n, 0n), 23n)
+    assert.equal(e.enum_in_tuple_match(4n, 1n), 1105n)
+    assert.equal(e.enum_in_tuple_match(4n, 0n), 105n)
 }
 
 // A failed check is a WebAssembly trap, and the instance stays usable
@@ -56,7 +105,12 @@ assert(grown > before)
 assert.equal(e.churn(100n, 20000000n), 700n)
 assert.equal(e.churn(5000n, 3000n), 35000n)
 assert.equal(e.churn(1000n, 300000n), 7000n)
-for (let i = 0; i < 5000; i++) { e.nested(12n); e.text(10n); e.drops(10n); e.map(9n) }
+for (let i = 0; i < 5000; i++) {
+    e.nested(12n); e.text(10n); e.drops(10n); e.map(9n)
+    e.tuple_str_bool(12n); e.tuple_var_mut(4n); e.tuple_nested_wild(4n)
+    e.tuple_mixed(4n); e.tuple_match_repro(2n); e.tuple_for(4n)
+    e.enum_nested_match(4n); e.enum_in_tuple_match(4n, 1n)
+}
 assert.equal(pages(), grown)
 
 // Strings are NUL-terminated UTF-8 at an address
