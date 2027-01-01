@@ -99,6 +99,7 @@ grace build ggrep.grace --release -o ggrep
 
 All helpers in [std.cli](../std/cli.html) (`cli.bold`, `cli.dim`, `cli.red`, `cli.green`, `cli.yellow`, `cli.blue`, `cli.magenta`, `cli.cyan`, `cli.gray`) automatically inspect stdout TTY status plus the `NO_COLOR` and `FORCE_COLOR` environment variables — outputting plain text when piped to files or CI logs.
 
+- `term.is_tty_fd(0)` (with `use std.term`) checks whether stdin is a terminal. See [std.term](../std/term.html).
 - `cli.is_tty()` — `true` if stdout is an interactive terminal.
 - `cli.term_width()` — current terminal width in columns (defaults to `80`).
 - `cli.strip_ansi(s)` — strips ANSI CSI escape codes for clean width measurement or logging.

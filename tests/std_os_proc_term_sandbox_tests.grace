@@ -180,6 +180,11 @@ test "std.sys Command, Child streaming pipes, env_entries, self_exe, kill_group,
     let _ = fs.remove_all(tmp)
 }
 
+test "std.term.is_tty_fd rejects invalid descriptors" {
+    assert !term.is_tty_fd(-1)
+    assert !term.is_tty_fd(4294967296)
+}
+
 test "std.term size and StdioCapture redirect stdout and stderr cleanly" {
     let sz = term.size()
     assert sz.cols > 0 && sz.rows > 0

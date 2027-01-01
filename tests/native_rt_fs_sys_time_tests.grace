@@ -8,22 +8,22 @@ use std.rt_calendar.{grace_time_format_iso8601, grace_time_format_http_date}
 use std.str
 use std.fs
 use std.sys
+use std.term
 use std.time
 
-test "isatty recognizes a Linux pseudoterminal master when available" {
+test "term.is_tty_fd distinguishes a pseudoterminal from a wrapped descriptor" {
     var master = File.open("/dev/ptmx")
     if master.fd >= 0 {
-        assert sys.isatty(master.fd)
+        assert term.is_tty_fd(master.fd)
+        assert !term.is_tty_fd(master.fd + 4294967296)
         master.close()
     }
 }
 
-test "isatty rejects invalid descriptors and non-terminal devices" {
-    assert !sys.isatty(-1)
-    assert !sys.isatty(4294967296)
+test "term.is_tty_fd rejects a non-terminal device" {
     var file = File.open("/dev/null")
     assert file.fd >= 0
-    assert !sys.isatty(file.fd)
+    assert !term.is_tty_fd(file.fd)
     file.close()
 }
 

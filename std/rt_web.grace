@@ -214,7 +214,6 @@ fn web_env() -> ref mut Dict of(static) {
     g_web_env
 }
 
-pub fn grace_sys_isatty(fd: i64) -> i64 { 0 }
 pub fn grace_sys_env(name: str) -> str { web_env().get(name) }
 pub fn grace_sys_has_env(name: str) -> i64 {
     if web_env().contains(name) { 1 } else { 0 }

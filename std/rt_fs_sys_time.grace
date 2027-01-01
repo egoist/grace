@@ -2057,15 +2057,6 @@ pub fn grace_sys_unset_env(name: str) -> i64 {
     1
 }
 
-pub fn grace_sys_isatty(fd: i64) -> i64 {
-    // TCGETS reads kernel termios (36 bytes on x86-64 and arm64).
-    let tcgets = 0x5401
-    let termios = __mem.stack_alloc(64)
-    var r = __sys.call3(SYS_IOCTL, fd, tcgets, termios)
-    while r == -EINTR { r = __sys.call3(SYS_IOCTL, fd, tcgets, termios) }
-    if r == 0 { 1 } else { 0 }
-}
-
 /// Returns the current Linux process ID (`SYS_getpid`).
 pub fn grace_sys_pid() -> i64 {
     __sys.call0(SYS_GETPID)
@@ -3822,9 +3813,11 @@ const TCSETSW_IOCTL: i64    = 0x5403
 const TIOCGWINSZ_IOCTL: i64 = 0x5413
 
 pub fn grace_term_is_tty(fd: i64) -> i64 {
-    if fd < 0 { return 0 }
-    var buf = Bytes.zeroed(64)
-    if __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, bytes_data(buf)) == 0 { 1 } else { 0 }
+    if fd < 0 || fd > 2147483647 { return 0 }
+    let buf = __mem.stack_alloc(64)
+    var r = __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, buf)
+    while r == -EINTR { r = __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, buf) }
+    if r == 0 { 1 } else { 0 }
 }
 
 fn term_env_if_allowed(name: str) -> str {
