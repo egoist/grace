@@ -1191,18 +1191,31 @@ fn chk_is_unused_value_expr(e: i64) -> bool {
     false
 }
 
+fn chk_is_non_syntax_type_label(act_lbl: str) -> bool {
+    str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") ||
+        str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") ||
+        str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") ||
+        str.contains(act_lbl, "__mono_") || str.contains(act_lbl, "__dyn_") ||
+        str.contains(act_lbl, "struct/container") ||
+        str.contains(act_lbl, ", fn)") || str.contains(act_lbl, ", fn,") ||
+        str.contains(act_lbl, "(fn,") || str.contains(act_lbl, "(fn)") ||
+        str.contains(act_lbl, ", simd)") || str.contains(act_lbl, ", simd,") ||
+        str.contains(act_lbl, "(simd,") || str.contains(act_lbl, "(simd)") ||
+        str.contains(act_lbl, ", tuple)") || str.contains(act_lbl, ", tuple,") ||
+        str.contains(act_lbl, "(tuple,") || str.contains(act_lbl, "(tuple)") ||
+        str.contains(act_lbl, ", unknown)") || str.contains(act_lbl, ", unknown,") ||
+        str.contains(act_lbl, "(unknown,") || str.contains(act_lbl, "(unknown)")
+}
+
 fn chk_warn_unused_value(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, tup: i64, is_fn_tail: bool) {
     if e < 0 || ty == TY_UNIT { return }
     if chk_is_must_tnode(tnode) { return }
     if !chk_is_user_project_mod(c.cur_mod) { return }
     if !chk_is_unused_value_expr(e) { return }
     let act_lbl = chk_type_label_full(mut c, ty, tnode, tup)
-    let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") ||
-        str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") ||
-        str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") ||
-        str.contains(act_lbl, "unknown") || str.contains(act_lbl, "struct/container")
-    { "Type" } else { act_lbl }
-    let msg = if str.eq(sug_lbl, "Type") {
+    let non_syntax = chk_is_non_syntax_type_label(act_lbl)
+    let sug_lbl = if non_syntax { "Type" } else { act_lbl }
+    let msg = if non_syntax {
         "unused expression value"
     } else {
         str.concat("unused expression value of type `", str.concat(act_lbl, "`"))
@@ -13161,7 +13174,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if c.cur_fn_ret_ty == TY_UNIT {
                     if rty != TY_ANY && rty != TY_UNIT {
                         let act_lbl = chk_type_label_full(mut c, rty, rtnode, rtup)
-                        let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
+                        let sug_lbl = if chk_is_non_syntax_type_label(act_lbl) { "Type" } else { act_lbl }
                         let help = if c.cur_fn_ret_ty_node < 0 {
                             str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature or remove the return value"))
                         } else {
@@ -15057,7 +15070,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
             if is_unit_ret {
                 if bt != TY_ANY && bt != TY_UNIT {
                     let act_lbl = chk_type_label_full(mut c, bt, btnode, btup)
-                    let sug_lbl = if str.eq(act_lbl, "struct/container") || str.eq(act_lbl, "function") || str.eq(act_lbl, "fn") || str.eq(act_lbl, "simd") || str.eq(act_lbl, "tuple") || str.eq(act_lbl, "value") || str.eq(act_lbl, "unknown") { "Type" } else { act_lbl }
+                    let sug_lbl = if chk_is_non_syntax_type_label(act_lbl) { "Type" } else { act_lbl }
                     let help = if ret_ty < 0 {
                         str.concat("functions without `-> Type` return `()`; add `-> ", str.concat(sug_lbl, "` to the function signature"))
                     } else {

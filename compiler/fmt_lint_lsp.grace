@@ -135,7 +135,6 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
     fl_apply_pkg_ast(pkg_ast)
     let errs = check_module(mod_node)
 
-    var warns: i64 = diag_warn_count()
     let n = ast_clen(mod_node)
     var i: i64 = 0
     while i < n {
@@ -147,13 +146,13 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
                 let body: i64 = g_n_i2[it]
                 if body >= 0 && g_n_kind[body] == NK_BLOCK && ast_clen(body) == 0 && g_n_i0[body] < 0 {
                     diag_warn("empty_fn_body", str.concat("function `", str.concat(g_n_s0.get(it), "` has an empty body")), g_n_start[it], g_n_end[it], "")
-                    warns += 1
                 }
             }
         }
         i += 1
     }
 
+    let warns = diag_warn_count()
     let rendered = diag_render_all(src, path)
     if str.len(rendered) > 0 { io.eprint(rendered) }
     if errs > 0 { return 1 }

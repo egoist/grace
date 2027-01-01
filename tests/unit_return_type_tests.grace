@@ -103,15 +103,25 @@ test "negative: unit return mismatches and invalid unit value uses" {
     expect_type_mismatch(d, "closure_unit_ret", "fn main() { let f = |x: i64| -> () { return x }; f(1) }\n", "expected `()`, found `i64`")
     expect_type_mismatch(d, "closure_unit_expr", "fn main() { let f = |x: i64| -> () x; f(1) }\n", "expected `()`, found `i64`")
 
-    // Help hint must not suggest invalid `-> fn` when returning a fn value from a void function
+    // Help hint must not suggest invalid `-> fn`, `-> (i64, fn)`, or mangled `__mono_` when returning from a void function
     let fn_hint_path = fs.path_join(d, "ret_fn_help.grace")
-    assert fs.write_text(fn_hint_path, "fn noop() {}\nfn f() { return noop }\nfn main() {}\n")
+    assert fs.write_text(fn_hint_path,
+        "use std.prelude.{Option}\n" +
+        "fn noop() {}\n" +
+        "fn f() { return noop }\n" +
+        "fn g() { return (1, noop) }\n" +
+        "fn h() { return Option[i64].Some(5) }\n" +
+        "fn g2() = (1, noop)\n" +
+        "fn h2() = Option[i64].Some(5)\n" +
+        "fn main() {}\n"
+    )
     let fn_hint_rc = run_grace(["check", fn_hint_path])
     let fn_hint_out = sys.last_stderr() + sys.last_stdout()
     assert(fn_hint_rc != 0, "ret_fn_help: expected failure")
-    assert(str.contains(fn_hint_out, "error[type_mismatch]"), "ret_fn_help: expected error[type_mismatch]")
-    assert(str.contains(fn_hint_out, "add `-> Type`"), "ret_fn_help: expected `add -> Type` in:\n" + fn_hint_out)
-    assert(!str.contains(fn_hint_out, "-> fn`"), "ret_fn_help: must not suggest invalid `-> fn` in:\n" + fn_hint_out)
+    assert(count_substr(fn_hint_out, "error[type_mismatch]") == 5, "ret_fn_help: expected 5 error[type_mismatch] in:\n" + fn_hint_out)
+    assert(count_substr(fn_hint_out, "add `-> Type`") == 5, "ret_fn_help: expected 5 `add -> Type` in:\n" + fn_hint_out)
+    assert(!str.contains(fn_hint_out, "-> fn`") && !str.contains(fn_hint_out, "-> (i64, fn)") && !str.contains(fn_hint_out, "-> __mono_"),
+        "ret_fn_help: must not suggest invalid return type in:\n" + fn_hint_out)
 
     // Operators, compound assignments, range bounds, conditions, indexing, field access, arguments, returns, tuples, Option/Result
     expect_type_mismatch(d, "add_unit", "fn side_effect() {}\nfn main() { let x = side_effect() + 1; println(x) }\n", "()")
@@ -546,15 +556,28 @@ test "warning[unused_value]: discarded pure values, tailored hints, suppression,
         "change the return type to `-> i64` to return this value, or bind with `let _ = ...` to discard it"
     )
 
-    // 3. Non-syntax type labels (`fn`, `struct/container`) map cleanly to `-> Type`
+    // 3. Non-syntax type labels (`fn`, `struct/container`, monomorphized generics, tuples with `fn`) map cleanly to `-> Type`
     let fn_tail_path = fs.path_join(d, "fn_tail_hint.grace")
-    assert fs.write_text(fn_tail_path, "fn noop() {}\nfn f() { noop }\nfn g() { [1, 2] }\nfn main() { f(); g() }\n")
+    assert fs.write_text(fn_tail_path,
+        "use std.prelude.{Option}\n" +
+        "fn noop() {}\n" +
+        "fn f() { noop }\n" +
+        "fn g() { [1, 2] }\n" +
+        "fn h() { let o = Option[i64].Some(5); o }\n" +
+        "fn j() { Option[i64].None }\n" +
+        "fn k() { (1, noop) }\n" +
+        "fn m() { (noop, 1) }\n" +
+        "fn main() { f(); g(); h(); j(); k(); m() }\n"
+    )
     let ft_rc = run_grace(["check", fn_tail_path])
     let ft_out = sys.last_stderr() + sys.last_stdout()
     assert(ft_rc == 0, "fn_tail_hint failed:\n" + ft_out)
-    assert(count_substr(ft_out, "warning[unused_value]") == 2, "fn_tail_hint expected 2 warnings:\n" + ft_out)
-    assert(str.contains(ft_out, "add `-> Type`"), "fn_tail_hint expected add -> Type:\n" + ft_out)
-    assert(!str.contains(ft_out, "-> fn`") && !str.contains(ft_out, "-> struct/container`"), "fn_tail_hint invalid type suggestion:\n" + ft_out)
+    assert(count_substr(ft_out, "warning[unused_value]") == 6, "fn_tail_hint expected 6 warnings:\n" + ft_out)
+    assert(count_substr(ft_out, "add `-> Type`") == 6, "fn_tail_hint expected 6 add -> Type:\n" + ft_out)
+    assert(!str.contains(ft_out, "unused expression value of type"), "fn_tail_hint should use clean message without raw type:\n" + ft_out)
+    assert(!str.contains(ft_out, "__mono_") && !str.contains(ft_out, "-> fn`") &&
+        !str.contains(ft_out, "-> struct/container`") && !str.contains(ft_out, "-> (i64, fn)") &&
+        !str.contains(ft_out, "-> (fn, i64)"), "fn_tail_hint invalid type suggestion:\n" + ft_out)
 
     // 4. Semicolon-terminated, mid-block, if, match (non-block & block arm without double warn), loops, with, closure `-> ()`
     expect_unused_warn(d, "semi_expr",
@@ -766,6 +789,18 @@ test "warning[unused_value]: grace lint warning count and repeated check/build c
     assert(lrc == 0, "lint expected exit 0:\n" + lout)
     assert(count_substr(lout, "warning[unused_value]") == 1, "lint expected 1 warning[unused_value]:\n" + lout)
     assert(str.contains(lout, "(0 errors, 1 warnings)"), "lint expected `(0 errors, 1 warnings)` in:\n" + lout)
+
+    // grace lint on a generic empty function called 3 times must report 1 deduplicated warning (not 3)
+    let gen_empty = fs.path_join(d, "generic_empty.grace")
+    assert fs.write_text(gen_empty,
+        "fn empty[T](x: T) {}\n" +
+        "fn main() { empty(1); empty(\"a\"); empty(true) }\n"
+    )
+    let glrc = run_grace(["lint", gen_empty])
+    let glout = sys.last_stderr() + sys.last_stdout()
+    assert(glrc == 0, "lint generic empty expected exit 0:\n" + glout)
+    assert(count_substr(glout, "warning[empty_fn_body]") == 1, "lint generic empty expected 1 warning[empty_fn_body]:\n" + glout)
+    assert(str.contains(glout, "(0 errors, 1 warnings)"), "lint generic empty expected `(0 errors, 1 warnings)` in:\n" + glout)
 
     // Repeated `grace check` must re-emit the warning (never hidden by check cache)
     let c1 = run_grace(["check", p])
