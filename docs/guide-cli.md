@@ -30,7 +30,7 @@ fn main() -> i64 {
         return 0
     }
     if cmd.wants_version() {
-        println("ggrep 0.2.6")
+        println(cmd.version_text())
         return 0
     }
     if cmd.pos_count() < 1 {
@@ -79,6 +79,10 @@ fn main() -> i64 {
     0
 }
 ```
+
+Use `cmd.name()`, `cmd.version()`, and `cmd.description()` to read the values
+passed to `Cli.new`. The first line of `cmd.help_text()` is available as
+`cmd.version_text()` without the trailing newline.
 
 Build and run it right away:
 

@@ -401,6 +401,27 @@ test "web_pure: document, island_tag, and islands_runtime_js exact parity" {
 // 4. `PureCli` Argument Parser Tests + Differential Verification vs Legacy `Cli`
 // ===========================================================================
 
+test "Cli and PureCli expose constructor metadata and the help header" {
+    var cmd = Cli.new("gg", "0.1.0", "Recursive regex file search")
+    var pure = PureCli.new("gg", "0.1.0", "Recursive regex file search")
+    assert str.eq(cmd.name(), "gg")
+    assert str.eq(cmd.version(), "0.1.0")
+    assert str.eq(cmd.description(), "Recursive regex file search")
+    assert str.eq(cmd.version_text(), "gg 0.1.0")
+    var args = StrVec.new()
+    args.push("--version")
+    assert cmd.parse_args(args) && pure.parse_args(args)
+    assert str.eq(pure.name(), cmd.name())
+    assert str.eq(pure.version(), cmd.version())
+    assert str.eq(pure.description(), cmd.description())
+    assert str.eq(pure.version_text(), cmd.version_text())
+    assert str.starts_with(cmd.help_text(), cmd.version_text() + "\n")
+    assert str.starts_with(pure.help_text(), pure.version_text() + "\n")
+    let empty = Cli.new("tool", "dev", "")
+    assert str.eq(empty.description(), "")
+    assert str.eq(empty.version_text(), "tool dev")
+}
+
 test "PureCli: flags, options, clusters, --, positionals, subcommand, help_text parity" {
     var cmd = PureCli.new("demo", "0.2.2", "Demo CLI utility")
     cmd.flag("verbose", "v", "Enable verbose logs")

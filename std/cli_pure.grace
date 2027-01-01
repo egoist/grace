@@ -281,6 +281,12 @@ fn cli_reset_parsed(mut c: PureCli) {
     }
 }
 
+fn cli_append_version(c: PureCli, mut sb: StringBuilder) {
+    sb.push_bytes_slice(c.slab, cli_off(c.app_name), cli_len(c.app_name))
+    sb.push_byte(32)
+    sb.push_bytes_slice(c.slab, cli_off(c.app_ver), cli_len(c.app_ver))
+}
+
 impl PureCli {
     /// Creates a new CLI parser with application `name`, `version`, and `desc`.
     pub fn new(name: str, version: str, desc: str) -> PureCli {
@@ -330,6 +336,28 @@ impl PureCli {
         __rt.vec_free(self.vl_next)
         __rt.vec_free(self.pos_str)
         __rt.vec_free(self.error_str)
+    }
+
+    /// Returns the application name.
+    pub fn name(self) -> str {
+        cli_slab_str(self.slab, self.app_name)
+    }
+
+    /// Returns the version string.
+    pub fn version(self) -> str {
+        cli_slab_str(self.slab, self.app_ver)
+    }
+
+    /// Returns the application description.
+    pub fn description(self) -> str {
+        cli_slab_str(self.slab, self.app_desc)
+    }
+
+    /// Returns the application name and version separated by a space, without a trailing newline.
+    pub fn version_text(self) -> str {
+        var sb = StringBuilder.with_capacity(cli_len(self.app_name) + cli_len(self.app_ver) + 1)
+        cli_append_version(self, mut sb)
+        sb.finish()
     }
 
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
@@ -596,9 +624,7 @@ impl PureCli {
     /// Renders formatted usage & option help text.
     pub fn help_text(self) -> str {
         var sb = StringBuilder.with_capacity(512)
-        sb.push_bytes_slice(self.slab, cli_off(self.app_name), cli_len(self.app_name))
-        sb.push_byte(32)
-        sb.push_bytes_slice(self.slab, cli_off(self.app_ver), cli_len(self.app_ver))
+        cli_append_version(self, mut sb)
         sb.push_byte(10)
         if cli_len(self.app_desc) > 0 {
             sb.push_bytes_slice(self.slab, cli_off(self.app_desc), cli_len(self.app_desc))

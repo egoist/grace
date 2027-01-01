@@ -9,6 +9,14 @@ pub struct Cli
 impl Cli {
     /// Creates a new CLI parser with application `name`, `version`, and `description`.
     pub fn new(name: str, version: str, desc: str) -> Cli
+    /// Returns the application name.
+    pub fn name(self) -> str
+    /// Returns the version string.
+    pub fn version(self) -> str
+    /// Returns the application description.
+    pub fn description(self) -> str
+    /// Returns the application name and version separated by a space, without a trailing newline.
+    pub fn version_text(self) -> str
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
     pub fn flag(mut self, long_name: str, short_name: str, help: str)
     /// Registers a value-taking option (`--long_name <val>`) with `default_val`.

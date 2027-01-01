@@ -29,7 +29,7 @@ fn main() -> i64 {
         return 0
     }
     if cmd.wants_version() {
-        println("ggrep 0.2.2")
+        println(cmd.version_text())
         return 0
     }
     if cmd.pos_count() < 1 {
