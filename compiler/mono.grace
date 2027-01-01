@@ -2351,6 +2351,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
         return g_m_ty_unit
     }
     if k == NK_IF {
+        if g_n_i2[e] < 0 { return g_m_ty_unit }
         let tt = mono_infer_expr_ty(g_n_i1[e], cur_mod)
         if tt >= 0 { return tt }
         return mono_infer_expr_ty(g_n_i2[e], cur_mod)
@@ -2431,21 +2432,22 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
         if cal >= 0 && g_n_kind[cal] == NK_PATH {
             let csym: i64 = g_n_sym0[cal]
             if csym == SYM_SIZEOF || csym == SYM_ALIGNOF { return g_m_ty_i64 }
+            if csym == SYM_PRINTLN || csym == SYM_PRINT || csym == SYM_EPRINTLN || csym == SYM_EPRINT { return g_m_ty_unit }
             let lty = mono_loc_find(csym)
             if lty >= 0 {
-                if g_n_kind[lty] == NK_TY_FN { return g_n_i0[lty] }
+                if g_n_kind[lty] == NK_TY_FN { return if g_n_i0[lty] >= 0 { g_n_i0[lty] } else { g_m_ty_unit } }
                 return -1
             }
             let fn_by = g_m_fn_by_sym.get_or(csym, -1)
-            if fn_by >= 0 { return g_n_i1[fn_by] }
+            if fn_by >= 0 { return if g_n_i1[fn_by] >= 0 { g_n_i1[fn_by] } else { g_m_ty_unit } }
             let nid = mod_resolve_local_sym(cur_mod, csym)
-            if nid >= 0 && g_n_kind[nid] == NK_FN { return g_n_i1[nid] }
+            if nid >= 0 && g_n_kind[nid] == NK_FN { return if g_n_i1[nid] >= 0 { g_n_i1[nid] } else { g_m_ty_unit } }
             let ven = mod_resolve_variant_sym(cur_mod, csym)
             if ven >= 0 { return mono_make_ty_path(g_n_sym0[ven], g_n_start[e], g_n_end[e]) }
             return -1
         }
         let cty = mono_infer_expr_ty(cal, cur_mod)
-        if cty >= 0 && g_n_kind[cty] == NK_TY_FN { return g_n_i0[cty] }
+        if cty >= 0 && g_n_kind[cty] == NK_TY_FN { return if g_n_i0[cty] >= 0 { g_n_i0[cty] } else { g_m_ty_unit } }
         return -1
     }
 
@@ -2494,7 +2496,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
                 let tmod = mod_resolve_alias_sym(cur_mod, rsym)
                 if tmod >= 0 {
                     let nid = mod_resolve_member_sym(tmod, msym)
-                    if nid >= 0 && g_n_kind[nid] == NK_FN { return g_n_i1[nid] }
+                    if nid >= 0 && g_n_kind[nid] == NK_FN { return if g_n_i1[nid] >= 0 { g_n_i1[nid] } else { g_m_ty_unit } }
                     return -1
                 }
                 let en_by = g_m_enum_by_sym.get_or(rsym, -1)
@@ -2505,7 +2507,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
                 }
                 // Static method on concrete struct `S.new(...)`
                 let smf = g_m_conc_impl_mth.get_or(mono_key(rsym, msym), -1)
-                if smf >= 0 { return g_n_i1[smf] }
+                if smf >= 0 { return if g_n_i1[smf] >= 0 { g_n_i1[smf] } else { g_m_ty_unit } }
             }
         }
         let rty = mono_infer_expr_ty(r, cur_mod)
@@ -2516,13 +2518,17 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
                 let rs: i64 = g_n_sym1[rt]
                 let mf = g_m_conc_impl_mth.get_or(mono_key(rs, msym), -1)
                 if msym == SYM_CLONE && ast_clen(e) == 0 && mf >= 0 && g_n_i2[mf] < 0 { return rt }
-                if mf >= 0 { return g_n_i1[mf] }
+                if mf >= 0 { return if g_n_i1[mf] >= 0 { g_n_i1[mf] } else { g_m_ty_unit } }
                 if rs == SYM_VEC && (msym == SYM_POP || msym == SYM_REMOVE || msym == SYM_SWAP_REMOVE) && ast_clen(rt) > 0 { return ast_child(rt, 0) }
+                if rs == SYM_VEC && (msym == SYM_PUSH || msym == SYM_CLEAR || msym == SYM_SET_LEN || msym == SYM_TRUNCATE) { return g_m_ty_unit }
                 if rs == SYM_STRVEC && (msym == SYM_GET || msym == SYM_POP) { return g_m_ty_str }
+                if rs == SYM_STRVEC && (msym == SYM_PUSH || msym == SYM_CLEAR) { return g_m_ty_unit }
+                if rs == SYM_BYTES && (msym == SYM_PUSH || msym == SYM_CLEAR || msym == SYM_TRUNCATE) { return g_m_ty_unit }
+                if rs == SYM_SB && msym == SYM_CLEAR { return g_m_ty_unit }
             }
             let cm = mono_mangle_ty(rty, cur_mod)
             let nsf = g_m_ns_mth_node.get_or(str.concat(cm, str.concat(".", sym_str(msym))), -1)
-            if nsf >= 0 { return g_n_i1[nsf] }
+            if nsf >= 0 { return if g_n_i1[nsf] >= 0 { g_n_i1[nsf] } else { g_m_ty_unit } }
             if msym == SYM_CLONE && ast_clen(e) == 0 { return rt }
         }
         // Standard method return hints

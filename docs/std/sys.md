@@ -329,7 +329,7 @@ Reads up to `n` raw bytes from stdin as a string.
 ### `exit` · [L164](https://github.com/egoist/grace/blob/master/std/sys.grace#L164)
 
 ```grace
-pub fn exit(code: i64)
+pub fn exit(code: i64) -> !
 ```
 
 Terminates the process immediately with exit status `code`.

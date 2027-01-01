@@ -106,6 +106,7 @@ fn gmeta_stub_ty_node(ty_tag: i64) -> i64 {
     if ty_tag == 5 { return ast_new(NK_TY_FN, 0, 0, -1, 0, 0, 0, "", "") }
     if ty_tag == 6 { return ast_new(NK_TY_PATH, 0, 0, 0, 0, 0, 0, "__named", "__named") }
     if ty_tag == 7 { return ast_new(NK_TY_PATH, 0, 0, 0, 0, 0, 0, "u8x32", "u8x32") }
+    if ty_tag == 8 { return ast_new(NK_TY_UNIT, 0, 0, 0, 0, 0, 0, "", "") }
     -1
 }
 

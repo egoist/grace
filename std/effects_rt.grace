@@ -214,7 +214,7 @@ pub fn eff_rt_memfs_get() -> i64 {
 }
 
 /// Traps cleanly when an effect operation is invoked with no installed handler.
-pub fn eff_rt_unhandled(op_name: str) {
+pub fn eff_rt_unhandled(op_name: str) -> ! {
     let _ = op_name
     assert(false, "unhandled algebraic effect operation")
 }

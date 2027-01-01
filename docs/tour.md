@@ -54,8 +54,9 @@ fn main() -> i64 {
 
 ## 2. Functions, Closures, Tuples & `become` Tail Calls
 
-Functions declare explicit parameter and return types. Single-expression functions can use `= expr`, and the final expression of any block is its return value.
+Named functions declare explicit parameter and return types. Omitting `-> Type` on a named `fn` defaults to the unit type `()` — Grace never infers a named function's return type from its body (closures still infer their return type when omitted). Returning a non-unit value via `return expr` or `fn f() = expr` without a matching `-> Type` is a compile error (`error[type_mismatch]`). Single-expression functions can use `= expr`, the final expression of a value-returning block is its return value, and block-bodied unit functions discard a trailing non-`must` expression statement (so optional semicolons work naturally).
 
+- `fn main()` returns `()` and always exits with status `0`; declare `fn main() -> i64` to return an explicit process exit code.
 - `must fn` makes ignoring the return value a compile error (`error[unused_must]`).
 - `become fn(...)` emits an explicit tail call in Grace’s intermediate representation (MIR). The native backend can reuse the stack frame for self-recursion and compatible calls. See [Tail Calls, Traits & FFI](./systems.html).
 - Tuples `(T1, T2, ...)` destructure with `let (a, b) = ...` or index with `.0`, `.1`. Nested tuples chain: `t.0.1`.

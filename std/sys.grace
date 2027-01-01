@@ -161,7 +161,7 @@ pub fn read_stdin_bytes(n: i64) -> str {
 }
 
 /// Terminates the process immediately with exit status `code`.
-pub fn exit(code: i64) {
+pub fn exit(code: i64) -> ! {
     __rt.sys_exit(code)
 }
 

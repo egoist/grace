@@ -581,7 +581,7 @@ fn table_find_ht(doc: TomlDoc, parent: i64, koff: i64, klen: i64, k_arena: i64) 
     let ndata = __mem.load_i64(__mem.ptr_of(doc.nodes), 0)
     let kp = if hint.likely(k_arena == 0) { sp } else { __mem.load_i64(__mem.ptr_of(doc.arena), 0) }
     var pos = hash_bytes_ptr(parent, kp, koff, klen) & mask
-    while true {
+    loop {
         let ent = __mem.load_i64(hdata, pos << 3)
         if ent == 0 { return 0 }
         if bits.lshr(ent, 32) == parent {
@@ -607,7 +607,7 @@ fn table_find_ht_slot(doc: TomlDoc, parent: i64, koff: i64, klen: i64) -> i64 {
     let mask = __mem.load_i64(ht_hdr, 8) - 2
     let ndata = __mem.load_i64(__mem.ptr_of(doc.nodes), 0)
     var pos = hash_bytes_ptr(parent, sp, koff, klen) & mask
-    while true {
+    loop {
         let ent = __mem.load_i64(hdata, pos << 3)
         if ent == 0 { return 0 - pos - 1 }
         if bits.lshr(ent, 32) == parent {
@@ -1227,7 +1227,7 @@ fn parse_string(sp: i64, start: i64, end: i64, mut out_val: i64) -> i64 {
     }
     p += 1
     let st = p
-    while true {
+    loop {
         p = scan_sq(sp, p, end)
         if p >= end { return -1 }
         let ch = __mem.load_u8(sp, p)
