@@ -36,7 +36,7 @@ def peer(p,me,stop,out):
             else:
                 for i,v,m,t in c.execute("select id,ver,n,body from t order by random() limit 20").fetchall():
                     if t!=body(i,v,m): out.append(("peer mismatch",i))
-            if rnd.random()<.05: c.close(); time.sleep(.02); c=sqlite3.connect(p,timeout=20,isolation_level=None)
+            if rnd.random()<.4: c.close(); c=sqlite3.connect(p,timeout=20,isolation_level=None)
             n+=1
         except sqlite3.OperationalError as e:
             if "locked" not in str(e) and "no such table" not in str(e): out.append(str(e))
@@ -71,6 +71,7 @@ for R in map(str,range(seed,seed+rounds)):
     go("solo-checkpoint"+R,[["1","700","solo",R,"WAL","40"]],0)
     go("three"+R,[[str(i),"250","many",R,"WAL","60"] for i in (1,2,3)],0)
     go("with-sqlite"+R,[[str(i),"250","many",R,"WAL","60"] for i in (1,2)],1)
+    for k in range(3): go(f"peer{R}-{k}",[[str(i),"120","many",R+str(k),"WAL","60"] for i in (1,2)],1)
     for k in range(4): kill(f"kill{R}-{k}")
 shutil.rmtree(d,ignore_errors=True)
 print("failed" if bad else "all passed",bad)

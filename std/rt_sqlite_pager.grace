@@ -449,7 +449,14 @@ fn page_fetch(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Byte
         map.log = sql_open(path + "-wal", 0)
         if map.log < 0 { return IOERR }
     }
-    if page_read(mut map, mut image, pg) { 0 } else { IOERR }
+    if !page_read(mut map, mut image, pg) { return IOERR }
+    if index_appeared(path, map) {
+        map.loaded[pg] = 0
+        map.count -= 1
+        pages_end(mut map)
+        return BUSY
+    }
+    0
 }
 
 // Bring page `pg`, counted from 0, into `image`. Returns 0, or an error code;
@@ -460,6 +467,15 @@ pub fn page_need(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: B
     map.failed = if pg < 0 || pg >= map.loaded.len() { CORRUPT } else if map.loaded[pg] != 0 { 0 }
         else { page_fetch(path, ms, mut map, mut image, mark, pg) }
     map.failed
+}
+
+// Keep the snapshot locked until `pages_end`, so that nobody can replace it meanwhile.
+pub fn pages_hold(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool {
+    if map.size == 0 || map.fd >= 0 { return true }
+    if open_locked(path, mut map) != 0 { return false }
+    if unchanged(path, image, mark, map) { return true }
+    pages_end(mut map)
+    false
 }
 
 pub fn pages_all(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 {
@@ -847,6 +863,11 @@ fn unchanged(path: str, previous: Bytes, mark: Bytes, map: PageMap) -> bool {
     sql_size(map.fd) == previous.len() && header.len() == 100 && header.slice_eq(0, 100, previous, 0)
 }
 
+// SQLite came after `open_locked` looked for its WAL-index. Our locks do not stop it, so
+// the log may have grown, or a checkpoint may have run, while we read. It cannot remove
+// the index again before we close the file.
+fn index_appeared(path: str, map: PageMap) -> bool { map.index < 0 && has_file(path, "-shm") }
+
 fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 {
     let hot = has_file(path, "-journal")
     if !__rt.fs_exists(path) {
@@ -873,11 +894,13 @@ fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut m
     mark.clear()
     if map.want {
         let rc = sparse_snapshot(path, mut image, mut mark, mut map)
+        if index_appeared(path, map) { pages_whole(mut map); mark.clear(); return BUSY }
         if rc == 0 { keep = true; return 0 }
         mark.clear()
         if rc != -98 { return rc }
     }
     let result = snapshot_into(map.fd, path, false, mut image)
+    if index_appeared(path, map) { image.clear(); return BUSY }
     if result.rc != 0 { image.clear(); return result.rc }
     if map.index >= 0 {
         if map.header.len() == SHM_MARK && map.header.read_u32_le(16) == result.committed { mark.push_bytes(map.header) }

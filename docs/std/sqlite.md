@@ -182,9 +182,12 @@ pub struct Sqlite {
     big_loaded: Vec[i64],
     big_min: i64,
     flushing: bool,
+    loading: bool,
     big_pinned: bool, // a read transaction needs the values it started with
     big_floor: i64,   // bytes that the last db_big_evict had to keep
     cold_failed: i64, // why a value could not be read, or 0
+    load_busy: i64,
+    cold_unread: Vec[i64], // the values with zeros in place of their text because of that
 
     // Transaction and savepoint undo log
     pub tx_depth: i64,
@@ -206,7 +209,7 @@ pub struct Sqlite {
 
 In-memory database with optional SQLite file storage.
 
-### `SqliteStmt` · [L21615](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21615)
+### `SqliteStmt` · [L21660](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21660)
 
 ```grace
 pub struct SqliteStmt {
@@ -377,7 +380,7 @@ pub const SQLITE_MAX_LENGTH: i64 = 1_000_000_000
 
 ## Functions
 
-### `open_memory` · [L22793](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22793)
+### `open_memory` · [L22838](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22838)
 
 ```grace
 pub fn open_memory() -> Sqlite
@@ -385,7 +388,7 @@ pub fn open_memory() -> Sqlite
 
 Opens an in-memory SQLite database (`:memory:`).
 
-### `open` · [L22796](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22796)
+### `open` · [L22841](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22841)
 
 ```grace
 pub fn open(path: str) -> Sqlite with fs.Read + fs.Write
@@ -395,7 +398,7 @@ pub fn open(path: str) -> Sqlite with fs.Read + fs.Write
 
 Opens (or creates) a SQLite 3 database file at `path`.
 
-### `open_fast` · [L22799](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22799)
+### `open_fast` · [L22844](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22844)
 
 ```grace
 pub fn open_fast(path: str) -> Sqlite with fs.Read + fs.Write
@@ -405,7 +408,7 @@ pub fn open_fast(path: str) -> Sqlite with fs.Read + fs.Write
 
 Opens (or creates) a performance-tuned SQLite 3 database file at `path`.
 
-### `open_readonly` · [L22802](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22802)
+### `open_readonly` · [L22847](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22847)
 
 ```grace
 pub fn open_readonly(path: str) -> Sqlite with fs.Read
@@ -415,7 +418,7 @@ pub fn open_readonly(path: str) -> Sqlite with fs.Read
 
 Opens an existing SQLite 3 database file in read-only mode.
 
-### `open_snapshot` · [L22805](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22805)
+### `open_snapshot` · [L22850](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22850)
 
 ```grace
 pub fn open_snapshot(path: str) -> Sqlite with fs.Read
@@ -425,7 +428,7 @@ pub fn open_snapshot(path: str) -> Sqlite with fs.Read
 
 Opens an immutable point-in-time read-only snapshot of an existing SQLite 3 database file.
 
-### `from_bytes` · [L22808](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22808)
+### `from_bytes` · [L22853](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22853)
 
 ```grace
 pub fn from_bytes(data: Bytes) -> Sqlite
@@ -653,7 +656,7 @@ pub fn to_json(self) -> str
 Directly streams all rows into a compact RFC 8259 JSON array of objects (`[{...},...]`)
 with pre-formatted key prefixes and word-at-a-time string escaping.
 
-### `SqliteStmt.is_valid` · [L21649](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21649)
+### `SqliteStmt.is_valid` · [L21694](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21694)
 
 ```grace
 pub fn is_valid(self) -> bool
@@ -661,7 +664,7 @@ pub fn is_valid(self) -> bool
 
 Returns `true` if the statement compiled without syntax errors.
 
-### `SqliteStmt.ok` · [L21653](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21653)
+### `SqliteStmt.ok` · [L21698](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21698)
 
 ```grace
 pub fn ok(self) -> bool
@@ -669,7 +672,7 @@ pub fn ok(self) -> bool
 
 Returns `true` if the statement and last execution succeeded.
 
-### `SqliteStmt.last_error` · [L21656](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21656)
+### `SqliteStmt.last_error` · [L21701](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21701)
 
 ```grace
 pub fn last_error(self) -> ref str of(self)
@@ -677,7 +680,7 @@ pub fn last_error(self) -> ref str of(self)
 
 Returns the last error message (from parse or execution).
 
-### `SqliteStmt.param_count` · [L21665](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21665)
+### `SqliteStmt.param_count` · [L21710](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21710)
 
 ```grace
 pub fn param_count(self) -> i64
@@ -685,7 +688,7 @@ pub fn param_count(self) -> i64
 
 Returns the number of bind parameters in this statement.
 
-### `SqliteStmt.col_count` · [L21668](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21668)
+### `SqliteStmt.col_count` · [L21713](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21713)
 
 ```grace
 pub fn col_count(self) -> i64
@@ -693,7 +696,7 @@ pub fn col_count(self) -> i64
 
 Returns the output width, including wildcard and compound projections.
 
-### `SqliteStmt.col_name` · [L21686](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21686)
+### `SqliteStmt.col_name` · [L21731](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21731)
 
 ```grace
 pub fn col_name(self, idx: i64) -> str
@@ -701,7 +704,7 @@ pub fn col_name(self, idx: i64) -> str
 
 Returns the name of output column `idx`.
 
-### `SqliteStmt.reset` · [L21716](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21716)
+### `SqliteStmt.reset` · [L21761](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21761)
 
 ```grace
 pub fn reset(mut self) -> ref mut SqliteStmt of(self)
@@ -710,7 +713,7 @@ pub fn reset(mut self) -> ref mut SqliteStmt of(self)
 Resets the cursor and all parameters to NULL, retaining buffer capacity.
 The next positional argument fills parameter 1.
 
-### `SqliteStmt.clear_bindings` · [L21738](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21738)
+### `SqliteStmt.clear_bindings` · [L21783](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21783)
 
 ```grace
 pub fn clear_bindings(mut self) -> ref mut SqliteStmt of(self)
@@ -718,7 +721,7 @@ pub fn clear_bindings(mut self) -> ref mut SqliteStmt of(self)
 
 Clears the bindings and cursor, retaining parameter buffers for reuse.
 
-### `SqliteStmt.bind_i64` · [L21787](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21787)
+### `SqliteStmt.bind_i64` · [L21832](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21832)
 
 ```grace
 pub fn bind_i64(mut self, idx: i64, v: i64) -> ref mut SqliteStmt of(self)
@@ -726,7 +729,7 @@ pub fn bind_i64(mut self, idx: i64, v: i64) -> ref mut SqliteStmt of(self)
 
 Binds an `i64` to 1-based parameter `idx`. Returns `self` for fluent chaining.
 
-### `SqliteStmt.bind_f64` · [L21793](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21793)
+### `SqliteStmt.bind_f64` · [L21838](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21838)
 
 ```grace
 pub fn bind_f64(mut self, idx: i64, v: f64) -> ref mut SqliteStmt of(self)
@@ -734,7 +737,7 @@ pub fn bind_f64(mut self, idx: i64, v: f64) -> ref mut SqliteStmt of(self)
 
 Binds an `f64` to 1-based parameter `idx`. Returns `self`.
 
-### `SqliteStmt.bind_bool` · [L21799](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21799)
+### `SqliteStmt.bind_bool` · [L21844](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21844)
 
 ```grace
 pub fn bind_bool(mut self, idx: i64, v: bool) -> ref mut SqliteStmt of(self)
@@ -742,7 +745,7 @@ pub fn bind_bool(mut self, idx: i64, v: bool) -> ref mut SqliteStmt of(self)
 
 Binds a `bool` (`1` / `0`) to 1-based parameter `idx`. Returns `self`.
 
-### `SqliteStmt.bind_str` · [L21806](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21806)
+### `SqliteStmt.bind_str` · [L21851](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21851)
 
 ```grace
 pub fn bind_str(mut self, idx: i64, s: str) -> ref mut SqliteStmt of(self)
@@ -751,7 +754,7 @@ pub fn bind_str(mut self, idx: i64, s: str) -> ref mut SqliteStmt of(self)
 Copies text into the statement buffer. An oversized binding fails
 execution with SQLITE_TOOBIG until reset() or clear_bindings().
 
-### `SqliteStmt.bind_bytes` · [L21817](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21817)
+### `SqliteStmt.bind_bytes` · [L21862](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21862)
 
 ```grace
 pub fn bind_bytes(mut self, idx: i64, b: Bytes) -> ref mut SqliteStmt of(self)
@@ -759,7 +762,7 @@ pub fn bind_bytes(mut self, idx: i64, b: Bytes) -> ref mut SqliteStmt of(self)
 
 Binds raw `Bytes` as a BLOB to 1-based parameter `idx`. Returns `self`.
 
-### `SqliteStmt.bind_null` · [L21826](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21826)
+### `SqliteStmt.bind_null` · [L21871](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21871)
 
 ```grace
 pub fn bind_null(mut self, idx: i64) -> ref mut SqliteStmt of(self)
@@ -767,7 +770,7 @@ pub fn bind_null(mut self, idx: i64) -> ref mut SqliteStmt of(self)
 
 Binds `NULL` to 1-based parameter `idx`. Returns `self`.
 
-### `SqliteStmt.arg_i64` · [L21834](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21834)
+### `SqliteStmt.arg_i64` · [L21879](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21879)
 
 ```grace
 pub fn arg_i64(mut self, v: i64) -> ref mut SqliteStmt of(self)
@@ -775,7 +778,7 @@ pub fn arg_i64(mut self, v: i64) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter (`1, 2, 3, ...`) as `i64`. Returns `self`.
 
-### `SqliteStmt.arg_f64` · [L21841](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21841)
+### `SqliteStmt.arg_f64` · [L21886](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21886)
 
 ```grace
 pub fn arg_f64(mut self, v: f64) -> ref mut SqliteStmt of(self)
@@ -783,7 +786,7 @@ pub fn arg_f64(mut self, v: f64) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter as `f64`. Returns `self`.
 
-### `SqliteStmt.arg_bool` · [L21848](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21848)
+### `SqliteStmt.arg_bool` · [L21893](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21893)
 
 ```grace
 pub fn arg_bool(mut self, v: bool) -> ref mut SqliteStmt of(self)
@@ -791,7 +794,7 @@ pub fn arg_bool(mut self, v: bool) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter as `bool`. Returns `self`.
 
-### `SqliteStmt.arg_str` · [L21855](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21855)
+### `SqliteStmt.arg_str` · [L21900](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21900)
 
 ```grace
 pub fn arg_str(mut self, s: str) -> ref mut SqliteStmt of(self)
@@ -799,7 +802,7 @@ pub fn arg_str(mut self, s: str) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter as UTF-8 `str`. Returns `self`.
 
-### `SqliteStmt.arg_bytes` · [L21862](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21862)
+### `SqliteStmt.arg_bytes` · [L21907](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21907)
 
 ```grace
 pub fn arg_bytes(mut self, b: Bytes) -> ref mut SqliteStmt of(self)
@@ -807,7 +810,7 @@ pub fn arg_bytes(mut self, b: Bytes) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter as `Bytes` BLOB. Returns `self`.
 
-### `SqliteStmt.arg_null` · [L21869](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21869)
+### `SqliteStmt.arg_null` · [L21914](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21914)
 
 ```grace
 pub fn arg_null(mut self) -> ref mut SqliteStmt of(self)
@@ -815,7 +818,7 @@ pub fn arg_null(mut self) -> ref mut SqliteStmt of(self)
 
 Binds the next positional parameter as `NULL`. Returns `self`.
 
-### `SqliteStmt.parameter_index` · [L21875](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21875)
+### `SqliteStmt.parameter_index` · [L21920](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21920)
 
 ```grace
 pub fn parameter_index(self, name: str) -> i64
@@ -823,7 +826,7 @@ pub fn parameter_index(self, name: str) -> i64
 
 Returns the one-based slot or zero if the name is missing or ambiguous.
 
-### `SqliteStmt.bind_named_i64` · [L21880](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21880)
+### `SqliteStmt.bind_named_i64` · [L21925](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21925)
 
 ```grace
 pub fn bind_named_i64(mut self, name: str, v: i64) -> ref mut SqliteStmt of(self)
@@ -831,7 +834,7 @@ pub fn bind_named_i64(mut self, name: str, v: i64) -> ref mut SqliteStmt of(self
 
 Binds named parameter (`":name"`, `"$name"`, `"@name"`, or `"name"`) as `i64`.
 
-### `SqliteStmt.bind_named_f64` · [L21885](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21885)
+### `SqliteStmt.bind_named_f64` · [L21930](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21930)
 
 ```grace
 pub fn bind_named_f64(mut self, name: str, v: f64) -> ref mut SqliteStmt of(self)
@@ -839,7 +842,7 @@ pub fn bind_named_f64(mut self, name: str, v: f64) -> ref mut SqliteStmt of(self
 
 Binds named parameter as `f64`.
 
-### `SqliteStmt.bind_named_bool` · [L21890](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21890)
+### `SqliteStmt.bind_named_bool` · [L21935](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21935)
 
 ```grace
 pub fn bind_named_bool(mut self, name: str, v: bool) -> ref mut SqliteStmt of(self)
@@ -847,7 +850,7 @@ pub fn bind_named_bool(mut self, name: str, v: bool) -> ref mut SqliteStmt of(se
 
 Binds named parameter as `bool`.
 
-### `SqliteStmt.bind_named_str` · [L21895](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21895)
+### `SqliteStmt.bind_named_str` · [L21940](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21940)
 
 ```grace
 pub fn bind_named_str(mut self, name: str, s: str) -> ref mut SqliteStmt of(self)
@@ -855,7 +858,7 @@ pub fn bind_named_str(mut self, name: str, s: str) -> ref mut SqliteStmt of(self
 
 Binds named parameter as `str`.
 
-### `SqliteStmt.bind_named_bytes` · [L21900](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21900)
+### `SqliteStmt.bind_named_bytes` · [L21945](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21945)
 
 ```grace
 pub fn bind_named_bytes(mut self, name: str, b: Bytes) -> ref mut SqliteStmt of(self)
@@ -863,7 +866,7 @@ pub fn bind_named_bytes(mut self, name: str, b: Bytes) -> ref mut SqliteStmt of(
 
 Binds named parameter as `Bytes`.
 
-### `SqliteStmt.bind_named_null` · [L21905](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21905)
+### `SqliteStmt.bind_named_null` · [L21950](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21950)
 
 ```grace
 pub fn bind_named_null(mut self, name: str) -> ref mut SqliteStmt of(self)
@@ -871,7 +874,7 @@ pub fn bind_named_null(mut self, name: str) -> ref mut SqliteStmt of(self)
 
 Binds named parameter as `NULL`.
 
-### `SqliteStmt.exec` · [L21911](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21911)
+### `SqliteStmt.exec` · [L21956](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21956)
 
 ```grace
 pub fn exec(mut self) -> i64
@@ -879,7 +882,7 @@ pub fn exec(mut self) -> i64
 
 Executes a non-query statement (INSERT/UPDATE/DELETE/DDL) and returns affected rows (or `-1` on error).
 
-### `SqliteStmt.run` · [L21939](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21939)
+### `SqliteStmt.run` · [L21984](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21984)
 
 ```grace
 pub fn run(mut self) -> bool
@@ -887,7 +890,7 @@ pub fn run(mut self) -> bool
 
 Executes the statement and returns `true` iff it succeeded.
 
-### `SqliteStmt.step` · [L21943](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21943)
+### `SqliteStmt.step` · [L21988](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L21988)
 
 ```grace
 pub fn step(mut self) -> bool
@@ -895,7 +898,7 @@ pub fn step(mut self) -> bool
 
 Advances the zero-allocation streaming cursor to the next row. Returns `true` if a row is ready.
 
-### `SqliteStmt.col_i64` · [L22042](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22042)
+### `SqliteStmt.col_i64` · [L22087](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22087)
 
 ```grace
 pub fn col_i64(self, col: i64) -> i64
@@ -903,7 +906,7 @@ pub fn col_i64(self, col: i64) -> i64
 
 Reads current row's column `col` as `i64` (zero-allocation direct PAX load!).
 
-### `SqliteStmt.col_f64` · [L22061](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22061)
+### `SqliteStmt.col_f64` · [L22106](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22106)
 
 ```grace
 pub fn col_f64(self, col: i64) -> f64
@@ -911,7 +914,7 @@ pub fn col_f64(self, col: i64) -> f64
 
 Reads current row's column `col` as `f64` (zero-allocation direct PAX load!).
 
-### `SqliteStmt.col_bool` · [L22079](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22079)
+### `SqliteStmt.col_bool` · [L22124](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22124)
 
 ```grace
 pub fn col_bool(self, col: i64) -> bool
@@ -919,7 +922,7 @@ pub fn col_bool(self, col: i64) -> bool
 
 Reads current row's column `col` as `bool`.
 
-### `SqliteStmt.col_str` · [L22085](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22085)
+### `SqliteStmt.col_str` · [L22130](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22130)
 
 ```grace
 pub fn col_str(self, col: i64) -> str
@@ -927,7 +930,7 @@ pub fn col_str(self, col: i64) -> str
 
 Reads current row's column `col` as UTF-8 `str`.
 
-### `SqliteStmt.col_eq_str` · [L22103](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22103)
+### `SqliteStmt.col_eq_str` · [L22148](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22148)
 
 ```grace
 pub fn col_eq_str(self, col: i64, expected: str) -> bool
@@ -935,7 +938,7 @@ pub fn col_eq_str(self, col: i64, expected: str) -> bool
 
 Zero-allocation check whether current row's text column `col` equals `expected`.
 
-### `SqliteStmt.col_into_bytes` · [L22118](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22118)
+### `SqliteStmt.col_into_bytes` · [L22163](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22163)
 
 ```grace
 pub fn col_into_bytes(self, col: i64, mut out: Bytes)
@@ -943,7 +946,7 @@ pub fn col_into_bytes(self, col: i64, mut out: Bytes)
 
 Zero-allocation copy of current row's text/blob column `col` onto `out`.
 
-### `SqliteStmt.col_bytes` · [L22141](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22141)
+### `SqliteStmt.col_bytes` · [L22186](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22186)
 
 ```grace
 pub fn col_bytes(self, col: i64) -> Bytes
@@ -951,7 +954,7 @@ pub fn col_bytes(self, col: i64) -> Bytes
 
 Reads current row's column `col` as owned `Bytes`.
 
-### `SqliteStmt.col_type` · [L22157](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22157)
+### `SqliteStmt.col_type` · [L22202](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22202)
 
 ```grace
 pub fn col_type(self, col: i64) -> i64
@@ -959,7 +962,7 @@ pub fn col_type(self, col: i64) -> i64
 
 Returns storage class (`SQLITE_NULL..SQLITE_BLOB`) of current row's column `col`.
 
-### `SqliteStmt.col_is_null` · [L22170](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22170)
+### `SqliteStmt.col_is_null` · [L22215](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22215)
 
 ```grace
 pub fn col_is_null(self, col: i64) -> bool
@@ -967,7 +970,7 @@ pub fn col_is_null(self, col: i64) -> bool
 
 Returns `true` if current row's column `col` is `NULL`.
 
-### `SqliteStmt.get_i64` · [L22178](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22178)
+### `SqliteStmt.get_i64` · [L22223](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22223)
 
 ```grace
 pub fn get_i64(self, name: str) -> i64
@@ -975,7 +978,7 @@ pub fn get_i64(self, name: str) -> i64
 
 Reads current row's named column as `i64`.
 
-### `SqliteStmt.get_f64` · [L22185](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22185)
+### `SqliteStmt.get_f64` · [L22230](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22230)
 
 ```grace
 pub fn get_f64(self, name: str) -> f64
@@ -983,7 +986,7 @@ pub fn get_f64(self, name: str) -> f64
 
 Reads current row's named column as `f64`.
 
-### `SqliteStmt.get_bool` · [L22192](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22192)
+### `SqliteStmt.get_bool` · [L22237](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22237)
 
 ```grace
 pub fn get_bool(self, name: str) -> bool
@@ -991,7 +994,7 @@ pub fn get_bool(self, name: str) -> bool
 
 Reads current row's named column as `bool`.
 
-### `SqliteStmt.get_str` · [L22199](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22199)
+### `SqliteStmt.get_str` · [L22244](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22244)
 
 ```grace
 pub fn get_str(self, name: str) -> str
@@ -999,7 +1002,7 @@ pub fn get_str(self, name: str) -> str
 
 Reads current row's named column as `str`.
 
-### `SqliteStmt.get_bytes` · [L22206](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22206)
+### `SqliteStmt.get_bytes` · [L22251](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22251)
 
 ```grace
 pub fn get_bytes(self, name: str) -> Bytes
@@ -1007,7 +1010,7 @@ pub fn get_bytes(self, name: str) -> Bytes
 
 Reads current row's named column as `Bytes`.
 
-### `SqliteStmt.get_is_null` · [L22213](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22213)
+### `SqliteStmt.get_is_null` · [L22258](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22258)
 
 ```grace
 pub fn get_is_null(self, name: str) -> bool
@@ -1015,7 +1018,7 @@ pub fn get_is_null(self, name: str) -> bool
 
 Returns `true` if current row's named column is `NULL`.
 
-### `SqliteStmt.all` · [L22220](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22220)
+### `SqliteStmt.all` · [L22265](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22265)
 
 ```grace
 pub fn all(mut self) -> SqliteRows
@@ -1023,7 +1026,7 @@ pub fn all(mut self) -> SqliteRows
 
 Executes the statement and returns all rows in a 3-allocation flat-arena `SqliteRows`.
 
-### `SqliteStmt.query` · [L22227](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22227)
+### `SqliteStmt.query` · [L22272](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22272)
 
 ```grace
 pub fn query(mut self) -> SqliteRows
@@ -1031,7 +1034,7 @@ pub fn query(mut self) -> SqliteRows
 
 Alias for `stmt.all()`.
 
-### `SqliteStmt.query_i64` · [L22231](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22231)
+### `SqliteStmt.query_i64` · [L22276](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22276)
 
 ```grace
 pub fn query_i64(mut self) -> i64
@@ -1039,7 +1042,7 @@ pub fn query_i64(mut self) -> i64
 
 Executes the statement and returns the first row's first column as `i64` (zero `SqliteRows` allocation on PK fast path!).
 
-### `SqliteStmt.query_f64` · [L22255](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22255)
+### `SqliteStmt.query_f64` · [L22300](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22300)
 
 ```grace
 pub fn query_f64(mut self) -> f64
@@ -1047,7 +1050,7 @@ pub fn query_f64(mut self) -> f64
 
 Executes the statement and returns the first row's first column as `f64`.
 
-### `SqliteStmt.query_str` · [L22262](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22262)
+### `SqliteStmt.query_str` · [L22307](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22307)
 
 ```grace
 pub fn query_str(mut self) -> str
@@ -1055,7 +1058,7 @@ pub fn query_str(mut self) -> str
 
 Executes the statement and returns the first row's first column as `str`.
 
-### `SqliteStmt.query_bool` · [L22285](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22285)
+### `SqliteStmt.query_bool` · [L22330](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22330)
 
 ```grace
 pub fn query_bool(mut self) -> bool
@@ -1063,7 +1066,7 @@ pub fn query_bool(mut self) -> bool
 
 Executes the statement and returns the first row's first column as `bool`.
 
-### `SqliteStmt.to_json` · [L22292](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22292)
+### `SqliteStmt.to_json` · [L22337](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22337)
 
 ```grace
 pub fn to_json(mut self) -> str
@@ -1071,7 +1074,7 @@ pub fn to_json(mut self) -> str
 
 Directly streams all matching rows into compact RFC 8259 JSON (`[{...},...]`).
 
-### `SqliteStmt.fetch_all_i64` · [L22303](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22303)
+### `SqliteStmt.fetch_all_i64` · [L22348](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22348)
 
 ```grace
 pub fn fetch_all_i64(mut self, col: i64) -> Vec[i64]
@@ -1079,7 +1082,7 @@ pub fn fetch_all_i64(mut self, col: i64) -> Vec[i64]
 
 Vectorized single-loop extraction of `i64` column `col` across all matching rows into `Vec[i64]`.
 
-### `SqliteStmt.fetch_all_str` · [L22340](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22340)
+### `SqliteStmt.fetch_all_str` · [L22385](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22385)
 
 ```grace
 pub fn fetch_all_str(mut self, col: i64) -> StrVec
@@ -1087,7 +1090,7 @@ pub fn fetch_all_str(mut self, col: i64) -> StrVec
 
 Vectorized single-loop extraction of `str` column `col` across all matching rows into `StrVec`.
 
-### `SqliteStmt.changes` · [L22345](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22345)
+### `SqliteStmt.changes` · [L22390](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22390)
 
 ```grace
 pub fn changes(self) -> i64
@@ -1095,7 +1098,7 @@ pub fn changes(self) -> i64
 
 Returns number of rows affected by the last DML execution.
 
-### `SqliteStmt.last_insert_rowid` · [L22348](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22348)
+### `SqliteStmt.last_insert_rowid` · [L22393](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22393)
 
 ```grace
 pub fn last_insert_rowid(self) -> i64
@@ -1103,7 +1106,7 @@ pub fn last_insert_rowid(self) -> i64
 
 Returns the rowid of the most recently inserted row.
 
-### `Sqlite.open_memory` · [L22357](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22357)
+### `Sqlite.open_memory` · [L22402](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22402)
 
 ```grace
 pub fn open_memory() -> Sqlite
@@ -1111,7 +1114,7 @@ pub fn open_memory() -> Sqlite
 
 Opens an in-memory SQLite database (zero disk I/O, zero `fs` capability needed).
 
-### `Sqlite.from_bytes` · [L22362](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22362)
+### `Sqlite.from_bytes` · [L22407](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22407)
 
 ```grace
 pub fn from_bytes(data: Bytes) -> Sqlite
@@ -1119,7 +1122,7 @@ pub fn from_bytes(data: Bytes) -> Sqlite
 
 Loads a SQLite 3 database directly from an in-memory binary `.db` `Bytes` buffer.
 
-### `Sqlite.open` · [L22369](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22369)
+### `Sqlite.open` · [L22414](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22414)
 
 ```grace
 pub fn open(path: str) -> Sqlite with fs.Read + fs.Write
@@ -1129,7 +1132,7 @@ pub fn open(path: str) -> Sqlite with fs.Read + fs.Write
 
 Opens (or creates) a SQLite 3 database file at `path` with atomic auto-flush on commit.
 
-### `Sqlite.open_fast` · [L22377](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22377)
+### `Sqlite.open_fast` · [L22422](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22422)
 
 ```grace
 pub fn open_fast(path: str) -> Sqlite with fs.Read + fs.Write
@@ -1139,7 +1142,7 @@ pub fn open_fast(path: str) -> Sqlite with fs.Read + fs.Write
 
 Opens a database with writes buffered until flush, save or close.
 
-### `Sqlite.open_readonly` · [L22383](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22383)
+### `Sqlite.open_readonly` · [L22428](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22428)
 
 ```grace
 pub fn open_readonly(path: str) -> Sqlite with fs.Read
@@ -1149,7 +1152,7 @@ pub fn open_readonly(path: str) -> Sqlite with fs.Read
 
 Opens an existing SQLite file for reading.
 
-### `Sqlite.open_snapshot` · [L22390](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22390)
+### `Sqlite.open_snapshot` · [L22435](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22435)
 
 ```grace
 pub fn open_snapshot(path: str) -> Sqlite with fs.Read
@@ -1161,7 +1164,7 @@ Opens an immutable point-in-time read-only snapshot of an existing SQLite file
 (acquires SQLite read locks once, replays any WAL, then serves all queries from
 memory without re-reading the file on disk).
 
-### `Sqlite.is_valid` · [L22396](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22396)
+### `Sqlite.is_valid` · [L22441](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22441)
 
 ```grace
 pub fn is_valid(self) -> bool
@@ -1169,7 +1172,7 @@ pub fn is_valid(self) -> bool
 
 Returns `true` if the database handle is open and valid.
 
-### `Sqlite.ok` · [L22400](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22400)
+### `Sqlite.ok` · [L22445](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22445)
 
 ```grace
 pub fn ok(self) -> bool
@@ -1177,7 +1180,7 @@ pub fn ok(self) -> bool
 
 Returns `true` if the last operation succeeded (`last_code == SQLITE_OK`).
 
-### `Sqlite.last_error` · [L22403](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22403)
+### `Sqlite.last_error` · [L22448](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22448)
 
 ```grace
 pub fn last_error(self) -> ref str of(self)
@@ -1185,7 +1188,7 @@ pub fn last_error(self) -> ref str of(self)
 
 Returns the last error message (or `""` if ok).
 
-### `Sqlite.last_code` · [L22407](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22407)
+### `Sqlite.last_code` · [L22452](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22452)
 
 ```grace
 pub fn last_code(self) -> i64
@@ -1193,7 +1196,7 @@ pub fn last_code(self) -> i64
 
 Returns the last SQLite status/error code (`0` = `SQLITE_OK`).
 
-### `Sqlite.changes` · [L22411](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22411)
+### `Sqlite.changes` · [L22456](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22456)
 
 ```grace
 pub fn changes(self) -> i64
@@ -1201,7 +1204,7 @@ pub fn changes(self) -> i64
 
 Returns the number of rows modified by the most recent INSERT/UPDATE/DELETE.
 
-### `Sqlite.total_changes` · [L22415](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22415)
+### `Sqlite.total_changes` · [L22460](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22460)
 
 ```grace
 pub fn total_changes(self) -> i64
@@ -1209,7 +1212,7 @@ pub fn total_changes(self) -> i64
 
 Returns total rows modified across this connection.
 
-### `Sqlite.last_insert_rowid` · [L22419](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22419)
+### `Sqlite.last_insert_rowid` · [L22464](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22464)
 
 ```grace
 pub fn last_insert_rowid(self) -> i64
@@ -1217,7 +1220,7 @@ pub fn last_insert_rowid(self) -> i64
 
 Returns the rowid of the most recently inserted row.
 
-### `Sqlite.in_transaction` · [L22423](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22423)
+### `Sqlite.in_transaction` · [L22468](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22468)
 
 ```grace
 pub fn in_transaction(self) -> bool
@@ -1225,7 +1228,7 @@ pub fn in_transaction(self) -> bool
 
 Returns `true` if currently inside an open transaction.
 
-### `Sqlite.table_names` · [L22426](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22426)
+### `Sqlite.table_names` · [L22471](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22471)
 
 ```grace
 pub fn table_names(self) -> StrVec
@@ -1233,7 +1236,7 @@ pub fn table_names(self) -> StrVec
 
 Returns all live user table names as a `StrVec`.
 
-### `Sqlite.has_table` · [L22438](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22438)
+### `Sqlite.has_table` · [L22483](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22483)
 
 ```grace
 pub fn has_table(self, name: str) -> bool
@@ -1241,7 +1244,7 @@ pub fn has_table(self, name: str) -> bool
 
 Returns `true` if table `name` exists.
 
-### `Sqlite.row_count` · [L22444](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22444)
+### `Sqlite.row_count` · [L22489](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22489)
 
 ```grace
 pub fn row_count(self, name: str) -> i64
@@ -1249,7 +1252,7 @@ pub fn row_count(self, name: str) -> i64
 
 Returns exact live row count of table `name` in O(1) time.
 
-### `Sqlite.prepare` · [L22452](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22452)
+### `Sqlite.prepare` · [L22497](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22497)
 
 ```grace
 pub fn prepare(mut self, sql: str) -> SqliteStmt
@@ -1257,7 +1260,7 @@ pub fn prepare(mut self, sql: str) -> SqliteStmt
 
 Compiles `sql` into a reusable prepared statement (`SqliteStmt`) using the O(1) connection plan cache.
 
-### `Sqlite.exec` · [L22477](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22477)
+### `Sqlite.exec` · [L22522](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22522)
 
 ```grace
 pub fn exec(mut self, sql: str) -> bool
@@ -1265,7 +1268,7 @@ pub fn exec(mut self, sql: str) -> bool
 
 Executes one or more semicolon-separated SQL statements. Returns `true` iff all succeeded.
 
-### `Sqlite.query` · [L22499](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22499)
+### `Sqlite.query` · [L22544](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22544)
 
 ```grace
 pub fn query(mut self, sql: str) -> SqliteRows
@@ -1273,7 +1276,7 @@ pub fn query(mut self, sql: str) -> SqliteRows
 
 Executes `sql` using the O(1) connection plan cache and returns all rows in a flat-arena `SqliteRows`.
 
-### `Sqlite.query_all` · [L22509](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22509)
+### `Sqlite.query_all` · [L22554](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22554)
 
 ```grace
 pub fn query_all(mut self, sql: str) -> SqliteRows
@@ -1281,7 +1284,7 @@ pub fn query_all(mut self, sql: str) -> SqliteRows
 
 Alias for `db.query(sql)`.
 
-### `Sqlite.query_i64` · [L22512](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22512)
+### `Sqlite.query_i64` · [L22557](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22557)
 
 ```grace
 pub fn query_i64(mut self, sql: str) -> i64
@@ -1289,7 +1292,7 @@ pub fn query_i64(mut self, sql: str) -> i64
 
 Executes `sql` and returns the first row's first column as `i64` (or `0`).
 
-### `Sqlite.query_i64_or` · [L22519](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22519)
+### `Sqlite.query_i64_or` · [L22564](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22564)
 
 ```grace
 pub fn query_i64_or(mut self, sql: str, default_val: i64) -> i64
@@ -1297,7 +1300,7 @@ pub fn query_i64_or(mut self, sql: str, default_val: i64) -> i64
 
 Executes `sql` and returns the first row's first column as `i64`, or `default_val` if no rows.
 
-### `Sqlite.query_f64` · [L22526](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22526)
+### `Sqlite.query_f64` · [L22571](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22571)
 
 ```grace
 pub fn query_f64(mut self, sql: str) -> f64
@@ -1305,7 +1308,7 @@ pub fn query_f64(mut self, sql: str) -> f64
 
 Executes `sql` and returns the first row's first column as `f64` (or `0.0`).
 
-### `Sqlite.query_str` · [L22533](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22533)
+### `Sqlite.query_str` · [L22578](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22578)
 
 ```grace
 pub fn query_str(mut self, sql: str) -> str
@@ -1313,7 +1316,7 @@ pub fn query_str(mut self, sql: str) -> str
 
 Executes `sql` and returns the first row's first column as `str` (or `""`).
 
-### `Sqlite.query_bool` · [L22540](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22540)
+### `Sqlite.query_bool` · [L22585](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22585)
 
 ```grace
 pub fn query_bool(mut self, sql: str) -> bool
@@ -1321,7 +1324,7 @@ pub fn query_bool(mut self, sql: str) -> bool
 
 Executes `sql` and returns the first row's first column as `bool`.
 
-### `Sqlite.query_json` · [L22547](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22547)
+### `Sqlite.query_json` · [L22592](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22592)
 
 ```grace
 pub fn query_json(mut self, sql: str) -> str
@@ -1329,7 +1332,7 @@ pub fn query_json(mut self, sql: str) -> str
 
 Executes `sql` and returns the result set directly as compact RFC 8259 JSON (`[{...},...]`).
 
-### `Sqlite.begin` · [L22554](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22554)
+### `Sqlite.begin` · [L22599](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22599)
 
 ```grace
 pub fn begin(mut self) -> bool
@@ -1337,7 +1340,7 @@ pub fn begin(mut self) -> bool
 
 Pins a snapshot. A conflicting commit returns SQLITE_BUSY until rollback.
 
-### `Sqlite.begin_immediate` · [L22575](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22575)
+### `Sqlite.begin_immediate` · [L22620](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22620)
 
 ```grace
 pub fn begin_immediate(mut self) -> bool
@@ -1345,7 +1348,7 @@ pub fn begin_immediate(mut self) -> bool
 
 Reserve the writer slot before reading the latest committed snapshot.
 
-### `Sqlite.commit` · [L22594](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22594)
+### `Sqlite.commit` · [L22639](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22639)
 
 ```grace
 pub fn commit(mut self) -> bool
@@ -1353,7 +1356,7 @@ pub fn commit(mut self) -> bool
 
 Commits the active transaction (and atomically persists file-backed DBs when `auto_flush` is enabled).
 
-### `Sqlite.rollback` · [L22612](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22612)
+### `Sqlite.rollback` · [L22657](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22657)
 
 ```grace
 pub fn rollback(mut self) -> bool
@@ -1361,7 +1364,7 @@ pub fn rollback(mut self) -> bool
 
 Rolls back all changes since `begin()`.
 
-### `Sqlite.savepoint` · [L22627](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22627)
+### `Sqlite.savepoint` · [L22672](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22672)
 
 ```grace
 pub fn savepoint(mut self, name: str) -> bool
@@ -1369,7 +1372,7 @@ pub fn savepoint(mut self, name: str) -> bool
 
 Creates a named savepoint (automatically starts a transaction if none is active).
 
-### `Sqlite.release` · [L22640](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22640)
+### `Sqlite.release` · [L22685](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22685)
 
 ```grace
 pub fn release(mut self, name: str) -> bool
@@ -1377,7 +1380,7 @@ pub fn release(mut self, name: str) -> bool
 
 Releases named savepoint `name` (commits outer transaction only if started implicitly by `savepoint`).
 
-### `Sqlite.rollback_to` · [L22661](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22661)
+### `Sqlite.rollback_to` · [L22706](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22706)
 
 ```grace
 pub fn rollback_to(mut self, name: str) -> bool
@@ -1385,7 +1388,7 @@ pub fn rollback_to(mut self, name: str) -> bool
 
 Rolls back all changes made since savepoint `name` (keeping the savepoint open per SQLite spec).
 
-### `Sqlite.transaction` · [L22685](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22685)
+### `Sqlite.transaction` · [L22730](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22730)
 
 ```grace
 pub fn transaction(mut self, body: fn() -> bool) -> bool
@@ -1394,7 +1397,7 @@ pub fn transaction(mut self, body: fn() -> bool) -> bool
 Runs `body` inside a transaction: commits if `body()` returns `true`,
 otherwise rolls back all changes automatically.
 
-### `Sqlite.to_bytes` · [L22696](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22696)
+### `Sqlite.to_bytes` · [L22741](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22741)
 
 ```grace
 pub fn to_bytes(self) -> Bytes
@@ -1402,7 +1405,7 @@ pub fn to_bytes(self) -> Bytes
 
 Encodes committed data, or returns empty bytes for an unavailable snapshot.
 
-### `Sqlite.save` · [L22702](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22702)
+### `Sqlite.save` · [L22747](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22747)
 
 ```grace
 pub fn save(mut self) -> bool with fs.Write
@@ -1412,7 +1415,7 @@ pub fn save(mut self) -> bool with fs.Write
 
 Forces a rewrite of the opened file.
 
-### `Sqlite.flush` · [L22713](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22713)
+### `Sqlite.flush` · [L22758](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22758)
 
 ```grace
 pub fn flush(mut self) -> bool with fs.Write
@@ -1422,7 +1425,7 @@ pub fn flush(mut self) -> bool with fs.Write
 
 Flushes committed changes to disk.
 
-### `Sqlite.backup_to` · [L22724](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22724)
+### `Sqlite.backup_to` · [L22769](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22769)
 
 ```grace
 pub fn backup_to(self, dest_path: str) -> bool with fs.Write
@@ -1432,7 +1435,7 @@ pub fn backup_to(self, dest_path: str) -> bool with fs.Write
 
 Writes a committed snapshot under a destination lock and rollback journal.
 
-### `Sqlite.save_to` · [L22730](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22730)
+### `Sqlite.save_to` · [L22775](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22775)
 
 ```grace
 pub fn save_to(self, dest_path: str) -> bool with fs.Write
@@ -1442,7 +1445,7 @@ pub fn save_to(self, dest_path: str) -> bool with fs.Write
 
 Alias for `backup_to(dest_path)`.
 
-### `Sqlite.set_auto_flush` · [L22735](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22735)
+### `Sqlite.set_auto_flush` · [L22780](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22780)
 
 ```grace
 pub fn set_auto_flush(mut self, enabled: bool)
@@ -1450,7 +1453,7 @@ pub fn set_auto_flush(mut self, enabled: bool)
 
 Toggles automatic disk flushing on autocommit/commit for file-backed databases.
 
-### `Sqlite.checkpoint` · [L22738](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22738)
+### `Sqlite.checkpoint` · [L22783](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22783)
 
 ```grace
 pub fn checkpoint(mut self) -> bool
@@ -1458,7 +1461,7 @@ pub fn checkpoint(mut self) -> bool
 
 Copy committed WAL pages to the main file and retire the sidecars.
 
-### `Sqlite.wal_mode` · [L22751](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22751)
+### `Sqlite.wal_mode` · [L22796](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22796)
 
 ```grace
 pub fn wal_mode(mut self) -> bool
@@ -1466,7 +1469,7 @@ pub fn wal_mode(mut self) -> bool
 
 Enable durable WAL commits for this file.
 
-### `Sqlite.foreign_keys` · [L22754](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22754)
+### `Sqlite.foreign_keys` · [L22799](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22799)
 
 ```grace
 pub fn foreign_keys(mut self, on: bool)
@@ -1474,7 +1477,7 @@ pub fn foreign_keys(mut self, on: bool)
 
 Enables or disables per-connection foreign key checks outside a transaction.
 
-### `Sqlite.busy_timeout` · [L22757](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22757)
+### `Sqlite.busy_timeout` · [L22802](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22802)
 
 ```grace
 pub fn busy_timeout(mut self, ms: i64)
@@ -1482,7 +1485,7 @@ pub fn busy_timeout(mut self, ms: i64)
 
 Maximum milliseconds to wait for another writer or checkpoint.
 
-### `Sqlite.pragma_i64` · [L22760](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22760)
+### `Sqlite.pragma_i64` · [L22805](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22805)
 
 ```grace
 pub fn pragma_i64(mut self, name: str, val: i64)
@@ -1490,7 +1493,7 @@ pub fn pragma_i64(mut self, name: str, val: i64)
 
 Sets a numeric PRAGMA (`PRAGMA <name> = <val>`).
 
-### `Sqlite.pragma_str` · [L22765](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22765)
+### `Sqlite.pragma_str` · [L22810](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22810)
 
 ```grace
 pub fn pragma_str(mut self, name: str, val: str)
@@ -1498,7 +1501,7 @@ pub fn pragma_str(mut self, name: str, val: str)
 
 Sets a string PRAGMA (`PRAGMA <name> = <val>`).
 
-### `Sqlite.optimize` · [L22770](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22770)
+### `Sqlite.optimize` · [L22815](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22815)
 
 ```grace
 pub fn optimize(mut self)
@@ -1506,7 +1509,7 @@ pub fn optimize(mut self)
 
 Flushes pending committed changes on file-backed databases.
 
-### `Sqlite.close` · [L22778](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22778)
+### `Sqlite.close` · [L22823](https://github.com/egoist/grace/blob/master/std/sqlite.grace#L22823)
 
 ```grace
 pub fn close(mut self)

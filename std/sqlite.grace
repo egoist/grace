@@ -13,7 +13,7 @@
 //! Explicit transactions and savepoints use an in-memory undo log.
 
 use std.str
-use std.rt_sqlite_pager.{pager_path, pager_exists, pager_backup, pager_read_cached, pager_reserve, pager_release, pager_transact, pager_transact_ex, pager_transact_inplace, pager_wal_status, pager_open_pages, PageMap, pages_new, pages_end, pages_whole, pages_resize, pages_drop, pages_stored, page_need, pages_all, pages_dirty, pages_find, pager_log_empty, pager_clock, pager_retry, pager_journal_mode_byte}
+use std.rt_sqlite_pager.{pager_path, pager_exists, pager_backup, pager_read_cached, pager_reserve, pager_release, pager_transact, pager_transact_ex, pager_transact_inplace, pager_wal_status, pager_open_pages, PageMap, pages_new, pages_end, pages_whole, pages_resize, pages_drop, pages_stored, page_need, pages_all, pages_dirty, pages_find, pages_hold, pager_log_empty, pager_clock, pager_retry, pager_journal_mode_byte}
 use std.math
 use std.time
 use std.crypto
@@ -4130,9 +4130,12 @@ pub struct Sqlite {
     big_loaded: Vec[i64],
     big_min: i64,
     flushing: bool,
+    loading: bool,
     big_pinned: bool, // a read transaction needs the values it started with
     big_floor: i64,   // bytes that the last db_big_evict had to keep
     cold_failed: i64, // why a value could not be read, or 0
+    load_busy: i64,
+    cold_unread: Vec[i64], // the values with zeros in place of their text because of that
 
     // Transaction and savepoint undo log
     pub tx_depth: i64,
@@ -4195,7 +4198,7 @@ fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sq
         row_ids: Vec.with_capacity(BLK_SIZE), row_alive: Bytes.with_capacity(BLK_SIZE),
         blob_arena: Bytes.with_capacity(16384),
         big_blobs: Bytes.new(), big_blob_off: Vec.new(), big_blob_len: Vec.new(),
-        big_key: Vec.new(), big_rid: Vec.new(), big_loaded: Vec.new(), big_min: if is_mem { DB_LARGE_VALUE } else { DB_COLD_VALUE }, cold_failed: 0, flushing: false, big_pinned: false, big_floor: 0,
+        big_key: Vec.new(), big_rid: Vec.new(), big_loaded: Vec.new(), big_min: if is_mem { DB_LARGE_VALUE } else { DB_COLD_VALUE }, cold_failed: 0, load_busy: 0, cold_unread: Vec.new(), flushing: false, loading: false, big_pinned: false, big_floor: 0,
         tx_depth: 0, tx_dirty: false, sp_dirty: Vec.new(), sp_names: StrVec.new(), sp_marks: Vec.new(),
         undo_op: Vec.new(), undo_a: Vec.new(), undo_b: Vec.new(), undo_c: Vec.new(), undo_d: Vec.new(),
         stmt_cache_map: StrMap.with_capacity(32),
@@ -4265,10 +4268,28 @@ fn db_big_load(shared: Sqlite, idx: i64) -> i64 {
         let _ = pager_error(mut db, db.cold_failed)
         db.big_blobs.set_len(off)
         db.big_blobs.push_bytes(Bytes.zeroed(n))
+        db.cold_unread.push(idx)
     }
     db.big_blob_off[idx] = off
     db.big_loaded.push(idx)
     off
+}
+
+// The next statement reads the values again that this one could not.
+fn db_cold_retry(mut db: Sqlite) {
+    db.cold_failed = 0
+    if db.cold_unread.len() == 0 { return }
+    for i in 0..db.cold_unread.len() {
+        let idx = db.cold_unread[i]
+        if idx < db.big_blob_off.len() { db.big_blob_off[idx] = -1 }
+    }
+    db.cold_unread.clear()
+    var n = 0
+    for i in 0..db.big_loaded.len() {
+        let idx = db.big_loaded[i]
+        if idx < db.big_blob_off.len() && db.big_blob_off[idx] >= 0 { db.big_loaded[n] = idx; n += 1 }
+    }
+    db.big_loaded.set_len(n)
 }
 
 // Load page `pg`, counted from 1, of the file image.
@@ -4395,7 +4416,7 @@ fn db_big_relax(shared: Sqlite) {
         var db = (__mem.ptr_of(shared) as Sqlite)
         db_big_evict(mut db)
         // Pages are safe to drop unless a commit edits them or a load reads on
-        if !db.flushing && db.pages.fd < 0 { pages_drop(mut db.pages, db.file_image) }
+        if !db.flushing && !db.loading { pages_drop(mut db.pages, db.file_image) }
     }
 }
 
@@ -4506,6 +4527,7 @@ fn db_big_detach(mut db: Sqlite) -> bool {
         let idx = v & SLAB_BIG_MASK
         if idx >= old.len() || old[idx] == 0 { continue }
         let _ = db_big_at(db, idx)
+        if db.cold_failed != 0 { return false }
         db.big_key[idx] = -1
         old[idx] = 0
     }
@@ -10593,6 +10615,18 @@ fn sqlite_open_snapshot(path: str) -> Sqlite {
 }
 
 fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
+    let start = if db.is_memory || db.tx_depth != 0 { 0 } else { pager_clock() }
+    while true {
+        if db_refresh_once(mut db, wait) { return true }
+        // Another program changed the file while it was loading: start over
+        if db.load_busy == 0 || !pager_retry(start, if wait < 250 { 250 } else { wait }) { return false }
+        db_clear_err(mut db)
+    }
+    false
+}
+
+fn db_refresh_once(mut db: Sqlite, wait: i64) -> bool {
+    db.load_busy = 0
     if !db_check_open(mut db) { return false }
     if db.is_memory || db.snapshot || db.tx_depth != 0 || db.dirty { return true }
     db_trim(mut db)
@@ -10679,6 +10713,7 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     db.big_key.clear()
     db.big_rid.clear()
     db.big_loaded.clear()
+    db.cold_unread.clear()
     db.schema_cookie = 0
     db.loaded_pages = 0
     db.free_pages = 0
@@ -10692,13 +10727,19 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     db_drop_image(mut db, data)
     db.file_image = take data
     db.pages = take next
+    db.loading = true
     let loaded = sqlite_load_from_bytes(mut db, db.file_image)
+    db.loading = false
     pages_end(mut db.pages)
     if !loaded || db.cold_failed != 0 {
+        if db.pages.failed == SQLITE_BUSY || db.cold_failed == SQLITE_BUSY { db.load_busy = 1 }
+        let failed = db.pages.failed
         db.wal_mark.clear()
         pages_whole(mut db.pages)
         db_drop_image(mut db, Bytes.new())
         if loaded { return pager_error(mut db, db.cold_failed) }
+        // Not a damaged file, but one that could not be read. The next statement loads it.
+        if failed != 0 { db.valid = true; return pager_error(mut db, failed) }
         return false
     }
     pages_drop(mut db.pages, db.file_image)
@@ -10713,7 +10754,7 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
 
 // Between statements everything that is also on disk can go.
 fn db_trim(mut db: Sqlite) {
-    db.cold_failed = 0
+    db_cold_retry(mut db)
     db.big_pinned = false
     if db.pages.size == 0 && db.pages.untried { let _ = pages_find(db.path, mut db.pages, db.file_image, db.wal_mark) }
     if db.big_blobs.len() > DB_COLD_KEEP + 2 * db.big_floor { db_big_evict(mut db) }
@@ -18716,14 +18757,18 @@ fn db_exec_plan_once(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> SqlR
     if !write || !plan.valid || plan.is_explain {
         var rows = db_run_plan(mut db, mut plan, params)
         // Another connection replaced the snapshot while this read from it
-        var tries = 0
-        while hint.unlikely(db.cold_failed == SQLITE_BUSY) && db.tx_depth == 0 && plan.kind == SK_SELECT && tries < 20 {
-            tries += 1
+        let start = if hint.unlikely(db.cold_failed == SQLITE_BUSY) { pager_clock() } else { 0 }
+        while hint.unlikely(db.cold_failed == SQLITE_BUSY) && db.tx_depth == 0 && plan.kind == SK_SELECT &&
+              pager_retry(start, if db.busy_timeout_ms < 1000 { 1000 } else { db.busy_timeout_ms }) {
             sql_drop_rows(mut rows)
             db_clear_err(mut db)
             if !db_refresh(mut db) { return sqlite_rows_empty() }
             if plan.schema_gen != db.schema_gen { plan_compile_fast_paths(db, mut plan) }
-            rows = db_run_plan(mut db, mut plan, params)
+            // This time nobody gets ahead of it
+            let held = pages_hold(db.path, mut db.pages, db.file_image, db.wal_mark)
+            rows = if held { db_run_plan(mut db, mut plan, params) } else { sqlite_rows_empty() }
+            pages_end(mut db.pages)
+            if !held { db.cold_failed = SQLITE_BUSY }
         }
         if hint.unlikely(db.cold_failed != 0) { let _ = pager_error(mut db, db.cold_failed) }
         if hint.unlikely(db.last_code != SQLITE_OK) { return sqlite_rows_empty() }

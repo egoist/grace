@@ -199,6 +199,33 @@ test "random writes, checkpoints and restarts lose nothing" {
     }
 }
 
+// A program that opens the database creates the WAL-index empty and fills it a moment
+// later. Until then no page can be read, and when it closes the file is the same again.
+test "a value that could not be read is read again later" {
+    let dir = fs.make_temp_dir("grace-unread-")
+    defer { assert(fs.remove_all(dir)) }
+    let path = fs.path_join(dir, "unread.db")
+    var db = Sqlite.open(path)
+    assert(db.exec(SCHEMA) && db.wal_mode())
+    for i in 1..101 { add(mut db, i, 1000 + i * 90) }
+    assert(db.checkpoint())
+    db.close()
+    assert(!fs.exists(path + "-wal") && !fs.exists(path + "-shm"))
+
+    db = Sqlite.open(path)
+    let _ = db.exec("PRAGMA busy_timeout = 50")
+    assert(db.begin_immediate())
+    assert(fs.write_bytes(path + "-shm", Bytes.zeroed(32768)))
+    assert(db.query("SELECT body FROM t WHERE id = 50").len() == 0 && db.last_err != "")
+    assert(fs.remove(path + "-shm"))
+    assert(db.rollback())
+    assert(db.query_str("SELECT body FROM t WHERE id = 50") == body(50, 0, 5500), "the value is lost: " + db.last_error())
+    assert(db.exec("UPDATE t SET tag = 'x' WHERE id = 50"), db.last_error())
+    check_rows(mut db, 100)
+    check_file(path, 100)
+    db.close()
+}
+
 test "large values and pages stay on disk" {
     let dir = fs.make_temp_dir("grace-cold-")
     defer { assert(fs.remove_all(dir)) }

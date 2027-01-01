@@ -259,6 +259,7 @@ pub fn pages_resize(mut map: PageMap, pages: i64) {}
 pub fn pages_drop(mut map: PageMap, image: Bytes) {}
 pub fn pages_stored(mut map: PageMap) {}
 pub fn page_need(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes, pg: i64) -> i64 { 0 }
+pub fn pages_hold(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool { true }
 pub fn pages_all(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 { 0 }
 pub fn pages_dirty(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 { 0 }
 pub fn pages_find(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool { false }
