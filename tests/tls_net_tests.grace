@@ -711,6 +711,7 @@ test "std.http pure-Grace TLS 1.3 HTTPS server + ALPN HTTP/2 + HTTP/1.1 + wss://
         let total = d.get_i64("a") + d.get_i64("b")
         Response.json(201, "{\"sum\":" + str.from_i64(total) + "}")
     })
+    app.get("/to", |req| { Response.redirect(req.query("loc"), 302) })
     app.ws("/ws/secure", |req, ws| {
         let msg = ws.recv()
         if msg.is_text() { let _ = ws.send_text("tls:" + msg.text) }
@@ -741,6 +742,14 @@ test "std.http pure-Grace TLS 1.3 HTTPS server + ALPN HTTP/2 + HTTP/1.1 + wss://
     let cli_h1 = HttpClient.new().with_ca_pem(cert_pem).with_http2(false)
     let r_h1 = cli_h1.get("https://" + host_port + "/api/hello/tls13")
     assert(r_h1.ok() && r_h1.json().get_str("hello") == "tls13", "HTTPS HTTP/1.1 GET 200 OK")
+
+    // Redirects stay on https: one to plain http is returned, not followed
+    let cli_rd = HttpClient.new().with_ca_pem(cert_pem).with_bearer("tok").with_redirects(3)
+    let r_rel = cli_rd.get("https://" + host_port + "/to?loc=api/hello/rel")
+    assert(r_rel.status() == 200 && r_rel.json().get_str("hello") == "rel", "HTTPS relative redirect")
+    assert(r_rel.json().get_str("auth") == "Bearer tok", "HTTPS redirect at one origin keeps Bearer")
+    let r_down = cli_rd.get("https://" + host_port + "/to?loc=http://" + host_port + "/api/hello/plain")
+    assert(r_down.status() == 302, "redirect from https to http is not followed")
 
     // 3. Encrypted WebSockets (wss://) over pure-Grace TLS 1.3
     var wsc = cli_h2.ws("wss://" + host_port + "/ws/secure")

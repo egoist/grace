@@ -21,6 +21,7 @@ use std.ws
 use std.ws.{WsConn}
 use std.sse
 use std.sse.{SseStream, SseWriter}
+use std.url.{Url}
 use std.h2
 use std.h2.{H2Client, H2ServerConn}
 
@@ -565,17 +566,40 @@ fn http_do_https_once(
     __rt.http_cresp_from_parts(code, hdrs_only, resp_body)
 }
 
-fn http_resolve_redirect(base_url: str, loc: str) -> str {
-    if str.starts_with(loc, "http://") || str.starts_with(loc, "https://") {
-        return str.concat(loc, "")
+// Where a redirect from `from` to `location` leads, or an invalid `Url` if it must not be followed:
+// to anything but http(s), or from https to http, where the request could be read and changed.
+fn http_redirect_target(from: Url, location: str) -> Url {
+    let to = from.resolve(location)
+    let secure = str.eq(to.scheme, "https")
+    if !secure && (!str.eq(to.scheme, "http") || str.eq(from.scheme, "https")) { return Url.parse("") }
+    if str.len(to.host) == 0 { return Url.parse("") }
+    to.with_fragment("")
+}
+
+fn http_same_origin(a: Url, b: Url) -> bool {
+    str.eq(a.scheme, b.scheme) && str.eq(a.host, b.host) && a.port_or_default() == b.port_or_default()
+}
+
+// The headers that another origin may see. Any name can carry a credential (`X-Api-Key`), so this
+// keeps the ones that describe the request and drops the rest.
+fn http_cross_origin_headers(hdrs: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(hdrs))
+    let lines = str.split(hdrs, "\n")
+    var i: i64 = 0
+    while i < lines.len() {
+        let ln = str.trim(lines.get(i))
+        i += 1
+        let col = str.find(ln, ":")
+        if col <= 0 { continue }
+        let k = str.to_lower(str.trim(str.slice(ln, 0, col)))
+        if str.eq(k, "accept") || str.starts_with(k, "accept-") || str.starts_with(k, "content-") ||
+            str.starts_with(k, "if-") || str.eq(k, "range") || str.eq(k, "user-agent") ||
+            str.eq(k, "cache-control") || str.eq(k, "pragma") || str.eq(k, "connection")
+        {
+            sb.push_str(ln); sb.push_str("\r\n")
+        }
     }
-    let u = http_parse_url(base_url)
-    if !u.ok { return str.concat(loc, "") }
-    let scheme = if u.is_tls { "https://" } else { "http://" }
-    if str.starts_with(loc, "/") {
-        return str.concat(scheme, str.concat(u.host_hdr, loc))
-    }
-    str.concat(scheme, str.concat(u.host_hdr, str.concat("/", loc)))
+    sb.finish()
 }
 
 // ===========================================================================
@@ -649,7 +673,11 @@ impl HttpClient {
         self
     }
 
-    /// Enables automatic redirect following up to `max_hops` (e.g. `5`).
+    /// Follows up to `max_hops` redirects (e.g. `5`; `0`, the default, follows none).
+    ///
+    /// At another scheme, host or port, only headers that describe the request are sent on (`Accept*`,
+    /// `Content-*`, `If-*`, `Range`, `User-Agent`, caching): not `Authorization`, `Cookie` or custom ones.
+    /// A redirect from https to http, to another scheme, or past `max_hops` is returned as the response.
     pub fn with_redirects(take self, max_hops: i64) -> HttpClient {
         self.max_redirects = max_hops
         self
@@ -663,7 +691,7 @@ impl HttpClient {
 
     /// Sends an HTTP/HTTPS/HTTP2 request with custom method, body, content-type, and extra headers.
     pub fn request(self, method: str, url: str, body: str, content_type: str, extra_headers: str) -> HttpResp {
-        let hdrs = self.merge_headers(extra_headers)
+        var hdrs = self.merge_headers(extra_headers)
         var cur_url = url
         var cur_method = method
         var cur_body = body
@@ -677,8 +705,11 @@ impl HttpClient {
             let st = resp.status()
             if hops < self.max_redirects && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
                 let loc = resp.header("Location")
-                if str.len(loc) > 0 {
-                    cur_url = http_resolve_redirect(cur_url, loc)
+                let from = Url.parse(cur_url)
+                let to = http_redirect_target(from, loc)
+                if str.len(loc) > 0 && to.valid {
+                    if !http_same_origin(from, to) { hdrs = http_cross_origin_headers(hdrs) }
+                    cur_url = to.to_str()
                     if st == 303 || ((st == 301 || st == 302) && str.eq(cur_method, "POST")) {
                         cur_method = "GET"
                         cur_body = ""

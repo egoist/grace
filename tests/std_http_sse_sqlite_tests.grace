@@ -107,6 +107,55 @@ test "std.http binary bodies, 413 max_body_bytes, start_bg_host, and auto gzip d
     assert r413.status() == 413
 }
 
+fn seen_headers(req: Request) -> Response {
+    Response.text(200, req.path() + "|" + req.header("Authorization") + "|" + req.header("Cookie") + "|" +
+        req.header("X-Api-Key") + "|" + req.header("Accept-Language"))
+}
+
+test "HttpClient redirects keep credentials at their origin and resolve relative locations" {
+    var other = HttpServer.new()
+    other.get("/seen", |req: Request| -> Response { seen_headers(req) })
+    other.get("/back", |req: Request| -> Response { Response.redirect(req.query("loc"), 302) })
+    let other_port = other.start_bg_host("127.0.0.1", 0)
+    assert other_port > 0
+    defer { other.stop() }
+    let other_host = "127.0.0.1:" + str.from_i64(other_port)
+
+    var srv = HttpServer.new()
+    srv.get("/a/seen", |req: Request| -> Response { seen_headers(req) })
+    srv.get("/seen", |req: Request| -> Response { seen_headers(req) })
+    srv.get("/a/loop", |_req: Request| -> Response { Response.redirect("loop", 302) })
+    srv.get("/a/to", |req: Request| -> Response { Response.redirect(req.query("loc"), 302) })
+    let port = srv.start_bg_host("127.0.0.1", 0)
+    assert port > 0
+    defer { srv.stop() }
+    let base = "http://127.0.0.1:" + str.from_i64(port)
+    let to = base + "/a/to?loc="
+
+    let client = HttpClient.new().with_redirects(3).with_bearer("tok").with_header("Cookie", "c=1")
+        .with_header("X-Api-Key", "key").with_header("Accept-Language", "fr")
+    let all = "|Bearer tok|c=1|key|fr"
+
+    // Relative to the directory, the root and the parent; fragments stay here
+    assert str.eq(client.get(to + "seen").body(), "/a/seen" + all)
+    assert str.eq(client.get(to + "/seen").body(), "/seen" + all)
+    assert str.eq(client.get(to + "../seen%23part").body(), "/seen" + all)
+    assert str.eq(client.get(to + base + "/seen").body(), "/seen" + all)
+
+    // Another port is another origin, however the location names it
+    assert str.eq(client.get(to + "http://" + other_host + "/seen").body(), "/seen||||fr")
+    assert str.eq(client.get(to + "//" + other_host + "/seen").body(), "/seen||||fr")
+    assert str.eq(client.request("GET", to + "//" + other_host + "/seen", "", "", "authorization: x\r\n").body(), "/seen||||fr")
+    // What was dropped stays dropped when the other origin redirects back
+    assert str.eq(client.get(to + "http://" + other_host + "/back%3Floc=" + base + "/seen").body(), "/seen||||fr")
+
+    // What is not followed is the response
+    assert client.get(to + "file:///etc/hostname").status() == 302
+    assert client.get(to + "http:seen").status() == 302
+    assert HttpClient.new().get(to + "/seen").status() == 302
+    assert client.get(base + "/a/loop").status() == 302
+}
+
 test "std.sse SseStream exposes response headers, poll_readable, and error/JSON read_body" {
     var srv = HttpServer.new()
     srv.post("/err429", |_req: Request| -> Response {

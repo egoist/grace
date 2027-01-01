@@ -148,6 +148,8 @@ let api = HttpClient.new()
 let resp = api.post_json("https://api.openai.com/v1/chat/completions", payload)
 ```
 
+Redirects are followed only with `.with_redirects(n)`; otherwise a `3xx` is the response. When a redirect leads to another scheme, host or port, `Authorization`, `Cookie` and custom headers are dropped, and only those that describe the request (`Accept*`, `Content-*`, `If-*`, `Range`, `User-Agent`, caching) are sent. A redirect from `https://` to `http://` is not followed.
+
 ## Streaming Server-Sent Events (LLM Tokens & Live Feeds)
 
 Read complete events incrementally with `HttpClient.post_sse`, `http.get_sse` or `std.sse`. Register a server endpoint with `app.sse`.
