@@ -13,7 +13,7 @@
 //! Explicit transactions and savepoints use an in-memory undo log.
 
 use std.str
-use std.rt_sqlite_pager.{pager_path, pager_exists, pager_backup, pager_read_cached, pager_reserve, pager_release, pager_transact, pager_transact_ex, pager_transact_inplace, pager_wal_status, pager_journal_mode_byte}
+use std.rt_sqlite_pager.{pager_path, pager_exists, pager_backup, pager_read_cached, pager_reserve, pager_release, pager_transact, pager_transact_ex, pager_transact_inplace, pager_wal_status, pager_open_pages, PageMap, pages_new, pages_end, pages_whole, pages_resize, pages_drop, pages_stored, page_need, pages_all, pages_dirty, pages_find, pager_log_empty, pager_clock, pager_retry, pager_journal_mode_byte}
 use std.math
 use std.time
 use std.crypto
@@ -58,10 +58,10 @@ pub const SQLITE_MAX_VARIABLE_NUMBER: i64 = 32766
 pub const SQLITE_ROW: i64        = 100
 pub const SQLITE_DONE: i64       = 101
 
-// PAX block constants (4096 rows per columnar block)
-const BLK_SHIFT: i64 = 12
-const BLK_SIZE: i64  = 4096
-const BLK_MASK: i64  = 4095
+// PAX block constants (512 rows per columnar block: even a small table has one)
+const BLK_SHIFT: i64 = 9
+const BLK_SIZE: i64  = 512
+const BLK_MASK: i64  = 511
 
 // Compact references use 30 length bits and 32 offset bits. Bit 62 marks
 // indirection: a database cell indexes the large-object vectors, whereas
@@ -73,6 +73,11 @@ const SLAB_MAX_OFF: i64  = 0xFFFFFFFF
 const SLAB_BIG_BIT: i64  = 0x4000000000000000
 const SLAB_BIG_MASK: i64 = 0x3FFFFFFFFFFFFFFF
 const DB_LARGE_VALUE: i64 = 16_777_216
+// Values from this size on have storage of their own in a database file, so that
+// they can stay on disk. Loaded ones are dropped once they exceed DB_COLD_KEEP.
+const DB_COLD_VALUE: i64  = 1024
+const DB_COLD_KEEP: i64   = 262144
+const DB_COLD_LIMIT: i64  = 4194304 // during a statement
 
 // Column affinity constants
 const AFF_NONE: i64 = 0
@@ -636,7 +641,8 @@ struct SqlProjectionTypes {
 }
 
 /// Materialized flat-arena query result set (3 contiguous buffers for all rows & cells).
-pub struct SqliteRows {
+// Rows inside the engine, which several parts may refer to at once
+struct SqlRows {
     projection: SqlProjectionTypes,
     pub nrows: i64,
     pub ncols: i64,
@@ -647,8 +653,8 @@ pub struct SqliteRows {
     pub slab: Bytes,
 }
 
-fn sqlite_rows_empty() -> SqliteRows {
-    SqliteRows {
+fn sqlite_rows_empty() -> SqlRows {
+    SqlRows {
         projection: 0 as SqlProjectionTypes,
         nrows: 0,
         ncols: 0,
@@ -660,7 +666,7 @@ fn sqlite_rows_empty() -> SqliteRows {
     }
 }
 
-fn sqlite_rows_with_cols(names: StrVec, cap_rows: i64) -> SqliteRows {
+fn sqlite_rows_with_cols(names: StrVec, cap_rows: i64) -> SqlRows {
     let nc = names.len()
     var own_names = StrVec.with_capacity(nc)
     var cmap = StrMap.with_capacity(if nc < 8 { 8 } else { nc * 2 })
@@ -674,7 +680,7 @@ fn sqlite_rows_with_cols(names: StrVec, cap_rows: i64) -> SqliteRows {
     }
     var cr = cap_rows
     if cr < 4 { cr = 4 }
-    SqliteRows {
+    SqlRows {
         projection: 0 as SqlProjectionTypes,
         nrows: 0,
         ncols: nc,
@@ -686,11 +692,132 @@ fn sqlite_rows_with_cols(names: StrVec, cap_rows: i64) -> SqliteRows {
     }
 }
 
+// The rows of a statement. They belong to whoever has them, and are freed with them.
+pub struct SqliteRows {
+    projection: SqlProjectionTypes,
+    pub nrows: i64,
+    pub ncols: i64,
+    pub col_names: StrVec,
+    pub col_name_map: StrMap,
+    pub vals: Vec[i64],
+    pub tags: Bytes,
+    pub slab: Bytes,
+}
+
+// The same rows for reading. `SqlRows` has the same fields.
+@inline
+fn sql_inner(rows: SqliteRows) -> SqlRows of(rows) { __mem.ptr_of(rows) as SqlRows }
+
+fn sql_no_rows() -> SqliteRows {
+    SqliteRows {
+        projection: 0 as SqlProjectionTypes, nrows: 0, ncols: 0, col_names: StrVec.new(), col_name_map: StrMap.new(),
+        vals: Vec.new(), tags: Bytes.new(), slab: Bytes.new(),
+    }
+}
+
+// Reading, for the engine as well as for `SqliteRows`
+impl SqlRows {
+    fn col_index(self, name: str) -> i64 {
+        self.col_name_map.get_or(str.to_lower(name), -1)
+    }
+
+    @inline
+    fn col_type(self, row: i64, col: i64) -> i64 {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return SQLITE_NULL }
+        self.tags[row * self.ncols + col]
+    }
+
+    @inline
+    fn i64(self, row: i64, col: i64) -> i64 {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return 0 }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if hint.likely(t == SQLITE_INT) { return self.vals[idx] }
+        if t == SQLITE_REAL { return math.f64_from_bits(self.vals[idx]) as i64 }
+        if t == SQLITE_TEXT {
+            let v = self.vals[idx]
+            return self.slab.slice_parse_i64(slab_ref_off(v), value_len(self.slab, v))
+        }
+        0
+    }
+
+    @inline
+    fn f64(self, row: i64, col: i64) -> f64 {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return 0.0 }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if hint.likely(t == SQLITE_REAL) { return math.f64_from_bits(self.vals[idx]) }
+        if t == SQLITE_INT { return self.vals[idx] as f64 }
+        if t == SQLITE_TEXT {
+            let v = self.vals[idx]
+            return str.parse_f64_or(self.slab.slice_str(slab_ref_off(v), value_len(self.slab, v)), 0.0)
+        }
+        0.0
+    }
+
+    @inline
+    fn bool(self, row: i64, col: i64) -> bool {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return false }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if t == SQLITE_INT { return self.vals[idx] != 0 }
+        if t == SQLITE_REAL { return math.f64_from_bits(self.vals[idx]) != 0.0 }
+        if t == SQLITE_TEXT {
+            let v = self.vals[idx]
+            let off = slab_ref_off(v)
+            let ln = value_len(self.slab, v)
+            if ln == 0 { return false }
+            if self.slab.slice_eq_str(off, ln, "0") || self.slab.slice_eq_str(off, ln, "false") { return false }
+            return true
+        }
+        false
+    }
+
+    fn str(self, row: i64, col: i64) -> str {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return "" }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if t == SQLITE_TEXT || t == SQLITE_BLOB {
+            let v = self.vals[idx]
+            return self.slab.slice_str(slab_ref_off(v), value_len(self.slab, v))
+        }
+        if t == SQLITE_INT { return str.from_i64(self.vals[idx]) }
+        if t == SQLITE_REAL { return str.from_f64(math.f64_from_bits(self.vals[idx]), -1) }
+        ""
+    }
+
+    @inline
+    fn str_eq(self, row: i64, col: i64, expected: str) -> bool {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return false }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if t != SQLITE_TEXT && t != SQLITE_BLOB { return false }
+        let v = self.vals[idx]
+        self.slab.slice_eq_str(slab_ref_off(v), value_len(self.slab, v), expected)
+    }
+
+    fn bytes(self, row: i64, col: i64) -> Bytes {
+        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return Bytes.new() }
+        let idx = row * self.ncols + col
+        let t = self.tags[idx]
+        if t == SQLITE_BLOB || t == SQLITE_TEXT {
+            let v = self.vals[idx]
+            return self.slab.slice_copy(slab_ref_off(v), value_len(self.slab, v))
+        }
+        Bytes.new()
+    }
+}
+
 impl SqliteRows {
     /// Releases the memory of a result that is no longer needed. Text and blobs read from it
     /// before are copies and stay valid. The result is empty afterwards.
     pub fn free(mut self) {
-        sql_release_rows(mut self)
+        // Assigning frees the old values
+        self.col_names = StrVec.new()
+        self.col_name_map = StrMap.new()
+        self.vals = Vec.new()
+        self.tags = Bytes.new()
+        self.slab = Bytes.new()
         self.nrows = 0
         self.ncols = 0
     }
@@ -714,16 +841,11 @@ impl SqliteRows {
     }
 
     /// Resolves a column name (case-insensitive) to its 0-based index, or `-1`.
-    pub fn col_index(self, name: str) -> i64 {
-        self.col_name_map.get_or(str.to_lower(name), -1)
-    }
+    pub fn col_index(self, name: str) -> i64 { sql_inner(self).col_index(name) }
 
     /// Returns SQLite storage class (`SQLITE_NULL..SQLITE_BLOB`) at `(row, col)`.
     @inline
-    pub fn col_type(self, row: i64, col: i64) -> i64 {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return SQLITE_NULL }
-        self.tags[row * self.ncols + col]
-    }
+    pub fn col_type(self, row: i64, col: i64) -> i64 { sql_inner(self).col_type(row, col) }
 
     /// Returns `true` if cell `(row, col)` is `NULL`.
     @inline
@@ -733,18 +855,7 @@ impl SqliteRows {
 
     /// Reads cell `(row, col)` as `i64` (coercing REAL/TEXT if needed, or `0` for NULL).
     @inline
-    pub fn i64(self, row: i64, col: i64) -> i64 {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return 0 }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if hint.likely(t == SQLITE_INT) { return self.vals[idx] }
-        if t == SQLITE_REAL { return math.f64_from_bits(self.vals[idx]) as i64 }
-        if t == SQLITE_TEXT {
-            let v = self.vals[idx]
-            return self.slab.slice_parse_i64(slab_ref_off(v), value_len(self.slab, v))
-        }
-        0
-    }
+    pub fn i64(self, row: i64, col: i64) -> i64 { sql_inner(self).i64(row, col) }
 
     /// Alias for `rows.i64(row, col)`.
     @inline
@@ -752,18 +863,7 @@ impl SqliteRows {
 
     /// Reads cell `(row, col)` as `f64` (coercing INT/TEXT if needed, or `0.0` for NULL).
     @inline
-    pub fn f64(self, row: i64, col: i64) -> f64 {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return 0.0 }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if hint.likely(t == SQLITE_REAL) { return math.f64_from_bits(self.vals[idx]) }
-        if t == SQLITE_INT { return self.vals[idx] as f64 }
-        if t == SQLITE_TEXT {
-            let v = self.vals[idx]
-            return str.parse_f64_or(self.slab.slice_str(slab_ref_off(v), value_len(self.slab, v)), 0.0)
-        }
-        0.0
-    }
+    pub fn f64(self, row: i64, col: i64) -> f64 { sql_inner(self).f64(row, col) }
 
     /// Alias for `rows.f64(row, col)`.
     @inline
@@ -771,66 +871,24 @@ impl SqliteRows {
 
     /// Reads cell `(row, col)` as `bool` (non-zero INT/REAL or non-empty non-"0"/"false" TEXT).
     @inline
-    pub fn bool(self, row: i64, col: i64) -> bool {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return false }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if t == SQLITE_INT { return self.vals[idx] != 0 }
-        if t == SQLITE_REAL { return math.f64_from_bits(self.vals[idx]) != 0.0 }
-        if t == SQLITE_TEXT {
-            let v = self.vals[idx]
-            let off = slab_ref_off(v)
-            let ln = value_len(self.slab, v)
-            if ln == 0 { return false }
-            if self.slab.slice_eq_str(off, ln, "0") || self.slab.slice_eq_str(off, ln, "false") { return false }
-            return true
-        }
-        false
-    }
+    pub fn bool(self, row: i64, col: i64) -> bool { sql_inner(self).bool(row, col) }
 
     /// Alias for `rows.bool(row, col)`.
     @inline
     pub fn at_bool(self, row: i64, col: i64) -> bool { self.bool(row, col) }
 
     /// Reads cell `(row, col)` as UTF-8 `str` (formatting INT/REAL, `""` for NULL).
-    pub fn str(self, row: i64, col: i64) -> str {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return "" }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if t == SQLITE_TEXT || t == SQLITE_BLOB {
-            let v = self.vals[idx]
-            return self.slab.slice_str(slab_ref_off(v), value_len(self.slab, v))
-        }
-        if t == SQLITE_INT { return str.from_i64(self.vals[idx]) }
-        if t == SQLITE_REAL { return str.from_f64(math.f64_from_bits(self.vals[idx]), -1) }
-        ""
-    }
+    pub fn str(self, row: i64, col: i64) -> str { sql_inner(self).str(row, col) }
 
     /// Alias for `rows.str(row, col)`.
     pub fn at_str(self, row: i64, col: i64) -> str { self.str(row, col) }
 
     /// Zero-allocation string equality check against cell `(row, col)`.
     @inline
-    pub fn str_eq(self, row: i64, col: i64, expected: str) -> bool {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return false }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if t != SQLITE_TEXT && t != SQLITE_BLOB { return false }
-        let v = self.vals[idx]
-        self.slab.slice_eq_str(slab_ref_off(v), value_len(self.slab, v), expected)
-    }
+    pub fn str_eq(self, row: i64, col: i64, expected: str) -> bool { sql_inner(self).str_eq(row, col, expected) }
 
     /// Reads cell `(row, col)` as owned `Bytes` (BLOB or UTF-8 bytes of TEXT).
-    pub fn bytes(self, row: i64, col: i64) -> Bytes {
-        if hint.unlikely(row < 0 || row >= self.nrows || col < 0 || col >= self.ncols) { return Bytes.new() }
-        let idx = row * self.ncols + col
-        let t = self.tags[idx]
-        if t == SQLITE_BLOB || t == SQLITE_TEXT {
-            let v = self.vals[idx]
-            return self.slab.slice_copy(slab_ref_off(v), value_len(self.slab, v))
-        }
-        Bytes.new()
-    }
+    pub fn bytes(self, row: i64, col: i64) -> Bytes { sql_inner(self).bytes(row, col) }
 
     /// Reads `i64` by column name (case-insensitive).
     pub fn get_i64(self, row: i64, name: str) -> i64 {
@@ -3901,7 +3959,7 @@ fn sql_split_statements(sql: str) -> StrVec {
 }
 
 // ===========================================================================
-// 5. PAX 4096-Row Columnar Storage Engine (`Sqlite`)
+// 5. PAX 512-Row Columnar Storage Engine (`Sqlite`)
 // ===========================================================================
 
 struct SqlPlanSlot {
@@ -3938,6 +3996,7 @@ pub struct Sqlite {
     pub auto_flush: bool,
     pub dirty: bool,
     pub file_image: Bytes,
+    pages: PageMap, // the parts of file_image that are in memory
     schema_cookie: i64,
     loaded_pages: i64,
     free_pages: i64,
@@ -4045,12 +4104,12 @@ pub struct Sqlite {
     multi_heads: Vec[SqlRowIndex],
     pub idx_int_head: HashMap,    // ((iid+1) << 48) | hash(int) -> chain node + 1
     pub idx_str_head: StrMap,     // "iid\x01text" -> chain node + 1
-    pub idx_chain_loc: Vec[i64],  // (blk_id << 12) | slot
+    pub idx_chain_loc: Vec[i64],  // (blk_id << BLK_SHIFT) | slot
     pub idx_chain_next: Vec[i64], // next chain node or -1
 
     row_indexes: Vec[SqlRowIndex],
 
-    // PAX 4096-row Columnar Block Pool
+    // PAX 512-row Columnar Block Pool
     pub blk_tid: Vec[i64],
     pub blk_count: Vec[i64],
     pub blk_next: Vec[i64],
@@ -4064,6 +4123,16 @@ pub struct Sqlite {
     pub big_blobs: Bytes,
     pub big_blob_off: Vec[i64],
     pub big_blob_len: Vec[i64],
+    // Where the value is in the file: (table << 16) | column and rowid, or -1. Its
+    // offset in big_blobs is -1 while it is only there.
+    big_key: Vec[i64],
+    big_rid: Vec[i64],
+    big_loaded: Vec[i64],
+    big_min: i64,
+    flushing: bool,
+    big_pinned: bool, // a read transaction needs the values it started with
+    big_floor: i64,   // bytes that the last db_big_evict had to keep
+    cold_failed: i64, // why a value could not be read, or 0
 
     // Transaction and savepoint undo log
     pub tx_depth: i64,
@@ -4085,7 +4154,7 @@ pub struct Sqlite {
 fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sqlite {
     Sqlite {
         path: sql_sdup(path), is_memory: is_mem, readonly: readonly, snapshot: false, auto_flush: auto_flush,
-        dirty: false, valid: true, closed: false, writer_fd: -1, file_image: Bytes.new(), file_roots: Vec.new(), index_roots: Vec.new(), wal_mark: Bytes.new(), patch_dirty: Bytes.new(), patch_old: Bytes.new(), patch_hdr: Bytes.new(), patch_wal: Bytes.new(), patch_pgs: Vec.new(), file_exists: false, page_size: 4096, encoding: 1, auto_vacuum: 0, pending_size: 0, pending_vacuum: -1,
+        dirty: false, valid: true, closed: false, writer_fd: -1, file_image: Bytes.new(), pages: pages_new(!is_mem), file_roots: Vec.new(), index_roots: Vec.new(), wal_mark: Bytes.new(), patch_dirty: Bytes.new(), patch_old: Bytes.new(), patch_hdr: Bytes.new(), patch_wal: Bytes.new(), patch_pgs: Vec.new(), file_exists: false, page_size: 4096, encoding: 1, auto_vacuum: 0, pending_size: 0, pending_vacuum: -1,
         last_err: "", last_code: SQLITE_OK, last_changes: 0, total_changes: 0, last_rowid: 0,
         schema_cookie: 0, loaded_pages: 0, free_pages: 0,
         schema_gen: 1, user_version: 0, application_id: 0, foreign_keys: false,
@@ -4122,10 +4191,11 @@ fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sq
         blk_tid: Vec.with_capacity(16), blk_count: Vec.with_capacity(16),
         blk_next: Vec.with_capacity(16), blk_cell_base: Vec.with_capacity(16),
         blk_row_base: Vec.with_capacity(16),
-        cell_vals: Vec.with_capacity(16384), cell_tags: Bytes.with_capacity(16384),
-        row_ids: Vec.with_capacity(4096), row_alive: Bytes.with_capacity(4096),
+        cell_vals: Vec.with_capacity(4 * BLK_SIZE), cell_tags: Bytes.with_capacity(4 * BLK_SIZE),
+        row_ids: Vec.with_capacity(BLK_SIZE), row_alive: Bytes.with_capacity(BLK_SIZE),
         blob_arena: Bytes.with_capacity(16384),
         big_blobs: Bytes.new(), big_blob_off: Vec.new(), big_blob_len: Vec.new(),
+        big_key: Vec.new(), big_rid: Vec.new(), big_loaded: Vec.new(), big_min: if is_mem { DB_LARGE_VALUE } else { DB_COLD_VALUE }, cold_failed: 0, flushing: false, big_pinned: false, big_floor: 0,
         tx_depth: 0, tx_dirty: false, sp_dirty: Vec.new(), sp_names: StrVec.new(), sp_marks: Vec.new(),
         undo_op: Vec.new(), undo_a: Vec.new(), undo_b: Vec.new(), undo_c: Vec.new(), undo_d: Vec.new(),
         stmt_cache_map: StrMap.with_capacity(32),
@@ -4166,12 +4236,288 @@ fn db_too_big(mut db: Sqlite) {
     db_set_err(mut db, SQLITE_TOOBIG, "string or blob too big")
 }
 
+// ---- Large values on disk ------------------------------------------------------
+
+fn db_big_track(mut db: Sqlite, idx: i64) {
+    while db.big_key.len() <= idx { db.big_key.push(-1); db.big_rid.push(0) }
+    db.big_key[idx] = -1
+    db.big_loaded.push(idx)
+}
+
+// Where large value `idx` is in db.big_blobs, after loading it if necessary.
+@inline
+fn db_big_at(db: Sqlite, idx: i64) -> i64 {
+    let off = db.big_blob_off[idx]
+    if hint.likely(off >= 0) { return off }
+    db_big_load(db, idx)
+}
+
+fn db_big_load(shared: Sqlite, idx: i64) -> i64 {
+    var db = (__mem.ptr_of(shared) as Sqlite)
+    let off = db.big_blobs.len()
+    let n = db.big_blob_len[idx]
+    let open = db.pages.fd >= 0
+    let ok = db_big_read(mut db, idx)
+    if !open { pages_end(mut db.pages) }
+    if !ok {
+        // Every statement and commit checks this, so the zeros never get out.
+        if db.cold_failed == 0 { db.cold_failed = if db.pages.failed != 0 { db.pages.failed } else { SQLITE_CORRUPT } }
+        let _ = pager_error(mut db, db.cold_failed)
+        db.big_blobs.set_len(off)
+        db.big_blobs.push_bytes(Bytes.zeroed(n))
+    }
+    db.big_blob_off[idx] = off
+    db.big_loaded.push(idx)
+    off
+}
+
+// Load page `pg`, counted from 1, of the file image.
+@inline
+fn db_page(mut db: Sqlite, pg: i64) -> bool {
+    if hint.likely(db.pages.size == 0) { return true }
+    pg > 0 && page_need(db.path, db.busy_timeout_ms, mut db.pages, mut db.file_image, db.wal_mark, pg - 1) == 0
+}
+
+fn db_all_pages(mut db: Sqlite) -> bool {
+    if db.pages.size == 0 { return true }
+    let rc = pages_all(db.path, db.busy_timeout_ms, mut db.pages, mut db.file_image, db.wal_mark)
+    if rc != 0 { return pager_error(mut db, rc) }
+    true
+}
+
+// Append the value from the table B-tree to db.big_blobs.
+fn db_big_read(mut db: Sqlite, idx: i64) -> bool {
+    let key = db.big_key[idx]
+    if key < 0 { return false }
+    let tid = key >> 16
+    let col = key & 0xffff
+    let rid = db.big_rid[idx]
+    let n = db.big_blob_len[idx]
+    let ps = db.page_size
+    let image = db.file_image
+    if tid >= db.file_roots.len() { return false }
+    var width = Vec.zeroed(1)
+    var pg = db.file_roots[tid]
+    for depth in 0..33 {
+        let base = (pg - 1) * ps
+        let end = base + ps
+        if pg < 2 || end > image.len() || !db_page(mut db, pg) { return false }
+        let leaf = image[base] == 13
+        if !leaf && image[base] != 5 { return false }
+        let ptrs = base + (if leaf { 8 } else { 12 })
+        let count = image.read_u16_be(base + 3)
+        if ptrs + count * 2 > end { return false }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            var at = base + image.read_u16_be(ptrs + mid * 2)
+            if at < ptrs + count * 2 || at + 4 >= end { return false }
+            var total = 0
+            if leaf {
+                total = sqlite_read_varint(image, at, end, mut width)
+                if width[0] == 0 { return false }
+                at += width[0]
+            } else { at += 4 }
+            let found = sqlite_read_varint(image, at, end, mut width)
+            if width[0] == 0 { return false }
+            if leaf && found == rid { return db_big_copy(mut db, at + width[0], end, total, col, n) }
+            if found < rid { lo = mid + 1 } else { hi = mid }
+        }
+        if leaf { return false }
+        pg = image.read_u32_be(if lo == count { base + 8 } else { base + image.read_u16_be(ptrs + lo * 2) })
+    }
+    false
+}
+
+// Column `col` of the record with `total` bytes at `pos`, if it has `n` bytes.
+fn db_big_copy(mut db: Sqlite, pos: i64, end: i64, total: i64, col: i64, n: i64) -> bool {
+    let ps = db.page_size
+    let image = db.file_image
+    let local = sqlite_local_payload(ps, total, false)
+    if total <= 0 || pos + local + (if local < total { 4 } else { 0 }) > end { return false }
+    var width = Vec.zeroed(1)
+    let head = sqlite_read_varint(image, pos, pos + local, mut width)
+    if width[0] == 0 || head > local { return false }
+    var at = pos + width[0]
+    var from = head
+    for c in 0..(col + 1) {
+        if at >= pos + head { return false }
+        let st = sqlite_read_varint(image, at, pos + head, mut width)
+        if width[0] == 0 || st < 0 { return false }
+        at += width[0]
+        let size = if st <= 4 { st } else if st == 5 { 6 } else if st <= 7 { 8 } else if st < 12 { 0 } else { (st - 12) >> 1 }
+        if c < col { from += size } else if st < 12 || size != n { return false }
+    }
+    if from + n > total { return false }
+    var left = n
+    db.big_blobs.reserve(n)
+    if from < local {
+        let take_n = if local - from < left { local - from } else { left }
+        db.big_blobs.push_bytes_slice(image, pos + from, take_n)
+        left -= take_n
+    }
+    var start = local // of this overflow page in the record
+    var pg = if left > 0 { image.read_u32_be(pos + local) } else { 0 }
+    while left > 0 {
+        let base = (pg - 1) * ps
+        if pg < 2 || base + ps > image.len() || !db_page(mut db, pg) { return false }
+        let skip = if from + n - left > start { from + n - left - start } else { 0 }
+        if skip < ps - 4 {
+            let take_n = if ps - 4 - skip < left { ps - 4 - skip } else { left }
+            db.big_blobs.push_bytes_slice(image, base + 4 + skip, take_n)
+            left -= take_n
+        }
+        start += ps - 4
+        pg = image.read_u32_be(base)
+    }
+    true
+}
+
+// Undo what was added to db.big_blobs since it had `bytes` bytes in `count` values.
+// Values loaded since then may be older ones.
+fn db_big_rewind(mut db: Sqlite, bytes: i64, count: i64) {
+    while db.big_loaded.len() > 0 {
+        let idx = db.big_loaded[db.big_loaded.len() - 1]
+        if idx < count && db.big_blob_off[idx] < bytes { break }
+        if idx < count { db.big_blob_off[idx] = -1 }
+        let _ = db.big_loaded.pop()
+    }
+    db.big_blobs.set_len(bytes)
+    db.big_blob_off.set_len(count)
+    db.big_blob_len.set_len(count)
+}
+
+// Between two rows of a statement nothing refers to the bytes of a value.
+@inline
+fn db_big_relax(shared: Sqlite) {
+    if hint.unlikely(shared.big_blobs.len() > DB_COLD_LIMIT + 2 * shared.big_floor) {
+        var db = (__mem.ptr_of(shared) as Sqlite)
+        db_big_evict(mut db)
+        // Pages are safe to drop unless a commit edits them or a load reads on
+        if !db.flushing && db.pages.fd < 0 { pages_drop(mut db.pages, db.file_image) }
+    }
+}
+
+// Drop the values that can be read again.
+fn db_big_evict(mut db: Sqlite) {
+    if db.big_pinned { return }
+    var kept = Bytes.new()
+    var n = 0
+    for i in 0..db.big_loaded.len() {
+        let idx = db.big_loaded[i]
+        if idx >= db.big_blob_off.len() || db.big_blob_off[idx] < 0 { continue }
+        if db.big_key[idx] >= 0 { db.big_blob_off[idx] = -1; continue }
+        let off = kept.len()
+        kept.push_bytes_slice(db.big_blobs, db.big_blob_off[idx], db.big_blob_len[idx])
+        db.big_blob_off[idx] = off
+        db.big_loaded[n] = idx
+        n += 1
+    }
+    db.big_loaded.set_len(n)
+    db.big_floor = kept.len()
+    let _old = sql_take_bytes(__mem.ptr_of(db.big_blobs) as Bytes)
+    db.big_blobs = take kept
+}
+
+fn db_big_load_all(mut db: Sqlite) -> bool {
+    if db.big_blob_off.len() == 0 { return true }
+    // Only live rows: the file has no value for the others
+    for bid in 0..db.blk_count.len() {
+        let tid = db.blk_tid[bid]
+        if tid < 0 || db.tbl_dropped[tid] != 0 { continue }
+        for slot in 0..db.blk_count[bid] {
+            if db.row_alive[db.blk_row_base[bid] + slot] == 0 { continue }
+            for c in 0..db.tbl_col_count[tid] {
+                let at = db.blk_cell_base[bid] + c * BLK_SIZE + slot
+                let v = db.cell_vals[at]
+                if (db.cell_tags[at] == SQLITE_TEXT || db.cell_tags[at] == SQLITE_BLOB) && slab_ref_is_big(v) {
+                    let _ = db_big_at(db, v & SLAB_BIG_MASK)
+                }
+            }
+        }
+    }
+    db.cold_failed == 0
+}
+
+// The large values of this table can be found again through the rowid.
+fn db_cold_table(db: Sqlite, tid: i64) -> bool {
+    tid >= 0 && !db.is_memory && db.encoding == 1 && db.tbl_without_rowid[tid] == 0 && db.tbl_is_temp[tid] == 0 &&
+        db.tbl_col_count[tid] <= 48 && !db_has_generated(db, tid)
+}
+
+// The cell in column `c` of row `loc` is in the file now.
+fn db_big_stored(mut db: Sqlite, tid: i64, loc: i64, c: i64) {
+    let at = db.blk_cell_base[loc >> BLK_SHIFT] + c * BLK_SIZE + (loc & BLK_MASK)
+    let t = db.cell_tags[at]
+    let v = db.cell_vals[at]
+    if (t != SQLITE_TEXT && t != SQLITE_BLOB) || !slab_ref_is_big(v) { return }
+    let idx = v & SLAB_BIG_MASK
+    db.big_key[idx] = (tid << 16) | c
+    db.big_rid[idx] = db.row_ids[db.blk_row_base[loc >> BLK_SHIFT] + (loc & BLK_MASK)]
+}
+
+// After a commit, `all` when it wrote every row anew.
+fn db_big_commit(mut db: Sqlite, all: bool) {
+    if db.big_blob_off.len() == 0 { return }
+    if all {
+        for i in 0..db.big_key.len() { db.big_key[i] = -1 }
+        for tid in 0..db.tbl_names.len() {
+            if db.tbl_dropped[tid] != 0 || !db_cold_table(db, tid) { continue }
+            var bid = db.tbl_first_blk[tid]
+            while bid >= 0 {
+                for slot in 0..db.blk_count[bid] {
+                    if db.row_alive[db.blk_row_base[bid] + slot] == 0 { continue }
+                    for c in 0..db.tbl_col_count[tid] { db_big_stored(mut db, tid, (bid << BLK_SHIFT) | slot, c) }
+                }
+                bid = db.blk_next[bid]
+            }
+        }
+        return
+    }
+    for i in 0..db.undo_op.len() {
+        let op = db.undo_op[i]
+        if op != UNDO_INSERT && op != UNDO_UPDATE_CELL { continue }
+        let loc = db.undo_b[i]
+        let bid = loc >> BLK_SHIFT
+        let tid = db.blk_tid[bid]
+        if !db_cold_table(db, tid) { continue }
+        if op == UNDO_INSERT {
+            for c in 0..db.tbl_col_count[tid] { db_big_stored(mut db, tid, loc, c) }
+        } else { db_big_stored(mut db, tid, loc, (db.undo_a[i] - db.blk_cell_base[bid]) / BLK_SIZE) }
+    }
+}
+
+// Before a commit overwrites values in the file: another row may share one.
+fn db_big_detach(mut db: Sqlite) -> bool {
+    var old = 0 as Bytes
+    for i in 0..db.undo_op.len() {
+        if db.undo_op[i] != UNDO_UPDATE_CELL || (db.undo_d[i] != SQLITE_TEXT && db.undo_d[i] != SQLITE_BLOB) ||
+           !slab_ref_is_big(db.undo_c[i]) { continue }
+        let idx = db.undo_c[i] & SLAB_BIG_MASK
+        if idx >= db.big_key.len() || db.big_key[idx] < 0 { continue }
+        if old == 0 { old = Bytes.zeroed(db.big_key.len()) }
+        old[idx] = 1
+    }
+    if old == 0 { return true }
+    for c in 0..db.cell_vals.len() {
+        let v = db.cell_vals[c]
+        if !slab_ref_is_big(v) || (db.cell_tags[c] != SQLITE_TEXT && db.cell_tags[c] != SQLITE_BLOB) { continue }
+        let idx = v & SLAB_BIG_MASK
+        if idx >= old.len() || old[idx] == 0 { continue }
+        let _ = db_big_at(db, idx)
+        db.big_key[idx] = -1
+        old[idx] = 0
+    }
+    db.cold_failed == 0
+}
+
 // Appends raw bytes or string into db.blob_arena and returns packed slab ref
 @inline
 fn db_intern_str(mut db: Sqlite, s: str) -> i64 {
     let n = str.len(s)
     if hint.unlikely(n > SQLITE_MAX_LENGTH) { db_too_big(mut db); return 0 }
-    if n < DB_LARGE_VALUE && db.blob_arena.len() <= SLAB_MAX_OFF {
+    if n < db.big_min && db.blob_arena.len() <= SLAB_MAX_OFF {
         let off = db.blob_arena.len()
         if n > 0 { db.blob_arena.push_str(s) }
         return pack_slab_ref(off, n)
@@ -4180,13 +4526,14 @@ fn db_intern_str(mut db: Sqlite, s: str) -> i64 {
     db.big_blob_off.push(db.big_blobs.len())
     db.big_blob_len.push(n)
     db.big_blobs.push_str(s)
+    db_big_track(mut db, idx)
     SLAB_BIG_BIT | idx
 }
 
 @inline
 fn db_intern_bytes(mut db: Sqlite, b: Bytes, off: i64, len: i64) -> i64 {
     if hint.unlikely(len > SQLITE_MAX_LENGTH) { db_too_big(mut db); return 0 }
-    if len < DB_LARGE_VALUE && db.blob_arena.len() <= SLAB_MAX_OFF {
+    if len < db.big_min && db.blob_arena.len() <= SLAB_MAX_OFF {
         let dst_off = db.blob_arena.len()
         if len > 0 { db.blob_arena.push_bytes_slice(b, off, len) }
         return pack_slab_ref(dst_off, len)
@@ -4195,6 +4542,7 @@ fn db_intern_bytes(mut db: Sqlite, b: Bytes, off: i64, len: i64) -> i64 {
     db.big_blob_off.push(db.big_blobs.len())
     db.big_blob_len.push(len)
     db.big_blobs.push_bytes_slice(b, off, len)
+    db_big_track(mut db, idx)
     SLAB_BIG_BIT | idx
 }
 
@@ -4202,7 +4550,7 @@ fn db_intern_bytes(mut db: Sqlite, b: Bytes, off: i64, len: i64) -> i64 {
 fn db_read_slab_str(db: Sqlite, v: i64) -> str {
     if hint.unlikely(slab_ref_is_big(v)) {
         let idx = v & SLAB_BIG_MASK
-        return db.big_blobs.slice_str(db.big_blob_off[idx], db.big_blob_len[idx])
+        return db.big_blobs.slice_str(db_big_at(db, idx), db.big_blob_len[idx])
     }
     db.blob_arena.slice_str(slab_ref_off(v), slab_ref_len(v))
 }
@@ -4211,7 +4559,7 @@ fn db_read_slab_str(db: Sqlite, v: i64) -> str {
 fn db_read_slab_bytes(db: Sqlite, v: i64) -> Bytes {
     if hint.unlikely(slab_ref_is_big(v)) {
         let idx = v & SLAB_BIG_MASK
-        return db.big_blobs.slice_copy(db.big_blob_off[idx], db.big_blob_len[idx])
+        return db.big_blobs.slice_copy(db_big_at(db, idx), db.big_blob_len[idx])
     }
     db.blob_arena.slice_copy(slab_ref_off(v), slab_ref_len(v))
 }
@@ -4228,7 +4576,7 @@ fn db_slab_len(db: Sqlite, v: i64) -> i64 {
 fn db_slab_eq_str(db: Sqlite, v: i64, s: str) -> bool {
     if hint.unlikely(slab_ref_is_big(v)) {
         let idx = v & SLAB_BIG_MASK
-        return db.big_blobs.slice_eq_str(db.big_blob_off[idx], db.big_blob_len[idx], s)
+        return db.big_blobs.slice_eq_str(db_big_at(db, idx), db.big_blob_len[idx], s)
     }
     db.blob_arena.slice_eq_str(slab_ref_off(v), slab_ref_len(v), s)
 }
@@ -4322,7 +4670,7 @@ fn sql_coll_hash_slice(b: Bytes, off: i64, len: i64, coll: i64) -> i64 {
 
 @inline
 fn db_slab_off(db: Sqlite, v: i64) -> i64 {
-    if hint.unlikely(slab_ref_is_big(v)) { return db.big_blob_off[v & SLAB_BIG_MASK] }
+    if hint.unlikely(slab_ref_is_big(v)) { return db_big_at(db, v & SLAB_BIG_MASK) }
     slab_ref_off(v)
 }
 
@@ -4363,7 +4711,7 @@ fn db_find_col(db: Sqlite, tid: i64, col_lower: str) -> i64 {
     -1
 }
 
-// Allocate a new 4096-row PAX columnar block for table `tid`
+// Allocate a new 512-row PAX columnar block for table `tid`
 fn db_alloc_block(mut db: Sqlite, tid: i64) -> i64 {
     let bid = db.blk_tid.len()
     let nc = db.tbl_col_count[tid]
@@ -4402,7 +4750,7 @@ fn db_alloc_block(mut db: Sqlite, tid: i64) -> i64 {
     bid
 }
 
-// Primary Key O(1) lookup: returns `(blk_id << 12) | slot`, or `-1` if not found!
+// Primary Key O(1) lookup: returns `(blk_id << BLK_SHIFT) | slot`, or `-1` if not found!
 @hot
 @inline
 fn db_pk_lookup(db: Sqlite, tid: i64, rid: i64) -> i64 {
@@ -4491,6 +4839,7 @@ fn db_idx_make_check_row(db: Sqlite, tid: i64, base: i64, tags: Vec, vals: Vec) 
 fn db_idx_row_matches(db: Sqlite, key: SqlIndexKey, tid: i64, base: i64, tags: Vec, vals: Vec) -> bool {
     if key.where_expr < 0 { return true }
     var ctx = eval_ctx_new(db, key.ep, sql_params_new(0))
+    defer { sql_drop_ctx_all(mut ctx) }
     ctx.check_row = db_idx_make_check_row(db, tid, base, tags, vals)
     ev_eval(mut ctx, key.where_expr)
     ctx.out_tag != SQLITE_NULL && ev_is_truthy(ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
@@ -4501,6 +4850,7 @@ fn db_multi_hash(db: Sqlite, iid: i64, base: i64, tags: Vec, vals: Vec) -> i64 {
     let tid = db.idx_tid[iid]
     if key.where_expr >= 0 && !db_idx_row_matches(db, key, tid, base, tags, vals) { return 0 }
     var ctx = 0 as EvalCtx
+    defer { sql_drop_ctx_all(mut ctx) }
     if key.has_expr {
         ctx = eval_ctx_no_params(db, key.ep)
         ctx.check_row = db_idx_make_check_row(db, tid, base, tags, vals)
@@ -4548,6 +4898,7 @@ fn db_multi_equal(db: Sqlite, iid: i64, base: i64, tags: Vec, vals: Vec, loc: i6
     }
     var ctx_a = 0 as EvalCtx
     var ctx_b = 0 as EvalCtx
+    defer { sql_drop_ctx_all(mut ctx_a); sql_drop_ctx_all(mut ctx_b) }
     if key.has_expr {
         ctx_a = eval_ctx_no_params(db, key.ep)
         ctx_a.check_row = db_idx_make_check_row(db, tid, base, tags, vals)
@@ -5181,9 +5532,7 @@ fn db_fk_tuple_matches(mut db: Sqlite, parent: i64, target: i64, fk: SqlForeignK
     defer {
         db.blob_arena.set_len(mark)
         if count != db.big_blob_off.len() {
-            db.big_blobs.set_len(big)
-            db.big_blob_off.set_len(count)
-            db.big_blob_len.set_len(count)
+            db_big_rewind(mut db, big, count)
         }
     }
     var row = db_key_scratch(db,db.tbl_col_count[parent])
@@ -5285,9 +5634,7 @@ fn db_fk_matches(mut db: Sqlite, parent: i64, target: i64, tag: i64, val: i64, r
         let result = db_fk_find(db, parent, target, SQLITE_TEXT, v, removed)
         db.blob_arena.set_len(mark)
         if db.big_blob_off.len() != count {
-            db.big_blobs.set_len(big)
-            db.big_blob_off.set_len(count)
-            db.big_blob_len.set_len(count)
+            db_big_rewind(mut db, big, count)
         }
         return result
     }
@@ -5498,9 +5845,7 @@ fn db_fk_parent_tuples(mut db: Sqlite, parent: i64, child: i64, fi: i64, target:
             }
             db.blob_arena.set_len(slab)
             if db.big_blob_off.len() != big_count {
-                db.big_blobs.set_len(big)
-                db.big_blob_off.set_len(big_count)
-                db.big_blob_len.set_len(big_count)
+                db_big_rewind(mut db, big, big_count)
             }
             if hit {
                 db_fk_violation(mut db,child,loc,fi)
@@ -6024,7 +6369,7 @@ fn db_fk_statement(mut db: Sqlite, plan: SqlPlan, mark: i64) {
     }
 }
 
-// Delete a row at `loc = (bid << 12) | slot`
+// Delete a row at `loc = (bid << BLK_SHIFT) | slot`
 fn db_delete_row_loc(mut db: Sqlite, tid: i64, loc: i64) {
     let bid = loc >> BLK_SHIFT
     let slot = loc & BLK_MASK
@@ -6404,6 +6749,7 @@ fn db_eval_col_default(mut db: Sqlite, ci: i64, mut out_t: Vec) -> i64 {
     }
     let dp = db.def_pools[def_id].plan
     var ctx = eval_ctx_new(db, dp.ep, sql_params_new(0))
+    defer { sql_drop_ctx_all(mut ctx) }
     ev_eval(mut ctx, dp.ddl_col_def_exprs[0])
     if db.last_code != SQLITE_OK { out_t[0] = SQLITE_NULL; return 0 }
     let mv = ev_materialize_for_db(mut db, ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
@@ -6412,6 +6758,7 @@ fn db_eval_col_default(mut db: Sqlite, ci: i64, mut out_t: Vec) -> i64 {
 
 fn db_eval_col_default_plan(mut db: Sqlite, plan: SqlPlan, def_e: i64, aff: i64, flags: i64, mut out_t: Vec) -> i64 {
     var ctx = eval_ctx_new(db, plan.ep, sql_params_new(0))
+    defer { sql_drop_ctx_all(mut ctx) }
     ev_eval(mut ctx, def_e)
     if db.last_code != SQLITE_OK { out_t[0] = SQLITE_NULL; return 0 }
     let mv = ev_materialize_for_db(mut db, ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
@@ -6801,7 +7148,7 @@ fn db_rename_schema(mut db: Sqlite, tid: i64, plan: SqlPlan) {
 // This also works for empty tables and recursive queries with no finite result.
 struct SqlShape {
     err: str,
-    rows: SqliteRows,
+    rows: SqlRows,
     types: StrVec,
 }
 
@@ -6940,6 +7287,7 @@ fn db_term_shape(db: Sqlite, plan: SqlPlan, scope: SqlScope, parent: EvalCtx, de
     args.parent = (__mem.ptr_of(parent) as EvalCtx)
     args.scope = (__mem.ptr_of(scope) as SqlScope)
     var ctx = eval_ctx_new(db, plan.ep, args)
+    defer { sql_drop_ctx_all(mut ctx) }
     var sources = Vec[SqlShape].new()
     if plan.table_name != "" || plan.derived.len() != 0 {
         for slot in 0..(plan.join_tables.len() + 1) {
@@ -7054,6 +7402,7 @@ fn db_mark_rename(ctx: EvalCtx) {
 fn db_trigger_shape(db: Sqlite, plan: SqlPlan) -> str {
     if plan.kind == SK_SELECT { return db_select_shape(db, plan, 0 as SqlScope, 0).err }
     var ctx = eval_ctx_new(db, plan.ep, sql_params_new(0))
+    defer { sql_drop_ctx_all(mut ctx) }
     if plan.kind != SK_CREATE_TRIGGER {
         var tid = db_find_table(db, plan.table_name)
         if tid < 0 {
@@ -7295,6 +7644,7 @@ fn db_trigger_when(mut db: Sqlite, tr: SqlTrigger) -> bool {
     var args = if tr.query_count > 0 { sql_query_bindings(scope, sql_params_new(0)) } else { sql_params_new(0) }
     defer { if tr.query_count > 0 { sql_release_results(mut args.results) } }
     var ctx = eval_ctx_new(db, tr.ep, args)
+    defer { sql_drop_ctx(mut ctx) }
     ev_eval(mut ctx, tr.when_expr)
     db.last_code == SQLITE_OK && ev_is_truthy(ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
 }
@@ -7462,7 +7812,7 @@ fn db_create_view(mut db: Sqlite, plan: SqlPlan) -> bool {
 
 // Views run against the caller's snapshot but have their own lexical scope.
 // In particular, a WITH clause outside the view must not capture its sources.
-fn db_view_rows(mut db: Sqlite, id: i64) -> SqliteRows {
+fn db_view_rows(mut db: Sqlite, id: i64) -> SqlRows {
     let view = db.views[id].plan
     for i in 0..db.view_stack.len() {
         if db.view_stack[i] == id {
@@ -7745,6 +8095,7 @@ struct SqliteReader {
     pub last_rid: i64,
     pub last_loc: i64,
     pub leaf_depth: i64,
+    skipped: i64, // overflow pages of values that stay on disk
 }
 
 // Auto-vacuum pointer maps occupy page 2 and every (usable/5 + 1)th
@@ -7779,12 +8130,12 @@ fn sqlite_claim_page(mut reader: SqliteReader, pg: i64, kind: i64, parent: i64) 
     true
 }
 
-fn sqlite_read_freelist(mut reader: SqliteReader) -> bool {
+fn sqlite_read_freelist(mut db: Sqlite, mut reader: SqliteReader) -> bool {
     let file = reader.file
     var pg = file.read_u32_be(32)
     var remaining = file.read_u32_be(36)
     while pg != 0 {
-        if !sqlite_claim_page(mut reader, pg, PTR_FREE, 0) { return false }
+        if !sqlite_claim_page(mut reader, pg, PTR_FREE, 0) || !db_page(mut db, pg) { return false }
         let base = (pg - 1) * reader.page_size
         let n = file.read_u32_be(base + 4)
         if n > (reader.usable - 8) / 4 || n >= remaining { return false }
@@ -7811,7 +8162,7 @@ fn sqlite_local_payload(usable: i64, total: i64, is_index: bool) -> i64 {
 
 // Return the end of the local cell, or -1 for a truncated or invalid payload.
 fn sqlite_read_overflow_payload(
-    mut reader: SqliteReader, pos: i64, page_end: i64, total: i64, is_index: bool, mut out: Bytes
+    mut db: Sqlite, mut reader: SqliteReader, pos: i64, page_end: i64, total: i64, is_index: bool, mut out: Bytes
 ) -> i64 {
     out.clear()
     let file = reader.file
@@ -7825,7 +8176,7 @@ fn sqlite_read_overflow_payload(
     var parent = pos / reader.page_size + 1
     var kind = PTR_OVERFLOW
     while rem > 0 {
-        if !sqlite_claim_page(mut reader, pg, kind, parent) { return -1 }
+        if !sqlite_claim_page(mut reader, pg, kind, parent) || !db_page(mut db, pg) { return -1 }
         parent = pg
         kind = PTR_CONTINUATION
         let base = (pg - 1) * reader.page_size
@@ -7921,9 +8272,43 @@ fn sqlite_utf8_to_utf16(src: Bytes, off: i64, len: i64, be: bool) -> Bytes {
 // Check each serial type and payload width before consuming its data.
 fn sqlite_decode_record(mut db: Sqlite, rec: Bytes, start: i64, end: i64, ncols: i64,
                         mut rtags: Vec, mut rvals: Vec, mut vlen: Vec) -> bool {
+    sqlite_decode_part(mut db, rec, start, end, end, ncols, -1, 0, mut rtags, mut rvals, mut vlen)
+}
+
+// A row of a table that is read page by page. Large values stay on disk, and so
+// do the overflow pages unless they hold something else. Returns the end of the
+// cell, or -1.
+fn sqlite_decode_cold(mut db: Sqlite, mut reader: SqliteReader, pos: i64, page_end: i64, total: i64, ncols: i64, tid: i64, rid: i64,
+                      mut rtags: Vec, mut rvals: Vec, mut vlen: Vec) -> i64 {
+    let usable = reader.usable
+    let local = sqlite_local_payload(usable, total, false)
+    let cell_end = pos + local + (if local < total { 4 } else { 0 })
+    if total <= 0 || total > reader.file.len() || cell_end > page_end { return -1 }
+    let bytes = db.big_blobs.len()
+    let count = db.big_blob_off.len()
+    if sqlite_decode_part(mut db, reader.file, pos, pos + total, pos + local, ncols, tid, rid, mut rtags, mut rvals, mut vlen) {
+        if local < total {
+            let pg = reader.file.read_u32_be(pos + local)
+            if pg < 2 || pg >= reader.seen.len() { return -1 }
+            reader.skipped += (total - local + usable - 5) / (usable - 4)
+        }
+        return cell_end
+    }
+    db_big_rewind(mut db, bytes, count)
+    if local == total { return -1 }
+    var payload = Bytes.new()
+    let next = sqlite_read_overflow_payload(mut db, mut reader, pos, page_end, total, false, mut payload)
+    if next < 0 || !sqlite_decode_part(mut db, payload, 0, total, total, ncols, tid, rid, mut rtags, mut rvals, mut vlen) { return -1 }
+    next
+}
+
+// Only the bytes before `have` of the record up to `end` are there. Fails if a value
+// other than a large one is beyond it. `cold` is the table, or -1 to keep everything.
+fn sqlite_decode_part(mut db: Sqlite, rec: Bytes, start: i64, end: i64, have: i64, ncols: i64, cold: i64, rid: i64,
+                      mut rtags: Vec, mut rvals: Vec, mut vlen: Vec) -> bool {
     rtags.clear(); rvals.clear()
-    let size = sqlite_read_varint(rec, start, end, mut vlen)
-    if vlen[0] == 0 || size <= vlen[0] || size > end - start { return false }
+    let size = sqlite_read_varint(rec, start, have, mut vlen)
+    if vlen[0] == 0 || size <= vlen[0] || size > have - start { return false }
     let header_end = start + size
     var hp = start + vlen[0]
     var dp = header_end
@@ -7933,6 +8318,20 @@ fn sqlite_decode_record(mut db: Sqlite, rec: Bytes, start: i64, end: i64, ncols:
         hp += vlen[0]
         let width = if st <= 4 { st } else if st == 5 { 6 } else if st <= 7 { 8 } else if st < 12 { 0 } else { (st - 12) >> 1 }
         if width > end - dp { return false }
+        if cold >= 0 && st >= 12 && width >= DB_COLD_VALUE {
+            if width > SQLITE_MAX_LENGTH { db_too_big(mut db); return false }
+            let idx = db.big_blob_off.len()
+            db.big_blob_off.push(-1)
+            db.big_blob_len.push(width)
+            while db.big_key.len() <= idx { db.big_key.push(-1); db.big_rid.push(0) }
+            db.big_key[idx] = (cold << 16) | rtags.len()
+            db.big_rid[idx] = rid
+            rtags.push(if (st & 1) != 0 { SQLITE_TEXT } else { SQLITE_BLOB })
+            rvals.push(SLAB_BIG_BIT | idx)
+            dp += width
+            continue
+        }
+        if width > have - dp && width > 0 { return false }
         if st == 0 {
             rtags.push(SQLITE_NULL); rvals.push(0)
         } else if st == 8 {
@@ -8107,6 +8506,7 @@ fn sqlite_accept_record(
             let none = 0 as Vec[i64]
             if key.where_expr >= 0 && !db_idx_row_matches(db, key, tid, base, none, none) { return false }
             var ctx = 0 as EvalCtx
+            defer { sql_drop_ctx_all(mut ctx) }
             if key.has_expr {
                 ctx = eval_ctx_no_params(db, key.ep)
                 ctx.check_row = db_idx_make_check_row(db, tid, base, none, none)
@@ -8149,6 +8549,7 @@ fn sqlite_accept_record(
         let none = 0 as Vec[i64]
         if key.where_expr >= 0 && !db_idx_row_matches(db, key, tid, base, none, none) { return false }
         var ctx = 0 as EvalCtx
+        defer { sql_drop_ctx_all(mut ctx) }
         if key.has_expr {
             ctx = eval_ctx_no_params(db, key.ep)
             ctx.check_row = db_idx_make_check_row(db, tid, base, none, none)
@@ -8214,7 +8615,9 @@ fn sqlite_accept_record(
 
 fn sqlite_walk_btree(mut db: Sqlite, mut reader: SqliteReader, pg: i64, tid: i64, iid: i64, depth: i64, parent: i64) -> bool {
     if depth > 32 || !sqlite_claim_page(mut reader, pg, if depth == 0 { PTR_ROOT } else { PTR_CHILD }, parent) { return false }
+    if !db_page(mut db, pg) { return false }
     if depth == 0 { reader.count = 0; reader.leaf_depth = -1 }
+    let cold = db.pages.size != 0 && iid == -1 && db_cold_table(db, tid)
     let file = reader.file
     let usable = reader.usable
     let base = (pg - 1) * reader.page_size
@@ -8655,12 +9058,15 @@ fn sqlite_walk_btree(mut db: Sqlite, mut reader: SqliteReader, pg: i64, tid: i64
                     reader.count = rcount
                     if fvlen == 0 { fvlen = Vec.zeroed(1) }
                     if ftags == 0 { ftags = Vec.with_capacity(ncols); fvals = Vec.with_capacity(ncols) }
-                    if plen <= max_inline {
+                    if cold {
+                        pos = sqlite_decode_cold(mut db, mut reader, pos, end, plen, disk_cols, tid, rid, mut ftags, mut fvals, mut fvlen)
+                        if pos < 0 { return false }
+                    } else if plen <= max_inline {
                         if plen > end - pos || !sqlite_decode_record(mut db, file, pos, pos + plen, disk_cols, mut ftags, mut fvals, mut fvlen) { return false }
                         pos += plen
                     } else {
                         if fpayload == 0 { fpayload = Bytes.new() }
-                        pos = sqlite_read_overflow_payload(mut reader, pos, end, plen, false, mut fpayload)
+                        pos = sqlite_read_overflow_payload(mut db, mut reader, pos, end, plen, false, mut fpayload)
                         if pos < 0 || !sqlite_decode_record(mut db, fpayload, 0, fpayload.len(), disk_cols, mut ftags, mut fvals, mut fvlen) { return false }
                     }
                     if ftags.len() < ncols {
@@ -8750,11 +9156,14 @@ fn sqlite_walk_btree(mut db: Sqlite, mut reader: SqliteReader, pg: i64, tid: i64
                 pos += vlen[0]
             }
             if plen <= 0 { return false }
-            if plen <= max_inline {
+            if cold {
+                pos = sqlite_decode_cold(mut db, mut reader, pos, end, plen, disk_cols, tid, rid, mut tags, mut vals, mut vlen)
+                if pos < 0 { return false }
+            } else if plen <= max_inline {
                 if plen > end - pos || !sqlite_decode_record(mut db, file, pos, pos + plen, disk_cols, mut tags, mut vals, mut vlen) { return false }
                 pos += plen
             } else {
-                pos = sqlite_read_overflow_payload(mut reader, pos, end, plen, is_index, mut payload)
+                pos = sqlite_read_overflow_payload(mut db, mut reader, pos, end, plen, is_index, mut payload)
                 if pos < 0 || !sqlite_decode_record(mut db, payload, 0, payload.len(), disk_cols, mut tags, mut vals, mut vlen) { return false }
             }
             // Expand virtual generated columns (absent from disk records) and fill
@@ -8810,9 +9219,7 @@ fn sqlite_walk_btree(mut db: Sqlite, mut reader: SqliteReader, pg: i64, tid: i64
             if iid >= 0 {
                 if db.blob_arena.len() != arena_mark { db.blob_arena.set_len(arena_mark) }
                 if db.big_blob_off.len() != big_count {
-                    db.big_blobs.set_len(big_mark)
-                    db.big_blob_off.set_len(big_count)
-                    db.big_blob_len.set_len(big_count)
+                    db_big_rewind(mut db, big_mark, big_count)
                 }
             }
         }
@@ -8894,9 +9301,9 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
     var reader = SqliteReader {
         file: file, page_size: size, usable: usable, largest_root: largest, seen: Bytes.zeroed(file.len() / size + 1),
         types: StrVec.new(), names: StrVec.new(), tables: StrVec.new(), roots: Vec.new(), sqls: StrVec.new(),
-        count: 0, last_rid: 0, last_loc: -1, leaf_depth: -1,
+        count: 0, last_rid: 0, last_loc: -1, leaf_depth: -1, skipped: 0,
     }
-    if file.len() >= 65536 {
+    if file.len() >= 65536 && db.pages.size == 0 {
         db.blob_arena.reserve(file.len() / 2)
     }
     let lock_page = 0x40000000 / size + 1
@@ -8912,7 +9319,7 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
         }
         if largest == lock_page { return sqlite_invalid(mut db, "invalid SQLite largest root") }
     }
-    if !sqlite_read_freelist(mut reader) || !sqlite_walk_btree(mut db, mut reader, 1, -1, -1, 0, 0) {
+    if !sqlite_read_freelist(mut db, mut reader) || !sqlite_walk_btree(mut db, mut reader, 1, -1, -1, 0, 0) {
         return sqlite_invalid(mut db, "invalid SQLite freelist or schema B-tree")
     }
 
@@ -8933,13 +9340,16 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
             }
             let tid = db_find_table(db, name)
             let root_pg = reader.roots[i]
+            while db.file_roots.len() <= tid { db.file_roots.push(0) }
+            if tid >= 0 { db.file_roots[tid] = root_pg }
+            if !db_page(mut db, root_pg) { return sqlite_invalid(mut db, "cannot read SQLite table: " + name) }
             let root_hdr = if root_pg == 1 { 100 } else { (root_pg - 1) * size }
             if tid >= 0 && file.len() >= 65536 && db.tbl_without_rowid[tid] == 0 && root_hdr < file.len() && file[root_hdr] != 13 {
                 let nc0 = db.tbl_col_count[tid]
                 var est = file.len() / (nc0 * 6 + 2)
                 if est > 131072 { est = 131072 }
                 est = ((est + BLK_SIZE - 1) / BLK_SIZE) * BLK_SIZE
-                if est > BLK_SIZE {
+                if est > BLK_SIZE && db.pages.size == 0 {
                     db.cell_vals.reserve(est * nc0)
                     db.cell_tags.reserve(est * nc0)
                     db.row_ids.reserve(est)
@@ -8950,8 +9360,6 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
             if tid < 0 || !sqlite_walk_btree(mut db, mut reader, reader.roots[i], tid, walk_iid, 0, 0) {
                 return sqlite_invalid(mut db, "invalid or unsupported SQLite table B-tree: " + name)
             }
-            while db.file_roots.len() <= tid { db.file_roots.push(0) }
-            db.file_roots[tid] = reader.roots[i]
         }
         i += 1
     }
@@ -9050,7 +9458,10 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
     }
     i = 1
     while i < reader.seen.len() {
-        if reader.seen[i] == 0 { return sqlite_invalid(mut db, "unreferenced SQLite page") }
+        if reader.seen[i] == 0 {
+            reader.skipped -= 1
+            if reader.skipped < 0 { return sqlite_invalid(mut db, "unreferenced SQLite page") }
+        }
         // A rebuild can preserve Apple's empty reservation, but cannot move
         // arbitrary extension data between pages. Check even freelist pages.
         if file[20] == 12 && !db.readonly {
@@ -9059,6 +9470,7 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
         }
         i += 1
     }
+    if reader.skipped != 0 { return sqlite_invalid(mut db, "invalid SQLite overflow page") }
     if file[20] != 0 {
         if file[20] != 12 { db.readonly = true }
         // Keep the source for exact snapshots, independent of the caller's buffer.
@@ -9100,6 +9512,7 @@ fn sqlite_push_be_int(mut buf: Bytes, st: i64, v: i64) {
 // and omitting VIRTUAL generated columns per the SQLite 3 file format specification).
 fn sqlite_encode_table_record(db: Sqlite, tid: i64, bid: i64, slot: i64, mut rec: Bytes, mut hdr: Bytes, mut body: Bytes) {
     hdr.clear(); body.clear(); rec.clear()
+    db_big_relax(db)
     let nc = db.tbl_col_count[tid]
     let cs = db.tbl_col_start[tid]
     let pkc = db.tbl_pk_col[tid]
@@ -9132,7 +9545,7 @@ fn sqlite_encode_table_record(db: Sqlite, tid: i64, bid: i64, slot: i64, mut rec
                 if slen > 0 {
                     if slab_ref_is_big(val) {
                         let bidx = val & SLAB_BIG_MASK
-                        body.push_bytes_slice(db.big_blobs, db.big_blob_off[bidx], slen)
+                        body.push_bytes_slice(db.big_blobs, db_big_at(db, bidx), slen)
                     } else {
                         body.push_bytes_slice(db.blob_arena, slab_ref_off(val), slen)
                     }
@@ -9509,6 +9922,7 @@ fn sqlite_index_key_cmp(db: Sqlite, key: SqlIndexKey, left: i64, right: i64) -> 
     let none = 0 as Vec[i64]
     var ctx_a = 0 as EvalCtx
     var ctx_b = 0 as EvalCtx
+    defer { sql_drop_ctx_all(mut ctx_a); sql_drop_ctx_all(mut ctx_b) }
     if key.has_expr {
         let tid = db.blk_tid[lb]
         ctx_a = eval_ctx_no_params(db, key.ep)
@@ -9643,6 +10057,7 @@ fn sqlite_encode_index_record(db: Sqlite, key: SqlIndexKey, loc: i64, mut rec: B
     var body = Bytes.with_capacity(64)
     let none = 0 as Vec[i64]
     var ctx = 0 as EvalCtx
+    defer { sql_drop_ctx_all(mut ctx) }
     if key.has_expr {
         ctx = eval_ctx_no_params(db, key.ep)
         ctx.check_row = db_idx_make_check_row(db, tid, base, none, none)
@@ -10166,7 +10581,10 @@ fn db_drop_image(mut db: Sqlite, next: Bytes) {
 }
 
 fn sqlite_open_snapshot(path: str) -> Sqlite {
-    var db = sqlite_open_file(path, true, false)
+    var db = db_new_empty(pager_path(path), false, true, false)
+    db.pages.want = false
+    db.valid = db_refresh(mut db) || db.last_code == SQLITE_BUSY
+    db.data_version = 1
     if db.valid {
         db.snapshot = true
         db_drop_image(mut db, Bytes.new())
@@ -10177,14 +10595,16 @@ fn sqlite_open_snapshot(path: str) -> Sqlite {
 fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     if !db_check_open(mut db) { return false }
     if db.is_memory || db.snapshot || db.tx_depth != 0 || db.dirty { return true }
+    db_trim(mut db)
     var data = Bytes.new()
-    let rc = pager_read_cached(db.path, db.readonly, wait, db.file_image, mut data, mut db.wal_mark)
+    var next = pages_new(db.pages.want)
+    let rc = pager_open_pages(db.path, db.readonly, wait, db.file_image, mut data, mut db.wal_mark, mut next)
     if rc == -1 { return true }
     if rc == -2 && !db.file_exists { return true }
     if rc == -2 { return pager_error(mut db, SQLITE_CANTOPEN) }
     if rc != 0 { return pager_error(mut db, rc) }
     db.file_exists = true
-    if db.file_image.eq(data) { return true }
+    if next.size == 0 && db.pages.size == 0 && db.file_image.eq(data) { return true }
     let rowid = db.last_rowid
     let total = db.total_changes
     let changes = db.last_changes
@@ -10256,6 +10676,9 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     db.big_blobs.clear()
     db.big_blob_off.clear()
     db.big_blob_len.clear()
+    db.big_key.clear()
+    db.big_rid.clear()
+    db.big_loaded.clear()
     db.schema_cookie = 0
     db.loaded_pages = 0
     db.free_pages = 0
@@ -10265,16 +10688,36 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     db.pending_vacuum = -1
     db.user_version = 0
     db.application_id = 0
-    if !sqlite_load_from_bytes(mut db, data) { return false }
+    // Values may be needed while loading, so the image has to be in place.
+    db_drop_image(mut db, data)
+    db.file_image = take data
+    db.pages = take next
+    let loaded = sqlite_load_from_bytes(mut db, db.file_image)
+    pages_end(mut db.pages)
+    if !loaded || db.cold_failed != 0 {
+        db.wal_mark.clear()
+        pages_whole(mut db.pages)
+        db_drop_image(mut db, Bytes.new())
+        if loaded { return pager_error(mut db, db.cold_failed) }
+        return false
+    }
+    pages_drop(mut db.pages, db.file_image)
     // Only a newly observed external snapshot changes data_version.
     // Our own commits already installed their image in db_flush_internal.
     db.data_version = (db.data_version + 1) & 0xffffffff
     db.last_rowid = rowid
     db.total_changes = total
     db.last_changes = changes
-    db_drop_image(mut db, data)
-    db.file_image = take data
     true
+}
+
+// Between statements everything that is also on disk can go.
+fn db_trim(mut db: Sqlite) {
+    db.cold_failed = 0
+    db.big_pinned = false
+    if db.pages.size == 0 && db.pages.untried { let _ = pages_find(db.path, mut db.pages, db.file_image, db.wal_mark) }
+    if db.big_blobs.len() > DB_COLD_KEEP + 2 * db.big_floor { db_big_evict(mut db) }
+    pages_drop(mut db.pages, db.file_image)
 }
 
 fn db_release_writer(mut db: Sqlite) {
@@ -10296,7 +10739,7 @@ fn db_check_open(mut db: Sqlite) -> bool {
 // Called by commit before discarding the undo log, or outside a transaction.
 // Seek a rowid through the committed table B-tree. A replacement that fits
 // the original inline payload leaves every pointer and separator unchanged.
-fn sqlite_record_offset(image: Bytes, ps: i64, root: i64, rid: i64, size: i64, mut width: Vec) -> i64 {
+fn sqlite_record_offset(shared: Sqlite, image: Bytes, ps: i64, root: i64, rid: i64, size: i64, mut width: Vec) -> i64 {
     if root < 2 || size > sqlite_local_payload(ps, size, false) { return -1 }
     let img_len = image.len()
     let fptr = __mem.load_i64(__mem.ptr_of(image), 0)
@@ -10305,6 +10748,8 @@ fn sqlite_record_offset(image: Bytes, ps: i64, root: i64, rid: i64, size: i64, m
         let base = (pg - 1) * ps
         let end = base + ps
         if pg < 2 || end > img_len { return -1 }
+        var db = (__mem.ptr_of(shared) as Sqlite)
+        if !db_page(mut db, pg) { return -1 }
         let kind = __mem.load_u8(fptr, base)
         let leaf = kind == 13
         if !leaf && kind != 5 { return -1 }
@@ -10466,7 +10911,7 @@ fn sqlite_patch_updates(db: Sqlite, mut dirty_hint: Bytes) -> Bytes {
         let tid = db.blk_tid[bid]
         let rid = db.row_ids[db.blk_row_base[bid] + slot]
         sqlite_encode_table_record(db, tid, bid, slot, mut rec, mut hdr, mut body)
-        let off = sqlite_record_offset(out, ps, db.file_roots[tid], rid, rec.len(), mut width)
+        let off = sqlite_record_offset(db, out, ps, db.file_roots[tid], rid, rec.len(), mut width)
         if off < 0 { dirty_hint.clear(); return Bytes.new() }
         if off > 0 {
             __mem.memcpy(out_ptr + off, __mem.load_i64(__mem.ptr_of(rec), 0), rec.len())
@@ -10616,6 +11061,7 @@ fn sqlite_repack_leaf_fast(mut out: Bytes, ps: i64, base: i64, chg_slots: Vec[i6
 fn sqlite_patch_restore(mut db: Sqlite, old_len: i64, ps: i64) {
     if db.file_image.len() != old_len {
         db.file_image.truncate(old_len)
+        pages_resize(mut db.pages, old_len / ps)
     }
     sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, ps)
 }
@@ -10642,6 +11088,7 @@ fn sqlite_patch_alloc_page(mut db: Sqlite, ps: i64) -> i64 {
     let fptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
     __mem.memset(fptr + old_len, 0, ps)
     db.patch_dirty.push(1)
+    pages_resize(mut db.pages, pg1)
     pg1
 }
 
@@ -10789,7 +11236,7 @@ fn sqlite_patch_table_insert(
     var depth: i64 = 0
     while depth < 32 {
         let base = (pg - 1) * ps
-        if pg < 2 || base + ps > db.file_image.len() { return false }
+        if pg < 2 || base + ps > db.file_image.len() || !db_page(mut db, pg) { return false }
         let kind = db.file_image[base]
         if kind == 13 { break }
         if kind != 5 { return false }
@@ -10968,7 +11415,7 @@ fn sqlite_patch_index_insert(
     var depth: i64 = 0
     while depth < 32 {
         let base = (pg - 1) * ps
-        if pg < 2 || base + ps > db.file_image.len() { return false }
+        if pg < 2 || base + ps > db.file_image.len() || !db_page(mut db, pg) { return false }
         let kind = db.file_image[base]
         let is_leaf = kind == 10
         if !is_leaf && kind != 2 { return false }
@@ -11251,7 +11698,7 @@ fn sqlite_patch_updates_inplace(mut db: Sqlite) -> bool {
             let tid = db.blk_tid[bid]
             let rid = db.row_ids[db.blk_row_base[bid] + slot]
             sqlite_encode_table_record(db, tid, bid, slot, mut rec, mut hdr, mut body)
-            let off = sqlite_record_offset(db.file_image, ps, db.file_roots[tid], rid, rec.len(), mut width)
+            let off = sqlite_record_offset(db, db.file_image, ps, db.file_roots[tid], rid, rec.len(), mut width)
             if off < 0 {
                 sqlite_patch_restore(mut db, old_len, ps)
                 db.patch_dirty.clear()
@@ -11347,7 +11794,8 @@ fn sqlite_patch_updates_inplace(mut db: Sqlite) -> bool {
     }
 
     let new_pages = db.file_image.len() / ps
-    if new_pages > old_pages || db.journal_mode != "wal" {
+    // The first transaction of a log has the header page, to repair a torn checkpoint
+    if new_pages > old_pages || db.journal_mode != "wal" || pager_log_empty(db.wal_mark) {
         sqlite_patch_mark_dirty(mut db, 0, old_pages, ps)
         let change = db.file_image.read_u32_be(24) + 1
         db.file_image.write_u32_be(24, change)
@@ -11365,7 +11813,28 @@ fn db_sync_mode(db: Sqlite) -> i64 {
     1
 }
 
+fn db_checkpoint(mut db: Sqlite, wait: i64, mut counts: Vec[i64]) -> i64 {
+    // The pages in the log are enough, unless it turns out to be another log.
+    for attempt in 0..2 {
+        let sparse = db.pages.size != 0
+        var rc = if attempt == 0 { pages_dirty(db.path, wait, mut db.pages, mut db.file_image, db.wal_mark) }
+            else { pages_all(db.path, wait, mut db.pages, mut db.file_image, db.wal_mark) }
+        if rc != 0 { return rc }
+        rc = pager_transact_ex(db.path, -1, db.file_image, db.file_image, Bytes.new(), wait, true, db_sync_mode(db), 0, true, mut db.wal_mark, mut counts)
+        if rc == 0 { pages_stored(mut db.pages) }
+        if rc != SQLITE_BUSY || !sparse || attempt == 1 { return rc }
+    }
+    SQLITE_BUSY
+}
+
 fn db_flush_internal(mut db: Sqlite) -> bool {
+    db.flushing = true
+    let ok = db_flush_image(mut db)
+    db.flushing = false
+    ok
+}
+
+fn db_flush_image(mut db: Sqlite) -> bool {
     if !db_check_open(mut db) { return false }
     if db.is_memory || !db.dirty { return true }
     if db.readonly {
@@ -11375,14 +11844,22 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
     // Incremental in-place DML fast path (INSERT + non-indexed UPDATE):
     // patches only touched B-tree pages and appends new pages at EOF, avoiding
     // full-database rebuilds even on the first commit after opening an existing file.
+    if db.cold_failed != 0 || !db_big_detach(mut db) { return pager_error(mut db, db.cold_failed) }
     if db.page_size >= 4096 && db.file_image.len() >= db.page_size {
         let old_len = db.file_image.len()
         let old_img_ptr = __mem.ptr_of(db.file_image)
-        if sqlite_patch_updates_inplace(mut db) {
+        let patched = sqlite_patch_updates_inplace(mut db)
+        pages_end(mut db.pages)
+        if db.cold_failed != 0 {
+            if patched { sqlite_patch_restore(mut db, old_len, db.page_size) }
+            return pager_error(mut db, db.cold_failed)
+        }
+        if patched {
             if db.wal_mark.len() >= 48 { // a verified log or WAL-index, see rt_sqlite_pager
                 let rc = pager_transact_inplace(db.path, db.writer_fd, db.file_image, db.patch_dirty, db.patch_pgs, db.patch_old, db.patch_hdr,
-                                                old_len, old_img_ptr, db.busy_timeout_ms, db_sync_mode(db), db.wal_threshold, mut db.wal_mark, mut db.patch_wal)
+                                                old_len, old_img_ptr, db.busy_timeout_ms, db_sync_mode(db), db.wal_threshold, mut db.wal_mark, mut db.patch_wal, mut db.pages)
                 if rc == 0 {
+                    db_big_commit(mut db, false)
                     db.loaded_pages = db.file_image.len() / db.page_size
                     db.file_exists = true
                     db.dirty = false
@@ -11395,6 +11872,10 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
             }
             // First commit after open or fast-path miss (e.g. external writer / threshold):
             // commit the already-patched incremental image via full snapshot validation.
+            if db.pages.size != 0 && !db_all_pages(mut db) {
+                sqlite_patch_restore(mut db, old_len, db.page_size)
+                return false
+            }
             let after = db.file_image.slice_copy(0, db.file_image.len())
             sqlite_patch_restore(mut db, old_len, db.page_size)
             if db.journal_mode == "wal" && db.patch_dirty[0] == 0 {
@@ -11408,6 +11889,9 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
             let rc2 = pager_transact_ex(db.path, db.writer_fd, db.file_image, after, db.patch_dirty, db.busy_timeout_ms, false,
                                         db_sync_mode(db), db.wal_threshold, true, mut db.wal_mark, mut counts)
             if rc2 != 0 { return pager_error(mut db, rc2) }
+            pages_whole(mut db.pages)
+            db.pages.untried = true
+            db_big_commit(mut db, false)
             db_drop_image(mut db, after)
             db.file_image = take after
             db.loaded_pages = db.file_image.len() / db.page_size
@@ -11416,16 +11900,20 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
             return true
         }
     }
+    if !db_all_pages(mut db) { return false }
     var roots = Vec.new()
     var dirty_hint = Bytes.new()
     var data = sqlite_patch_updates(db, mut dirty_hint)
     let rebuild = data.len() == 0
     var indexes = Vec.new()
     if rebuild { data = sqlite_build_image(db, mut roots, mut indexes) }
+    if db.cold_failed != 0 { return pager_error(mut db, db.cold_failed) }
     var counts = Vec.new()
     let rc = pager_transact_ex(db.path, db.writer_fd, db.file_image, data, dirty_hint, db.busy_timeout_ms, false,
                                db_sync_mode(db), db.wal_threshold, true, mut db.wal_mark, mut counts)
     if rc != 0 { return pager_error(mut db, rc) }
+    pages_whole(mut db.pages)
+    db.pages.untried = true
     if rebuild {
         db.file_roots = take roots
         db.index_roots = take indexes
@@ -11435,6 +11923,7 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
     }
     db_drop_image(mut db, data)
     db.file_image = take data
+    db_big_commit(mut db, rebuild)
     db.file_exists = true
     db.dirty = false
     true
@@ -11447,11 +11936,11 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
 // Only plans live in the statement cache. Each execution has its own
 // lexical WITH scopes, materialized rows, and borrowed parameter buffers.
 struct SqlRowsSlot {
-    rows: SqliteRows,
+    rows: SqlRows,
 }
 
 struct SqlScopeRows {
-    rows: SqliteRows,
+    rows: SqlRows,
     next: SqlScopeRows,
 }
 
@@ -11501,7 +11990,7 @@ fn sql_query_bindings(plan: SqlPlan, params: SqlParams) -> SqlParams of(plan, pa
         var cache = Vec[SqlRowsSlot].with_capacity(n)
         var scans = Vec[SqlScanSlot].with_capacity(n)
         for i in 0..n {
-            cache.push(SqlRowsSlot { rows: 0 as SqliteRows })
+            cache.push(SqlRowsSlot { rows: 0 as SqlRows })
             scans.push(SqlScanSlot { scan: 0 as SqlQueryScan })
         }
         bound.results = SqlMaterializations {
@@ -11521,10 +12010,88 @@ fn sql_take_names(take s: StrVec) -> StrVec { s }
 fn sql_take_name_map(take m: StrMap) -> StrMap { m }
 fn sql_take_cache(take v: Vec[SqlRowsSlot]) -> Vec[SqlRowsSlot] { v }
 
-fn sql_release_rows(mut rows: SqliteRows) {
+// Structs here refer to each other freely, so the compiler does not free them
+fn sql_free_box(p: i64, bytes: i64) { __rt.free_struct(p, bytes) }
+
+// `rows` and everything in it, when nobody else has it
+fn sql_drop_rows(mut rows: SqlRows) {
+    sql_release_rows(mut rows)
+    sql_free_box(__mem.ptr_of(rows), sizeof(SqlRows))
+}
+
+// The result of a statement, which now belongs to the caller alone
+fn sql_give_rows(mut rows: SqlRows) -> SqliteRows {
+    let names = take rows.col_names; rows.col_names = 0 as StrVec
+    let map = take rows.col_name_map; rows.col_name_map = 0 as StrMap
+    let vals = take rows.vals; rows.vals = 0 as Vec[i64]
+    let tags = take rows.tags; rows.tags = 0 as Bytes
+    let slab = take rows.slab; rows.slab = 0 as Bytes
+    let given = SqliteRows {
+        projection: 0 as SqlProjectionTypes, nrows: rows.nrows, ncols: rows.ncols, col_names: names,
+        col_name_map: map, vals: vals, tags: tags, slab: slab,
+    }
+    sql_release_rows(mut rows)
+    sql_free_box(__mem.ptr_of(rows), sizeof(SqlRows))
+    given
+}
+
+fn sql_drop_params(mut params: SqlParams) {
+    __rt.vec_free(__mem.ptr_of(params.tags))
+    __rt.vec_free(__mem.ptr_of(params.vals))
+    __rt.bytes_free(__mem.ptr_of(params.slab))
+    sql_free_box(__mem.ptr_of(params), sizeof(SqlParams))
+}
+
+// What `sql_query_bindings` added to `args` for the time of a statement
+fn sql_drop_bindings(plan: SqlPlan, mut params: SqlParams, args: SqlParams) {
+    if __mem.ptr_of(params) == __mem.ptr_of(args) { return }
+    if plan.query_count > 0 { sql_release_results(mut params.results) }
+    if plan.common != 0 { sql_free_box(__mem.ptr_of(params.scope), sizeof(SqlScope)) }
+    sql_free_box(__mem.ptr_of(params), sizeof(SqlParams))
+}
+
+// The work space of a context. The database, the expressions and the parameters belong to others.
+fn sql_drop_ctx(mut ctx: EvalCtx) {
+    if ctx == 0 { return }
+    if ctx.joins != 0 {
+        __rt.vec_free(__mem.ptr_of(ctx.joins.deferred))
+        __rt.bytes_free(__mem.ptr_of(ctx.joins.skip_on))
+        for i in 0..ctx.joins.steps.len() { __rt.vec_free(__mem.ptr_of(ctx.joins.steps[i].keys)) }
+        __rt.vec_free(__mem.ptr_of(ctx.joins.steps))
+        __rt.map_free(__mem.ptr_of(ctx.joins.hidden))
+        __rt.map_free(__mem.ptr_of(ctx.joins.merged))
+        __rt.vec_free(__mem.ptr_of(ctx.joins.links))
+        sql_free_box(__mem.ptr_of(ctx.joins), sizeof(SqlJoinBindings))
+    }
+    __rt.vec_free(__mem.ptr_of(ctx.cast_tag))
+    __rt.vec_free(__mem.ptr_of(ctx.columns))
+    __rt.vec_free(__mem.ptr_of(ctx.relations))
+    __rt.vec_free(__mem.ptr_of(ctx.tids))
+    __rt.strvec_free(__mem.ptr_of(ctx.aliases))
+    __rt.vec_free(__mem.ptr_of(ctx.row_bids))
+    __rt.vec_free(__mem.ptr_of(ctx.row_slots))
+    __rt.bytes_free(__mem.ptr_of(ctx.tmp_slab))
+    sql_free_box(__mem.ptr_of(ctx), sizeof(EvalCtx))
+}
+
+// A context that was made with parameters of its own
+fn sql_drop_ctx_all(mut ctx: EvalCtx) {
+    if ctx == 0 { return }
+    sql_drop_params(mut ctx.params)
+    if ctx.check_row != 0 {
+        __rt.vec_free(__mem.ptr_of(ctx.check_row.tags))
+        __rt.vec_free(__mem.ptr_of(ctx.check_row.vals))
+        sql_free_box(__mem.ptr_of(ctx.check_row), sizeof(SqlCheckRow))
+    }
+    sql_drop_ctx(mut ctx)
+}
+
+fn sql_release_rows(mut rows: SqlRows) {
     if rows.projection != 0 {
         if rows.projection.affinity != 0 { let _types = sql_take_bytes(take rows.projection.affinity); rows.projection.affinity = 0 as Bytes }
         if rows.projection.collation != 0 { let _colls = sql_take_bytes(take rows.projection.collation); rows.projection.collation = 0 as Bytes }
+        sql_free_box(__mem.ptr_of(rows.projection), sizeof(SqlProjectionTypes))
+        rows.projection = 0 as SqlProjectionTypes
     }
     if rows.col_names != 0 { let _names = sql_take_names(take rows.col_names); rows.col_names = 0 as StrVec }
     if rows.col_name_map != 0 { let _columns = sql_take_name_map(take rows.col_name_map); rows.col_name_map = 0 as StrMap }
@@ -11535,7 +12102,7 @@ fn sql_release_rows(mut rows: SqliteRows) {
 
 // Release `old` after its rows were copied into `new`, which took over the
 // column types.
-fn sql_replace_rows(mut old: SqliteRows, new: SqliteRows) {
+fn sql_replace_rows(mut old: SqlRows, new: SqlRows) {
     if __mem.ptr_of(old.projection) == __mem.ptr_of(new.projection) { old.projection = 0 as SqlProjectionTypes }
     sql_release_rows(mut old)
 }
@@ -11564,6 +12131,7 @@ fn sql_release_results(mut results: SqlMaterializations) {
     if results.affinities != 0 { let _aff = sql_take_bytes(take results.affinities); results.affinities = 0 as Bytes }
     if results.states != 0 { let _states = sql_take_bytes(take results.states); results.states = 0 as Bytes }
     if results.cache != 0 { let _cache = sql_take_cache(take results.cache); results.cache = 0 as Vec[SqlRowsSlot] }
+    sql_free_box(__mem.ptr_of(results), sizeof(SqlMaterializations))
 }
 
 // Resolving a reference to an outer row makes every intervening query
@@ -11581,13 +12149,13 @@ fn sql_note_outer(mut results: SqlMaterializations, owner: i64) {
 
 // A materialization stays in the cache and is read by everyone who asks for it
 @inline
-fn sql_shared_rows(rows: SqliteRows) -> SqliteRows { __mem.ptr_of(rows) as SqliteRows }
+fn sql_shared_rows(rows: SqlRows) -> SqlRows { __mem.ptr_of(rows) as SqlRows }
 
 // Independent expressions execute once per statement. A correlated
 // materialization belongs to a single outer evaluation. References to a
 // shared CTE inherit the evaluation in which the CTE was defined.
-fn sql_cached_rows(mut results: SqlMaterializations, id: i64, epoch: i64) -> SqliteRows {
-    if results.states[id] != 2 { return 0 as SqliteRows }
+fn sql_cached_rows(mut results: SqlMaterializations, id: i64, epoch: i64) -> SqlRows {
+    if results.states[id] != 2 { return 0 as SqlRows }
     let dependency = results.dependencies[id]
     if dependency == 0 { return sql_shared_rows(results.cache[id].rows) }
     if results.epochs[id] == epoch {
@@ -11595,10 +12163,10 @@ fn sql_cached_rows(mut results: SqlMaterializations, id: i64, epoch: i64) -> Sql
         return sql_shared_rows(results.cache[id].rows)
     }
     var previous = sql_shared_rows(results.cache[id].rows)
-    results.cache[id] = SqlRowsSlot { rows: 0 as SqliteRows }
+    results.cache[id] = SqlRowsSlot { rows: 0 as SqlRows }
     if results.scans[id].scan == 0 { sql_release_rows(mut previous) }
     results.states[id] = 0
-    0 as SqliteRows
+    0 as SqlRows
 }
 
 fn sql_enter_query(mut results: SqlMaterializations, id: i64, epoch: i64) {
@@ -11615,7 +12183,7 @@ const QUERY_IN: i64 = 3
 
 // Only expression subqueries introduce an outer row. FROM subqueries
 // inherit enclosing query rows and cannot see siblings from the same FROM.
-fn ev_subquery(mut ctx: EvalCtx, e: i64, mode: i64) -> SqliteRows {
+fn ev_subquery(mut ctx: EvalCtx, e: i64, mode: i64) -> SqlRows {
     let plan = ctx.ep.queries[ctx.ep.a[e]].plan
     var results = ctx.params.results
     let id = plan.query_id
@@ -11631,7 +12199,7 @@ fn ev_subquery(mut ctx: EvalCtx, e: i64, mode: i64) -> SqliteRows {
     db_nested_query(mut ctx.db, plan, args)
 }
 
-fn db_nested_query(mut db: Sqlite, plan: SqlPlan, args: SqlParams) -> SqliteRows {
+fn db_nested_query(mut db: Sqlite, plan: SqlPlan, args: SqlParams) -> SqlRows {
     if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
     var results = args.results
     let id = plan.query_id
@@ -11660,7 +12228,7 @@ fn db_nested_query(mut db: Sqlite, plan: SqlPlan, args: SqlParams) -> SqliteRows
     rows
 }
 
-fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqliteRows {
+fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqlRows {
     var scope = params.scope
     while scope != 0 {
         let id = scope.common.names.get_or(name, -1)
@@ -11682,7 +12250,7 @@ fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqliteRows {
             // Each cursor of a correlated CTE is evaluated independently.
             // A sibling may still be reading the earlier cursor's rows.
             scope.local = SqlScopeRows { rows: sql_shared_rows(rows), next: (__mem.ptr_of(scope.local) as SqlScopeRows) }
-            results.cache[key] = SqlRowsSlot { rows: 0 as SqliteRows }
+            results.cache[key] = SqlRowsSlot { rows: 0 as SqlRows }
             results.states[key] = 0
         }
         if entry.recursive_start < 0 && entry.columns.len() > 0 {
@@ -11700,10 +12268,10 @@ fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqliteRows {
         }
         return rows
     }
-    0 as SqliteRows
+    0 as SqlRows
 }
 
-fn db_recursive_entry(mut db: Sqlite, entry: SqlCte, params: SqlParams, consumer: SqlPlan) -> SqliteRows {
+fn db_recursive_entry(mut db: Sqlite, entry: SqlCte, params: SqlParams, consumer: SqlPlan) -> SqlRows {
     var results = params.results
     let key = entry.query.query_id
     if results.states[key] != 0 || results.depth >= 64 {
@@ -11722,7 +12290,7 @@ fn db_recursive_entry(mut db: Sqlite, entry: SqlCte, params: SqlParams, consumer
 
 // A SELECT may return duplicate names. Once the result becomes a table,
 // each column needs its own name so the caller can reference it directly.
-fn sql_unique_columns(mut rows: SqliteRows) {
+fn sql_unique_columns(mut rows: SqlRows) {
     if rows.col_name_map.len() == rows.ncols { return }
     rows.col_name_map.clear()
     for i in 0..rows.ncols {
@@ -11753,7 +12321,7 @@ fn sql_unique_columns(mut rows: SqliteRows) {
 // immutable materialized row sets owned solely by this SELECT. A row set
 // uses its zero-based row number as the tuple location.
 fn ev_bind_source(mut ctx: EvalCtx, plan: SqlPlan, slot: i64, name: str, alias: str) -> bool {
-    var rows = 0 as SqliteRows
+    var rows = 0 as SqlRows
     if slot < plan.derived.len() && plan.derived[slot].plan != 0 {
         rows = db_nested_query(mut ctx.db, plan.derived[slot].plan, ctx.params)
     } else if ctx.params.scope != 0 {
@@ -11790,7 +12358,7 @@ fn ev_bind_source(mut ctx: EvalCtx, plan: SqlPlan, slot: i64, name: str, alias: 
 }
 
 @inline
-fn ev_relation(ctx: EvalCtx, tid: i64) -> SqliteRows of(ctx) {
+fn ev_relation(ctx: EvalCtx, tid: i64) -> SqlRows of(ctx) {
     ctx.relations[-tid - 1].rows
 }
 
@@ -12158,7 +12726,7 @@ fn ev_read_excluded(mut ctx: EvalCtx, frame: EvalCtx, ci: i64) {
     ctx.out_src = 0
 }
 
-fn ev_result_cell(mut ctx: EvalCtx, rows: SqliteRows, index: i64) {
+fn ev_result_cell(mut ctx: EvalCtx, rows: SqlRows, index: i64) {
     let tag = rows.tags[index]
     let value = rows.vals[index]
     ctx.out_tag = tag
@@ -12179,8 +12747,9 @@ fn ev_project(mut ctx: EvalCtx, expr: i64) {
     ev_read_cell(mut ctx, ev_column_slot(loc), ev_column_ordinal(loc))
 }
 
-fn db_select_values(db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i64) -> SqliteRows {
+fn db_select_values(db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i64) -> SqlRows {
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     if !ev_bind_columns(mut ctx, plan) { return sqlite_rows_empty() }
     if mode == QUERY_EXISTS { return sql_exists_rows(mut ctx, plan, plan.val_row_starts.len()) }
     let count = if mode == QUERY_SCALAR { 1 } else { plan.val_row_starts.len() }
@@ -12281,7 +12850,7 @@ fn eval_ctx_new(db: Sqlite, ep: ExprPool, params: SqlParams) -> EvalCtx of(db, e
         row_bids: Vec.with_capacity(4), row_slots: Vec.with_capacity(4),
         tmp_slab: Bytes.with_capacity(256),
         out_tag: SQLITE_NULL, out_val: 0, out_src: 0,
-        has_excl: false, excl_tags: Vec.new(), excl_vals: Vec.new(),
+        has_excl: false, excl_tags: 0 as Vec[i64], excl_vals: 0 as Vec[i64], // the values of the row being inserted
     }
 }
 
@@ -12296,7 +12865,7 @@ fn eval_ctx_no_params(db: Sqlite, ep: ExprPool) -> EvalCtx of(db, ep) {
         row_bids: Vec.with_capacity(4), row_slots: Vec.with_capacity(4),
         tmp_slab: Bytes.with_capacity(256),
         out_tag: SQLITE_NULL, out_val: 0, out_src: 0,
-        has_excl: false, excl_tags: Vec.new(), excl_vals: Vec.new(),
+        has_excl: false, excl_tags: 0 as Vec[i64], excl_vals: 0 as Vec[i64], // the values of the row being inserted
     }
 }
 
@@ -12390,7 +12959,8 @@ fn ev_materialize_for_db(mut db: Sqlite, ctx: EvalCtx, tag: i64, val: i64, src: 
 fn db_copy_value(mut dst: Bytes, db: Sqlite, v: i64) -> i64 {
     if hint.unlikely(slab_ref_is_big(v)) {
         let i = v & SLAB_BIG_MASK
-        return slab_append(mut dst, db.big_blobs, db.big_blob_off[i], db.big_blob_len[i])
+        let at = db_big_at(db, i)
+        return slab_append(mut dst, db.big_blobs, at, db.big_blob_len[i])
     }
     slab_append(mut dst, db.blob_arena, slab_ref_off(v), slab_ref_len(v))
 }
@@ -12408,7 +12978,7 @@ fn ev_copy_value(mut dst: Bytes, ctx: EvalCtx, src: i64, v: i64) -> i64 {
 }
 
 @inline
-fn ev_push_to_rows(mut rows: SqliteRows, ctx: EvalCtx, tag: i64, val: i64, src: i64) {
+fn ev_push_to_rows(mut rows: SqlRows, ctx: EvalCtx, tag: i64, val: i64, src: i64) {
     rows.tags.push(tag)
     if tag == SQLITE_TEXT || tag == SQLITE_BLOB {
         rows.vals.push(ev_copy_value(mut rows.slab, ctx, src, val))
@@ -15091,9 +15661,10 @@ fn fp_match_cell(db: Sqlite, params: SqlParams, op: i64, ct: i64, cv: i64, key: 
     fp_cmp_result(op, slab_compare(data, off, len, params.slab, rhs, n))
 }
 
-// Push one table row (given `loc` and `col_map`) into `SqliteRows`
+// Push one table row (given `loc` and `col_map`) into `SqlRows`
 @inline
-fn fp_append_row_loc(db: Sqlite, mut rows: SqliteRows, col_map: Vec[i64], loc: i64) {
+fn fp_append_row_loc(db: Sqlite, mut rows: SqlRows, col_map: Vec[i64], loc: i64) {
+    db_big_relax(db)
     let bid = loc >> BLK_SHIFT
     let slot = loc & BLK_MASK
     let cbase = db.blk_cell_base[bid]
@@ -15120,9 +15691,9 @@ fn fp_append_row_loc(db: Sqlite, mut rows: SqliteRows, col_map: Vec[i64], loc: i
     rows.nrows += 1
 }
 
-// Executes a fast columnar aggregation over PAX 4096-row contiguous column slices!
+// Executes a fast columnar aggregation over PAX 512-row contiguous column slices!
 @hot
-fn fp_exec_col_agg(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn fp_exec_col_agg(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     var rows = sqlite_rows_with_cols(plan.fp_out_names, 1)
     let tid = plan.fp_tid
     let ak = plan.fp_agg_kind
@@ -15345,7 +15916,7 @@ fn fp_pk_loc(db: Sqlite, plan: SqlPlan, params: SqlParams) -> i64 {
     -1
 }
 
-fn fp_exec_pk_select(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn fp_exec_pk_select(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     var rows = sqlite_rows_with_cols(plan.fp_out_names, 1)
     let loc = fp_pk_loc(db, plan, params)
     if loc >= 0 {
@@ -15356,7 +15927,7 @@ fn fp_exec_pk_select(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows
 
 // Fast-path Secondary Index SELECT (`WHERE indexed_col = ?`) -> O(1) SwissTable chain walk!
 @hot
-fn fp_exec_idx_select(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn fp_exec_idx_select(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     var rows = sqlite_rows_with_cols(plan.fp_out_names, 8)
     let key = fp_probe(db, plan, params)
     let rt = key.tag
@@ -15411,7 +15982,7 @@ fn fp_order_before(
 // Walks O(1) SwissTable secondary index, maintains bounded Top-K directly over PAX columns,
 // and materializes ONLY the final K rows!
 @hot
-fn fp_exec_idx_order_limit(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn fp_exec_idx_order_limit(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let key = fp_probe(db, plan, params)
     let rt = key.tag
     let rv = key.val
@@ -15524,7 +16095,7 @@ fn fp_exec_idx_order_limit(db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqli
 
 // Fast-path simple table scan with optional single-column WHERE + LIMIT/OFFSET + sequential-PK early stop!
 @hot
-fn fp_exec_simple_scan(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn fp_exec_simple_scan(db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let tid = plan.fp_tid
     var lim: i64 = -1
     var off: i64 = 0
@@ -15655,7 +16226,7 @@ fn fp_exec_simple_scan_to_json(db: Sqlite, plan: SqlPlan, params: SqlParams) -> 
                         let v = db.cell_vals[idx]
                         if hint.unlikely(slab_ref_is_big(v)) {
                             let bi = v & SLAB_BIG_MASK
-                            json_push_escaped(mut sb, db.big_blobs, db.big_blob_off[bi], db.big_blob_len[bi])
+                            json_push_escaped(mut sb, db.big_blobs, db_big_at(db, bi), db.big_blob_len[bi])
                         } else {
                             json_push_escaped(mut sb, db.blob_arena, slab_ref_off(v), slab_ref_len(v))
                         }
@@ -15681,7 +16252,7 @@ fn fp_exec_simple_scan_to_json(db: Sqlite, plan: SqlPlan, params: SqlParams) -> 
 }
 
 // Virtual query for `sqlite_master` / `sqlite_schema`
-fn db_query_sqlite_schema(db: Sqlite, plan: SqlPlan) -> SqliteRows {
+fn db_query_sqlite_schema(db: Sqlite, plan: SqlPlan) -> SqlRows {
     var roots = db.file_roots
     var indexes = db.index_roots
     if db.dirty {
@@ -15773,7 +16344,7 @@ fn ev_can_probe(ctx: EvalCtx, e: i64, right: i64) -> bool {
 
 // Bind sort keys once. A qualified reference must resolve to its actual
 // source column even when several projected columns share the same name.
-fn ev_sort_column(ctx: EvalCtx, raw_e: i64, rows: SqliteRows, outputs: Vec[i64]) -> i64 {
+fn ev_sort_column(ctx: EvalCtx, raw_e: i64, rows: SqlRows, outputs: Vec[i64]) -> i64 {
     var e = raw_e
     while e >= 0 && ctx.ep.kind[e] == EX_COLLATE { e = ctx.ep.a[e] }
     if e < 0 { return -1 }
@@ -15830,7 +16401,7 @@ fn ev_select_outputs(ctx: EvalCtx, plan: SqlPlan, mut out_exprs: Vec[i64], mut o
 // index. An ORDER BY clause adds a stable min-heap of pending row indices,
 // so it changes traversal order, not just the order of the finished result.
 struct SqlWorkQueue {
-    rows: SqliteRows,
+    rows: SqlRows,
     head: i64,
     order: Vec[i64],
     desc: Vec[i64],
@@ -15900,7 +16471,7 @@ fn sql_queue_pop(mut q: SqlWorkQueue) -> i64 {
 
 // Hash equality is only a candidate. Recheck every typed cell, including
 // integer/real pairs above 2^53, NULLs, and BLOBs with embedded zeroes.
-fn sql_row_hash(rows: SqliteRows, r: i64) -> i64 {
+fn sql_row_hash(rows: SqlRows, r: i64) -> i64 {
     var key: i64 = 0
     for i in 0..rows.ncols {
         let idx = r * rows.ncols + i
@@ -15915,7 +16486,7 @@ fn sql_row_hash(rows: SqliteRows, r: i64) -> i64 {
     key
 }
 
-fn sql_rows_equal(rows: SqliteRows, a: i64, b: i64) -> bool {
+fn sql_rows_equal(rows: SqlRows, a: i64, b: i64) -> bool {
     for i in 0..rows.ncols {
         let x = a * rows.ncols + i
         let y = b * rows.ncols + i
@@ -15966,7 +16537,7 @@ fn sql_queue_push(mut q: SqlWorkQueue, mark: i64, mut db: Sqlite) {
     q.heap[i] = row
 }
 
-fn sql_recursive_bind(mut ctx: EvalCtx, plan: SqlPlan, name: str, rows: SqliteRows) -> i64 {
+fn sql_recursive_bind(mut ctx: EvalCtx, plan: SqlPlan, name: str, rows: SqlRows) -> i64 {
     var cursor: i64 = -1
     for slot in 0..(plan.join_tables.len() + 1) {
         let source = if slot == 0 { plan.table_name } else { plan.join_tables.get(slot - 1) }
@@ -15988,12 +16559,14 @@ fn sql_recursive_bind(mut ctx: EvalCtx, plan: SqlPlan, name: str, rows: SqliteRo
 fn sql_row_matches(mut ctx: EvalCtx, expr: i64) -> bool {
     if expr < 0 { return true }
     ctx.tmp_slab.clear()
+    db_big_relax(ctx.db)
     ev_eval(mut ctx, expr)
     ev_is_truthy(ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
 }
 
-fn sql_project_row(mut ctx: EvalCtx, outputs: Vec[i64], mut dest: SqliteRows) {
+fn sql_project_row(mut ctx: EvalCtx, outputs: Vec[i64], mut dest: SqlRows) {
     ctx.tmp_slab.clear()
+    db_big_relax(ctx.db)
     for k in 0..outputs.len() {
         ev_project(mut ctx, outputs[k])
         ev_push_to_rows(mut dest, ctx, ctx.out_tag, ctx.out_val, ctx.out_src)
@@ -16277,6 +16850,8 @@ fn sql_close_steps(steps: Vec[SqlRecursiveStep]) {
     for i in 0..steps.len() {
         var idx = steps[i].index
         if idx != 0 { sql_close_lookup(mut idx) }
+        var ctx = steps[i].ctx
+        sql_drop_ctx(mut ctx)
     }
 }
 
@@ -16377,7 +16952,7 @@ fn sql_same_expr(a: ExprPool, x: i64, b: ExprPool, y: i64) -> bool {
     k == EX_BIN
 }
 
-fn sql_compound_column(plan: SqlPlan, seed: SqliteRows, raw_e: i64) -> i64 {
+fn sql_compound_column(plan: SqlPlan, seed: SqlRows, raw_e: i64) -> i64 {
     var e = raw_e
     while e >= 0 && plan.ep.kind[e] == EX_COLLATE { e = plan.ep.a[e] }
     if e < 0 { return -1 }
@@ -16401,7 +16976,7 @@ fn sql_compound_column(plan: SqlPlan, seed: SqliteRows, raw_e: i64) -> i64 {
     -1
 }
 
-fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: SqlPlan) -> SqliteRows {
+fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: SqlPlan) -> SqlRows {
     let plan = entry.query
     let start = entry.recursive_start
     let params = sql_query_bindings(plan, args)
@@ -16439,6 +17014,7 @@ fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: S
         }
     }
     var limits = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut limits) }
     let limit = sql_limit_value(mut limits, plan.limit_expr)
     var skip = sql_limit_value(mut limits, plan.offset_expr)
     if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
@@ -16515,6 +17091,7 @@ fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: S
     // Direct SELECTs with LIMIT can stop production as soon as the final
     // matching row is read, even if the UNION ALL source has no end.
     var reader = 0 as EvalCtx
+    defer { sql_drop_ctx(mut reader) }
     var outputs = Vec.new()
     var cols = StrVec.new()
     var take_n: i64 = -1
@@ -16595,7 +17172,7 @@ struct SqlQueryScan {
     ctx: EvalCtx,
     index: SqlLookup,
     outputs: Vec[i64],
-    rows: SqliteRows,
+    rows: SqlRows,
     skip: i64,
     limit: i64,
 }
@@ -16653,7 +17230,7 @@ fn sql_probe_collation(ctx: EvalCtx, loc: i64) -> i64 {
     db_col_coll(ctx.db, tid, col)
 }
 
-fn sql_project_types(mut rows: SqliteRows, ctx: EvalCtx, outputs: Vec[i64]) {
+fn sql_project_types(mut rows: SqlRows, ctx: EvalCtx, outputs: Vec[i64]) {
     var types = Bytes.zeroed(outputs.len())
     var colls = Bytes.zeroed(outputs.len())
     for i in 0..outputs.len() {
@@ -16703,7 +17280,7 @@ fn sql_scan_row(mut scan: SqlQueryScan, mut ctx: EvalCtx, plan: SqlPlan, loc: i6
     ctx.params.expr_mode == QUERY_SCALAR || scan.rows.nrows == scan.limit || ctx.db.last_code != SQLITE_OK
 }
 
-fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     var results = params.results
     let id = plan.query_id
     var scan = results.scans[id].scan
@@ -16783,7 +17360,7 @@ fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlite
     sql_shared_rows(scan.rows)
 }
 
-fn sql_exists_rows(mut ctx: EvalCtx, plan: SqlPlan, count: i64) -> SqliteRows {
+fn sql_exists_rows(mut ctx: EvalCtx, plan: SqlPlan, count: i64) -> SqlRows {
     let limit = sql_limit_value(mut ctx, plan.limit_expr)
     let skip = sql_limit_value(mut ctx, plan.offset_expr)
     var rows = sqlite_rows_empty()
@@ -16795,7 +17372,7 @@ fn sql_exists_rows(mut ctx: EvalCtx, plan: SqlPlan, count: i64) -> SqliteRows {
 // expressions can combine windows with different orderings. A grouped row
 // stores the head of its aggregate chain instead of a physical tuple id.
 struct SqlWindowData {
-    values: SqliteRows,
+    values: SqlRows,
     row: i64,
     perm: Vec[i64],
     tuples: Vec[i64],
@@ -16908,6 +17485,7 @@ fn sql_frame_edge(mut ctx: EvalCtx, bound: SqlWindowBound, unit: i64) -> SqlFram
     var v: i64 = 0
     if bound.expr >= 0 {
         ctx.tmp_slab.clear()
+        db_big_relax(ctx.db)
         ev_eval(mut ctx, bound.expr)
         tag = ctx.out_tag
         v = ctx.out_val
@@ -16994,7 +17572,7 @@ fn sql_frame_excluded(mode: i64, row: i64, item: i64, first: i64, end: i64) -> b
     false
 }
 
-fn sql_window_args(mut ctx: EvalCtx, call: SqlWindowSlot) -> SqliteRows {
+fn sql_window_args(mut ctx: EvalCtx, call: SqlWindowSlot) -> SqlRows {
     let e = call.expr
     let argc = ctx.ep.b[e]
     let count = ctx.window.perm.len()
@@ -17015,7 +17593,7 @@ fn sql_window_args(mut ctx: EvalCtx, call: SqlWindowSlot) -> SqliteRows {
     args
 }
 
-fn sql_window_argument(mut ctx: EvalCtx, args: SqliteRows, idx: i64, fallback: i64) -> i64 {
+fn sql_window_argument(mut ctx: EvalCtx, args: SqlRows, idx: i64, fallback: i64) -> i64 {
     let tag = args.tags[idx]
     let value = args.vals[idx]
     if tag == SQLITE_INT { return value }
@@ -17031,7 +17609,7 @@ fn sql_window_argument(mut ctx: EvalCtx, args: SqliteRows, idx: i64, fallback: i
     fallback
 }
 
-fn sql_window_copy(mut output: SqliteRows, dst: i64, args: SqliteRows, src: i64) {
+fn sql_window_copy(mut output: SqlRows, dst: i64, args: SqlRows, src: i64) {
     if src < 0 { return }
     let tag = args.tags[src]
     let value = args.vals[src]
@@ -17039,7 +17617,7 @@ fn sql_window_copy(mut output: SqliteRows, dst: i64, args: SqliteRows, src: i64)
     output.vals[dst] = if tag == SQLITE_TEXT || tag == SQLITE_BLOB { copy_value(mut output.slab, args.slab, value) } else { value }
 }
 
-fn sql_window_value(mut ctx: EvalCtx, args: SqliteRows, code: i64, row: i64, lo: i64, hi: i64, peer: i64, after: i64, exclude: i64) -> i64 {
+fn sql_window_value(mut ctx: EvalCtx, args: SqlRows, code: i64, row: i64, lo: i64, hi: i64, peer: i64, after: i64, exclude: i64) -> i64 {
     var nth: i64 = 1
     if code == WIN_NTH {
         nth = sql_window_argument(mut ctx, args, row * args.ncols + 1, -1)
@@ -17081,7 +17659,7 @@ fn sql_window_reset(mut acc: SqlWindowAcc) {
     acc.front = 0
 }
 
-fn sql_window_change(mut ctx: EvalCtx, mut acc: SqlWindowAcc, args: SqliteRows, code: i64, item: i64, remove: bool, coll: i64) {
+fn sql_window_change(mut ctx: EvalCtx, mut acc: SqlWindowAcc, args: SqlRows, code: i64, item: i64, remove: bool, coll: i64) {
     var tag = args.tags[item]
     if tag == SQLITE_NULL { return }
     acc.count += if remove { -1 } else { 1 }
@@ -17131,7 +17709,7 @@ fn sql_window_change(mut ctx: EvalCtx, mut acc: SqlWindowAcc, args: SqliteRows, 
     acc.sum = next
 }
 
-fn sql_window_result(mut out: SqliteRows, dst: i64, acc: SqlWindowAcc, args: SqliteRows, code: i64) {
+fn sql_window_result(mut out: SqlRows, dst: i64, acc: SqlWindowAcc, args: SqlRows, code: i64) {
     if code == AGG_COUNT || code == AGG_COUNT_STAR {
         out.tags[dst] = SQLITE_INT
         out.vals[dst] = acc.count
@@ -17149,7 +17727,7 @@ fn sql_window_result(mut out: SqliteRows, dst: i64, acc: SqlWindowAcc, args: Sql
     }
 }
 
-fn sql_window_append(mut ctx: EvalCtx, mut buf: Bytes, args: SqliteRows, i: i64) {
+fn sql_window_append(mut ctx: EvalCtx, mut buf: Bytes, args: SqlRows, i: i64) {
     let tag = args.tags[i]
     let v = args.vals[i]
     if tag == SQLITE_TEXT || tag == SQLITE_BLOB {
@@ -17159,7 +17737,7 @@ fn sql_window_append(mut ctx: EvalCtx, mut buf: Bytes, args: SqliteRows, i: i64)
     } else if tag != SQLITE_NULL { buf.push_str(ev_to_str(ctx, tag, v, 0)) }
 }
 
-fn sql_window_concat(mut ctx: EvalCtx, args: SqliteRows, dst: i64, lo: i64, hi: i64, row: i64, peer: i64, after: i64, exclude: i64) {
+fn sql_window_concat(mut ctx: EvalCtx, args: SqlRows, dst: i64, lo: i64, hi: i64, row: i64, peer: i64, after: i64, exclude: i64) {
     var buf = Bytes.new()
     var any = false
     for item in lo..hi {
@@ -17322,7 +17900,7 @@ fn sql_compute_windows(mut ctx: EvalCtx, tuples: Vec[i64], groups: Vec[i64], cou
     let calls = ctx.ep.windows.calls
     let width = calls.len()
     let cells = count * width
-    var values = SqliteRows {
+    var values = SqlRows {
         projection: 0 as SqlProjectionTypes,
         ncols: width, nrows: count, tags: Bytes.zeroed(cells), vals: Vec.zeroed(cells),
         col_names: StrVec.new(), col_name_map: StrMap.new(), slab: Bytes.new(),
@@ -17346,7 +17924,7 @@ fn sql_compute_windows(mut ctx: EvalCtx, tuples: Vec[i64], groups: Vec[i64], cou
     if keys != 0 { sql_free_window_order(mut keys) }
 }
 
-fn sql_window_project(mut ctx: EvalCtx, mut rows: SqliteRows, outputs: Vec[i64], tuples: Vec[i64], groups: Vec[i64], count: i64) {
+fn sql_window_project(mut ctx: EvalCtx, mut rows: SqlRows, outputs: Vec[i64], tuples: Vec[i64], groups: Vec[i64], count: i64) {
     sql_compute_windows(mut ctx, tuples, groups, count)
     if ctx.db.last_code != SQLITE_OK { return }
     for r in 0..count {
@@ -17363,12 +17941,12 @@ fn sql_window_cleanup(mut ctx: EvalCtx) {
 }
 
 // Collects all matching row-loc tuples across 1..N joined tables (uses O(N+M) Hash Join for equi-joins!)
-fn db_exec_select_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_exec_select_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let mode = if plan.query_id >= 0 && plan.query_id == params.expr_id { params.expr_mode } else { 0 }
     db_exec_select_mode(mut db, plan, params, mode)
 }
 
-fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i64) -> SqliteRows {
+fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i64) -> SqlRows {
     let exists = mode == QUERY_EXISTS
     let windowed = sp_window_count(plan.ep) > 0 && !exists
     if plan.val_row_starts.len() != 0 { return db_select_values(db, plan, params, mode) }
@@ -17382,6 +17960,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
     if str.len(plan.table_name) == 0 && plan.derived.len() == 0 {
         var rows = sqlite_rows_with_cols(plan.proj_aliases, 1)
         var ctx = eval_ctx_new(db, plan.ep, params)
+        defer { sql_drop_ctx(mut ctx) }
         if !ev_bind_columns(mut ctx, plan) { return sqlite_rows_empty() }
         if mode != QUERY_EXISTS { sql_project_types(mut rows, ctx, plan.proj_exprs) }
         var has_row = true
@@ -17422,6 +18001,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
         }
     }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     defer { if windowed { sql_window_cleanup(mut ctx) } }
     if !ev_bind_source(mut ctx, plan, 0, plan.table_name, plan.table_alias) { return sqlite_rows_empty() }
     let tid0 = ctx.tids[0]
@@ -17450,6 +18030,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
                 if nj == 0 && plan.where_expr >= 0 {
                     ctx.row_bids[0] = bid; ctx.row_slots[0] = s
                     ctx.tmp_slab.clear()
+                    db_big_relax(ctx.db)
                     ev_eval(mut ctx, plan.where_expr)
                     if !ev_is_truthy(ctx, ctx.out_tag, ctx.out_val, ctx.out_src) { s += 1; continue }
                 }
@@ -17528,6 +18109,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
                     ti += 1
                 }
                 ctx.tmp_slab.clear()
+                db_big_relax(ctx.db)
                 var ksb = StringBuilder.with_capacity(32)
                 var gi: i64 = 0
                 while gi < plan.group_exprs.len() {
@@ -17567,6 +18149,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
         var gid: i64 = 0
         while gid < grp_head.len() {
             ctx.tmp_slab.clear()
+            db_big_relax(ctx.db)
             ctx.group.head = grp_head[gid]
             ctx.group.first = grp_head[gid]
             ev_group_row(mut ctx, grp_head[gid])
@@ -17602,6 +18185,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
                 ti += 1
             }
             ctx.tmp_slab.clear()
+            db_big_relax(ctx.db)
             var oi: i64 = 0
             while oi < n_out {
                 ev_project(mut ctx, out_exprs[oi])
@@ -17669,6 +18253,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
                             ti += 1
                         }
                         ctx.tmp_slab.clear()
+                        db_big_relax(ctx.db)
                     }
                     ev_eval(mut ctx, oe)
                     key_tags.push(ctx.out_tag)
@@ -17700,7 +18285,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
     sqlite_limit_rows(take rows, plan, mut ctx)
 }
 
-fn sqlite_limit_rows(take input: SqliteRows, plan: SqlPlan, mut ctx: EvalCtx) -> SqliteRows {
+fn sqlite_limit_rows(take input: SqlRows, plan: SqlPlan, mut ctx: EvalCtx) -> SqlRows {
     var rows = take input
     // 6. LIMIT / OFFSET slicing
     if plan.limit_expr >= 0 || plan.offset_expr >= 0 {
@@ -17735,7 +18320,7 @@ fn sqlite_limit_rows(take input: SqliteRows, plan: SqlPlan, mut ctx: EvalCtx) ->
 
 // Set operations compare typed cells, including embedded NULs in blobs.
 // The sorted permutation also gives SQLite's key order for distinct sets.
-fn sqlite_set_rows(take left: SqliteRows, right: SqliteRows, op: i64) -> SqliteRows {
+fn sqlite_set_rows(take left: SqlRows, right: SqlRows, op: i64) -> SqlRows {
     var rows = take left
     let boundary = rows.nrows
     for r in 0..right.nrows { copy_row_between(right, r, mut rows) }
@@ -17778,7 +18363,7 @@ fn sqlite_set_rows(take left: SqliteRows, right: SqliteRows, op: i64) -> SqliteR
     out
 }
 
-fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     var rows = sqlite_rows_empty()
     // Without an offset, a UNION has a row as soon as any term has one.
     // EXCEPT and INTERSECT still require actual values for set membership.
@@ -17789,6 +18374,7 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
         }
         if union_only {
             var limits = eval_ctx_new(db, plan.ep, params)
+            defer { sql_drop_ctx(mut limits) }
             if sql_limit_value(mut limits, plan.limit_expr) == 0 { return rows }
             for i in 0..plan.terms.len() {
                 let term = db_exec_select_mode(mut db, plan.terms[i].plan, params, QUERY_EXISTS)
@@ -17811,6 +18397,7 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
         }
     }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     if plan.order_exprs.len() > 0 {
         var columns = Vec.new()
         var eff_desc = Vec.new()
@@ -17849,7 +18436,7 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
     sqlite_limit_rows(take rows, plan, mut ctx)
 }
 
-fn copy_row_between(src: SqliteRows, r: i64, mut dst: SqliteRows) {
+fn copy_row_between(src: SqlRows, r: i64, mut dst: SqlRows) {
     let nc = src.ncols
     let base = r * nc
     var c: i64 = 0
@@ -18073,7 +18660,7 @@ fn ev_aggregate(mut ctx: EvalCtx, e: i64, ak: i64) {
     }
 }
 
-fn db_exec_select_sql(mut db: Sqlite, sql: str, params: SqlParams) -> SqliteRows {
+fn db_exec_select_sql(mut db: Sqlite, sql: str, params: SqlParams) -> SqlRows {
     var plan = sp_parse_stmt(sql)
     if !plan.valid {
         db_set_err(mut db, SQLITE_ERROR, plan.err)
@@ -18082,14 +18669,29 @@ fn db_exec_select_sql(mut db: Sqlite, sql: str, params: SqlParams) -> SqliteRows
     db_exec_plan_rows(mut db, mut plan, params)
 }
 
-// General UPDATE / DELETE / INSERT / DDL / PRAGMA dispatcher returning `SqliteRows` (for RETURNING / SELECT / PRAGMA)
-fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> SqliteRows {
+// General UPDATE / DELETE / INSERT / DDL / PRAGMA dispatcher returning `SqlRows` (for RETURNING / SELECT / PRAGMA)
+// Runs a statement. Outside a transaction, a write that another connection got
+// ahead of starts over on the new snapshot until the busy timeout.
+fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> SqlRows {
+    let again = !db.is_memory && db.tx_depth == 0 && db.busy_timeout_ms > 0 &&
+        (plan.kind == SK_INSERT || plan.kind == SK_UPDATE || plan.kind == SK_DELETE)
+    let start = if again { pager_clock() } else { 0 }
+    var rows = db_exec_plan_once(mut db, mut plan, args)
+    while hint.unlikely(again && db.last_code == SQLITE_BUSY && db.tx_depth == 0) &&
+          pager_retry(start, db.busy_timeout_ms) {
+        sql_drop_rows(mut rows)
+        rows = db_exec_plan_once(mut db, mut plan, args)
+    }
+    rows
+}
+
+fn db_exec_plan_once(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> SqlRows {
     if !db_check_open(mut db) { return sqlite_rows_empty() }
     db_clear_err(mut db)
     var params = sql_query_bindings(plan, args)
     let view_mark = db.view_runs.len()
     defer {
-        if plan.query_count > 0 { sql_release_results(mut params.results) }
+        sql_drop_bindings(plan, mut params, args)
         while db.view_runs.len() > view_mark {
             let j = db.view_runs.len() - 1
             var result = db.view_runs[j].results
@@ -18112,7 +18714,18 @@ fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> Sqli
         if plan.schema_gen != db.schema_gen { plan_compile_fast_paths(db, mut plan) }
     }
     if !write || !plan.valid || plan.is_explain {
-        let rows = db_run_plan(mut db, mut plan, params)
+        var rows = db_run_plan(mut db, mut plan, params)
+        // Another connection replaced the snapshot while this read from it
+        var tries = 0
+        while hint.unlikely(db.cold_failed == SQLITE_BUSY) && db.tx_depth == 0 && plan.kind == SK_SELECT && tries < 20 {
+            tries += 1
+            sql_drop_rows(mut rows)
+            db_clear_err(mut db)
+            if !db_refresh(mut db) { return sqlite_rows_empty() }
+            if plan.schema_gen != db.schema_gen { plan_compile_fast_paths(db, mut plan) }
+            rows = db_run_plan(mut db, mut plan, params)
+        }
+        if hint.unlikely(db.cold_failed != 0) { let _ = pager_error(mut db, db.cold_failed) }
         if hint.unlikely(db.last_code != SQLITE_OK) { return sqlite_rows_empty() }
         return rows
     }
@@ -18140,6 +18753,7 @@ fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> Sqli
         db_fk_prepare_actions(mut db)
     }
     let result = db_run_plan(mut db, mut plan, params)
+    if db.cold_failed != 0 && db.last_code == SQLITE_OK { let _ = pager_error(mut db, db.cold_failed) }
     if db.last_code == SQLITE_OK && db.foreign_keys && db.fks.len() > 0 { db_fk_statement(mut db, plan, mark) }
     if db.last_code == SQLITE_OK && (object_ddl || (plan.kind >= SK_CREATE_TABLE && plan.kind <= SK_ALTER_TABLE)) && schema != db.schema_gen {
         db_log_undo(mut db, UNDO_SCHEMA_COOKIE, db.schema_cookie, 0, 0, 0)
@@ -18164,7 +18778,7 @@ fn db_exec_plan_rows(mut db: Sqlite, mut plan: SqlPlan, args: SqlParams) -> Sqli
     sqlite_rows_empty()
 }
 
-fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqlRows {
     if !plan.valid {
         db_set_err(mut db, SQLITE_ERROR, plan.err)
         return sqlite_rows_empty()
@@ -18182,8 +18796,8 @@ fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqliteRo
         if plan.fast_path == FP_PK_SELECT { det = str.concat("SEARCH ", str.concat(plan.table_name, " USING INTEGER PRIMARY KEY (rowid=?) [O(1) PAX]")) }
         else if plan.fast_path == FP_IDX_SELECT { det = str.concat("SEARCH ", str.concat(plan.table_name, " USING INDEX [O(1) SwissTable]")) }
         else if plan.fast_path == FP_IDX_ORDER_LIMIT { det = str.concat("SEARCH ", str.concat(plan.table_name, " USING INDEX [ORDER BY]")) }
-        else if plan.fast_path == FP_COL_AGG { det = str.concat("COLUMNAR AGGREGATE ", str.concat(plan.table_name, " [PAX 4096-row SIMD]")) }
-        else if plan.fast_path == FP_SIMPLE_SCAN { det = str.concat("SCAN ", str.concat(plan.table_name, " [PAX 4096-row]")) }
+        else if plan.fast_path == FP_COL_AGG { det = str.concat("COLUMNAR AGGREGATE ", str.concat(plan.table_name, " [PAX 512-row SIMD]")) }
+        else if plan.fast_path == FP_SIMPLE_SCAN { det = str.concat("SCAN ", str.concat(plan.table_name, " [PAX 512-row]")) }
         else if plan.fast_path == FP_INSERT_FAST { det = str.concat("FAST INSERT ", str.concat(plan.table_name, " [PAX direct append]")) }
         else if plan.fast_path == FP_PK_UPDATE { det = str.concat("SEARCH UPDATE ", str.concat(plan.table_name, " USING INTEGER PRIMARY KEY")) }
         else if plan.fast_path == FP_PK_DELETE { det = str.concat("SEARCH DELETE ", str.concat(plan.table_name, " USING INTEGER PRIMARY KEY")) }
@@ -18252,6 +18866,7 @@ fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqliteRo
         }
         if plan.pragma_arg_expr >= 0 {
             var ctx = eval_ctx_new(db, plan.ep, params)
+            defer { sql_drop_ctx(mut ctx) }
             ev_eval(mut ctx, plan.pragma_arg_expr)
             if ctx.out_tag != SQLITE_TEXT {
                 db_set_err(mut db, SQLITE_ERROR, "VACUUM INTO requires a text file path")
@@ -18454,7 +19069,7 @@ fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqliteRo
             while ci < src_rows.ncols {
                 if ci > 0 { ddl.push_str(", ") }
                 ddl.push_byte(34)
-                ddl.push_str(str.replace_all(src_rows.col_name(ci), "\"", "\"\""))
+                ddl.push_str(str.replace_all(src_rows.col_names.get(ci), "\"", "\"\""))
                 ddl.push_byte(34)
                 ci += 1
             }
@@ -18995,7 +19610,7 @@ fn db_returning_names(db: Sqlite, plan: SqlPlan, tid: i64) -> StrVec {
     names
 }
 
-fn db_returning_row(mut rows: SqliteRows, mut ctx: EvalCtx, plan: SqlPlan) {
+fn db_returning_row(mut rows: SqlRows, mut ctx: EvalCtx, plan: SqlPlan) {
     let db = ctx.db
     let tid = ctx.tids[0]
     let bid = ctx.row_bids[0]
@@ -19162,7 +19777,7 @@ fn db_conflict_loc(db: Sqlite, tid: i64, key: i64, tags: Vec, vals: Vec) -> i64 
 // View writes operate on a stable SELECT snapshot. INSTEAD OF programs do
 // the actual writes, so changes() stays zero while total_changes() includes
 // the commands in the body. No temporary schema objects are created.
-fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i64) -> SqliteRows {
+fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i64) -> SqlRows {
     if !db_has_trigger(db, plan.table_name, plan.kind) {
         db_set_err(mut db, SQLITE_ERROR, "cannot modify view without an INSTEAD OF trigger: " + plan.table_name)
         return sqlite_rows_empty()
@@ -19172,7 +19787,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
         return sqlite_rows_empty()
     }
     let insert = plan.kind == SK_INSERT
-    var rows = 0 as SqliteRows
+    var rows = 0 as SqlRows
     if insert {
         let shape = db_source_shape(db, plan.table_name, 0 as SqlScope, 0)
         if shape.err != "" { db_set_err(mut db, SQLITE_ERROR, shape.err); return sqlite_rows_empty() }
@@ -19209,7 +19824,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
             return sqlite_rows_empty()
         }
     }
-    var source = 0 as SqliteRows
+    var source = 0 as SqlRows
     var count = if insert { plan.val_row_starts.len() } else { rows.nrows }
     if insert && plan.insert_query != 0 {
         source = db_nested_query(mut db, plan.insert_query, params)
@@ -19221,6 +19836,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
         count = source.nrows
     }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     ctx.relations.push(SqlRowsSlot { rows: sql_shared_rows(rows) })
     ctx.tids.push(-1); ctx.ntables = 1
     ctx.aliases.push(if plan.table_alias == "" { plan.table_name } else { plan.table_alias })
@@ -19307,7 +19923,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
     result
 }
 
-fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let tid = db_find_table(db, plan.table_name)
     if tid < 0 {
         db_set_err(mut db, SQLITE_ERROR, str.concat("no such table: ", plan.table_name))
@@ -19346,6 +19962,7 @@ fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
     let has_ret = plan.ret_exprs.len() > 0
     var ret_rows = if has_ret { sqlite_rows_with_cols(db_returning_names(db, plan, tid), plan.val_row_starts.len()) } else { sqlite_rows_empty() }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     ctx.tids.push(tid); ctx.aliases.push(plan.table_name); ctx.row_bids.push(-1); ctx.row_slots.push(0); ctx.ntables = 1
     if !db_validate_subqueries(mut ctx, plan) { return sqlite_rows_empty() }
 
@@ -19356,7 +19973,7 @@ fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
 
     // Read the complete source snapshot before modifying the destination,
     // then use the same constraints, UPSERT, and RETURNING path as VALUES.
-    var src_rows = 0 as SqliteRows
+    var src_rows = 0 as SqlRows
     var count = plan.val_row_starts.len()
     if plan.insert_query != 0 {
         src_rows = db_nested_query(mut db, plan.insert_query, params)
@@ -19629,7 +20246,7 @@ fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
     ret_rows
 }
 
-fn db_exec_update_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_exec_update_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let tid = db_find_table(db, plan.table_name)
     if tid < 0 {
         db_set_err(mut db, SQLITE_ERROR, str.concat("no such table: ", plan.table_name))
@@ -19730,6 +20347,7 @@ fn db_exec_update_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
     let has_ret = plan.ret_exprs.len() > 0
     var ret_rows = if has_ret { sqlite_rows_with_cols(db_returning_names(db, plan, tid), 16) } else { sqlite_rows_empty() }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     let nj = plan.join_tables.len()
     ctx.tids.push(tid); ctx.aliases.push(plan.table_alias); ctx.row_bids.push(-1); ctx.row_slots.push(0); ctx.ntables = 1
     if nj > 0 {
@@ -20015,7 +20633,7 @@ fn db_exec_update_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
     ret_rows
 }
 
-fn db_exec_delete_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_exec_delete_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let tid = db_find_table(db, plan.table_name)
     if tid < 0 {
         db_set_err(mut db, SQLITE_ERROR, str.concat("no such table: ", plan.table_name))
@@ -20033,6 +20651,7 @@ fn db_exec_delete_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
     let has_ret = plan.ret_exprs.len() > 0
     var ret_rows = if has_ret { sqlite_rows_with_cols(db_returning_names(db, plan, tid), 16) } else { sqlite_rows_empty() }
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     ctx.tids.push(tid); ctx.aliases.push(plan.table_alias); ctx.row_bids.push(-1); ctx.row_slots.push(0); ctx.ntables = 1
     if !db_validate_subqueries(mut ctx, plan) { return sqlite_rows_empty() }
     var to_del = Vec.with_capacity(16)
@@ -20210,7 +20829,7 @@ fn db_run_integrity_check(db: Sqlite, check_indexes: bool) -> StrVec {
                             if ct == SQLITE_TEXT || ct == SQLITE_BLOB {
                                 if slab_ref_is_big(cv) {
                                     let bi = cv & SLAB_BIG_MASK
-                                    if bi < 0 || bi >= db.big_blob_off.len() || db.big_blob_off[bi] + db.big_blob_len[bi] > db.big_blobs.len() {
+                                    if bi < 0 || bi >= db.big_blob_off.len() || (db.big_blob_off[bi] >= 0 && db.big_blob_off[bi] + db.big_blob_len[bi] > db.big_blobs.len()) {
                                         errs.push(str.concat("table ", str.concat(tname, str.concat(": corrupt big-blob ref at rowid ", str.from_i64(rid)))))
                                     }
                                 } else {
@@ -20389,17 +21008,17 @@ fn db_run_integrity_check(db: Sqlite, check_indexes: bool) -> StrVec {
     errs
 }
 
-fn meta_int(mut rows: SqliteRows, v: i64) {
+fn meta_int(mut rows: SqlRows, v: i64) {
     rows.tags.push(SQLITE_INT)
     rows.vals.push(v)
 }
 
-fn meta_text(mut rows: SqliteRows, text: str) {
+fn meta_text(mut rows: SqlRows, text: str) {
     rows.tags.push(SQLITE_TEXT)
     rows.vals.push(slab_append_str(mut rows.slab, text))
 }
 
-fn sqlite_index_metadata(db: Sqlite, name: str, arg: str) -> SqliteRows {
+fn sqlite_index_metadata(db: Sqlite, name: str, arg: str) -> SqlRows {
     var cols = StrVec.new()
     let key = str.to_lower(arg)
     if name == "index_list" {
@@ -20485,17 +21104,17 @@ fn sqlite_index_metadata(db: Sqlite, name: str, arg: str) -> SqliteRows {
     rows
 }
 
-fn fk_row_text(mut rows: SqliteRows, value: str) {
+fn fk_row_text(mut rows: SqlRows, value: str) {
     rows.tags.push(SQLITE_TEXT)
     rows.vals.push(slab_append_str(mut rows.slab, value))
 }
 
-fn fk_row_int(mut rows: SqliteRows, value: i64) {
+fn fk_row_int(mut rows: SqlRows, value: i64) {
     rows.tags.push(SQLITE_INT)
     rows.vals.push(value)
 }
 
-fn db_fk_list(db: Sqlite, table: str) -> SqliteRows {
+fn db_fk_list(db: Sqlite, table: str) -> SqlRows {
     var cols = StrVec.with_capacity(8)
     cols.push("id"); cols.push("seq"); cols.push("table"); cols.push("from")
     cols.push("to"); cols.push("on_update"); cols.push("on_delete"); cols.push("match")
@@ -20523,7 +21142,7 @@ fn db_fk_list(db: Sqlite, table: str) -> SqliteRows {
     rows
 }
 
-fn db_fk_check(mut db: Sqlite, table: str) -> SqliteRows {
+fn db_fk_check(mut db: Sqlite, table: str) -> SqlRows {
     var cols = StrVec.with_capacity(4)
     cols.push("table"); cols.push("rowid"); cols.push("parent"); cols.push("fkid")
     var rows = sqlite_rows_with_cols(cols, 4)
@@ -20578,9 +21197,10 @@ fn db_fk_check(mut db: Sqlite, table: str) -> SqliteRows {
     rows
 }
 
-fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRows {
+fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqlRows {
     let pn = plan.pragma_name
     var ctx = eval_ctx_new(db, plan.ep, params)
+    defer { sql_drop_ctx(mut ctx) }
     var has_arg = plan.pragma_arg_expr >= 0 || str.len(plan.aux_name) > 0
     var arg_s = plan.aux_name
     var arg_i: i64 = 0
@@ -20762,7 +21382,7 @@ fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRow
             } else {
                 if db.readonly { db_set_err(mut db, SQLITE_READONLY, "database is read-only"); return result }
                 if !db.flush() { return result }
-                rc = pager_transact_ex(db.path, -1, db.file_image, db.file_image, Bytes.new(), wait, true, db_sync_mode(db), 0, true, mut db.wal_mark, mut counts)
+                rc = db_checkpoint(mut db, wait, mut counts)
             }
             if rc == SQLITE_BUSY {
                 busy = if mode == "passive" { 0 } else { 1 }
@@ -21001,7 +21621,7 @@ pub struct SqliteStmt {
     // Streaming cursor state (zero allocation for PK point lookup & simple scans!)
     pub cursor_active: bool,
     pub cursor_mode: i64,     // 0=none, 1=direct_loc (1 row), 2=pax_scan, 3=materialized SqliteRows
-    pub cursor_loc: i64,      // current `(bid << 12) | slot` for modes 1 & 2
+    pub cursor_loc: i64,      // current `(bid << BLK_SHIFT) | slot` for modes 1 & 2
     pub cursor_bid: i64,
     pub cursor_slot: i64,
     pub cursor_done: bool,
@@ -21010,11 +21630,20 @@ pub struct SqliteStmt {
     pub cursor_off: i64,
     pub cursor_emitted: i64,
     pub cursor_skipped: i64,
-    pub cursor_rows: SqliteRows,
+    cursor_rows: SqlRows,
     pub cursor_row_idx: i64,
 }
 
 impl SqliteStmt {
+    // The database and the plan belong to the connection
+    pub fn __drop(mut self) {
+        if self.params == 0 { return }
+        sql_drop_params(mut self.params)
+        self.params = 0 as SqlParams
+        if self.cursor_rows != 0 { sql_drop_rows(mut self.cursor_rows) }
+        self.cursor_rows = 0 as SqlRows
+    }
+
     /// Returns `true` if the statement compiled without syntax errors.
     @inline
     pub fn is_valid(self) -> bool { self.plan.valid && self.db.is_valid() }
@@ -21299,7 +21928,8 @@ impl SqliteStmt {
             }
             return fp_exec_insert_fast(mut self.db, self.plan, self.params)
         }
-        let _ = db_exec_plan_rows(mut self.db, mut self.plan, self.params)
+        var rows = db_exec_plan_rows(mut self.db, mut self.plan, self.params)
+        sql_drop_rows(mut rows)
         if self.db.last_code != SQLITE_OK { return -1 }
         self.db.last_changes
     }
@@ -21318,8 +21948,10 @@ impl SqliteStmt {
             if hint.unlikely(self.plan.schema_gen != self.db.schema_gen) {
                 plan_compile_fast_paths(self.db, mut self.plan)
             }
+            // The values of a streamed row may be on disk, where others can replace them
+            let keep = self.db.pages.size != 0 && self.db.tx_depth == 0
             // Mode 1: Zero-allocation O(1) PK point lookup (~15 ns, ZERO heap allocations!)
-            if self.plan.fast_path == FP_PK_SELECT || self.plan.fast_path == FP_COMPOSITE {
+            if !keep && (self.plan.fast_path == FP_PK_SELECT || self.plan.fast_path == FP_COMPOSITE) {
                 self.cursor_mode = 1
                 let loc = fp_pk_loc(self.db, self.plan, self.params)
                 if loc >= 0 {
@@ -21330,7 +21962,7 @@ impl SqliteStmt {
                 return false
             }
             // Mode 2: Zero-allocation streaming PAX block scan!
-            if self.plan.fast_path == FP_SIMPLE_SCAN {
+            if !keep && self.plan.fast_path == FP_SIMPLE_SCAN {
                 self.cursor_mode = 2
                 let tid = self.plan.fp_tid
                 self.cursor_bid = self.db.tbl_first_blk[tid]
@@ -21353,6 +21985,7 @@ impl SqliteStmt {
             } else {
                 // Mode 3: Materialize general/index/agg query into flat-arena `SqliteRows`
                 self.cursor_mode = 3
+                if self.cursor_rows != 0 { sql_drop_rows(mut self.cursor_rows) }
                 self.cursor_rows = db_exec_plan_rows(mut self.db, mut self.plan, self.params)
                 self.cursor_row_idx = -1
             }
@@ -21494,7 +22127,7 @@ impl SqliteStmt {
                 let v = self.db.cell_vals[idx]
                 if slab_ref_is_big(v) {
                     let bidx = v & SLAB_BIG_MASK
-                    out.push_bytes_slice(self.db.big_blobs, self.db.big_blob_off[bidx], self.db.big_blob_len[bidx])
+                    out.push_bytes_slice(self.db.big_blobs, db_big_at(self.db, bidx), self.db.big_blob_len[bidx])
                 } else {
                     out.push_bytes_slice(self.db.blob_arena, slab_ref_off(v), slab_ref_len(v))
                 }
@@ -21585,8 +22218,9 @@ impl SqliteStmt {
 
     /// Executes the statement and returns all rows in a 3-allocation flat-arena `SqliteRows`.
     pub fn all(mut self) -> SqliteRows {
-        if !self.bindings_ok() { return sqlite_rows_empty() }
-        db_exec_plan_rows(mut self.db, mut self.plan, self.params)
+        if !self.bindings_ok() { return sql_no_rows() }
+        var rows = db_exec_plan_rows(mut self.db, mut self.plan, self.params)
+        sql_give_rows(mut rows)
     }
 
     /// Alias for `stmt.all()`.
@@ -21608,12 +22242,11 @@ impl SqliteStmt {
                 let val = self.db.cell_vals[idx]
                 if tag == SQLITE_INT { return val }
                 if tag == SQLITE_REAL { return math.f64_from_bits(val) as i64 }
-                if tag == SQLITE_TEXT { return str.parse_i64_or(db_read_slab_str(self.db, val), 0) }
-            }
-            return 0
+                if tag == SQLITE_TEXT && !slab_ref_is_big(val) { return str.parse_i64_or(db_read_slab_str(self.db, val), 0) }
+                if tag != SQLITE_TEXT { return 0 }
+            } else { return 0 }
         }
         var rows = self.all()
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0 }
         rows.i64(0, 0)
     }
@@ -21621,7 +22254,6 @@ impl SqliteStmt {
     /// Executes the statement and returns the first row's first column as `f64`.
     pub fn query_f64(mut self) -> f64 {
         var rows = self.all()
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0.0 }
         rows.f64(0, 0)
     }
@@ -21638,14 +22270,13 @@ impl SqliteStmt {
                 if ci == -2 { return str.from_i64(self.db.row_ids[self.db.blk_row_base[bid] + slot]) }
                 let idx = self.db.blk_cell_base[bid] + ci * BLK_SIZE + slot
                 let t = self.db.cell_tags[idx]
-                if t == SQLITE_TEXT || t == SQLITE_BLOB { return db_read_slab_str(self.db, self.db.cell_vals[idx]) }
                 if t == SQLITE_INT { return str.from_i64(self.db.cell_vals[idx]) }
                 if t == SQLITE_REAL { return str.from_f64(math.f64_from_bits(self.db.cell_vals[idx]), -1) }
-            }
-            return ""
+                if t != SQLITE_TEXT && t != SQLITE_BLOB { return "" }
+                if !slab_ref_is_big(self.db.cell_vals[idx]) { return db_read_slab_str(self.db, self.db.cell_vals[idx]) }
+            } else { return "" }
         }
         var rows = self.all()
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return "" }
         rows.str(0, 0)
     }
@@ -21653,7 +22284,6 @@ impl SqliteStmt {
     /// Executes the statement and returns the first row's first column as `bool`.
     pub fn query_bool(mut self) -> bool {
         var rows = self.all()
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return false }
         rows.bool(0, 0)
     }
@@ -21662,7 +22292,7 @@ impl SqliteStmt {
     pub fn to_json(mut self) -> str {
         if !self.bindings_ok() { return "[]" }
         if self.plan.schema_gen != self.db.schema_gen { plan_compile_fast_paths(self.db, mut self.plan) }
-        if self.plan.fast_path == FP_SIMPLE_SCAN && self.plan.terms.len() == 0 && !self.plan.is_explain {
+        if self.db.pages.size == 0 && self.plan.fast_path == FP_SIMPLE_SCAN && self.plan.terms.len() == 0 && !self.plan.is_explain {
             return fp_exec_simple_scan_to_json(self.db, self.plan, self.params)
         }
         self.all().to_json()
@@ -21819,11 +22449,12 @@ impl Sqlite {
     }
 
     /// Compiles `sql` into a reusable prepared statement (`SqliteStmt`) using the O(1) connection plan cache.
-    pub fn prepare(mut self, sql: str) -> SqliteStmt of(self) {
+    pub fn prepare(mut self, sql: str) -> SqliteStmt {
         let plan = if db_check_open(mut self) { db_get_or_parse_plan(mut self, sql) } else { sql_plan_empty(sql) }
         SqliteStmt {
-            db: self,
-            plan: plan,
+            // Both live as long as the connection, which the statement must not outlive
+            db: (__mem.ptr_of(self) as Sqlite),
+            plan: (__mem.ptr_of(plan) as SqlPlan),
             params: sql_params_new(plan.param_count),
             next_bind: 1, range_error: false,
             cursor_active: false,
@@ -21837,7 +22468,7 @@ impl Sqlite {
             cursor_off: 0,
             cursor_emitted: 0,
             cursor_skipped: 0,
-            cursor_rows: sqlite_rows_empty(),
+            cursor_rows: 0 as SqlRows,
             cursor_row_idx: -1,
         }
     }
@@ -21847,7 +22478,8 @@ impl Sqlite {
         if !db_check_open(mut self) { return false }
         db_clear_err(mut self)
         let stmts = sql_split_statements(sql)
-        let empty_p = sql_params_new(0)
+        var empty_p = sql_params_new(0)
+        defer { sql_drop_params(mut empty_p) }
         var i: i64 = 0
         while i < stmts.len() {
             var plan = db_get_or_parse_plan(mut self, stmts.get(i))
@@ -21855,7 +22487,8 @@ impl Sqlite {
                 db_set_err(mut self, SQLITE_ERROR, plan.err)
                 return false
             }
-            let _ = db_exec_plan_rows(mut self, mut plan, empty_p)
+            var rows = db_exec_plan_rows(mut self, mut plan, empty_p)
+            sql_drop_rows(mut rows)
             if self.last_code != SQLITE_OK { return false }
             i += 1
         }
@@ -21864,9 +22497,12 @@ impl Sqlite {
 
     /// Executes `sql` using the O(1) connection plan cache and returns all rows in a flat-arena `SqliteRows`.
     pub fn query(mut self, sql: str) -> SqliteRows {
-        if !db_check_open(mut self) { return sqlite_rows_empty() }
+        if !db_check_open(mut self) { return sql_no_rows() }
         var plan = db_get_or_parse_plan(mut self, sql)
-        db_exec_plan_rows(mut self, mut plan, sql_params_new(0))
+        var none = sql_params_new(0)
+        defer { sql_drop_params(mut none) }
+        var rows = db_exec_plan_rows(mut self, mut plan, none)
+        sql_give_rows(mut rows)
     }
 
     /// Alias for `db.query(sql)`.
@@ -21875,7 +22511,6 @@ impl Sqlite {
     /// Executes `sql` and returns the first row's first column as `i64` (or `0`).
     pub fn query_i64(mut self, sql: str) -> i64 {
         var rows = self.query(sql)
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0 }
         rows.i64(0, 0)
     }
@@ -21883,7 +22518,6 @@ impl Sqlite {
     /// Executes `sql` and returns the first row's first column as `i64`, or `default_val` if no rows.
     pub fn query_i64_or(mut self, sql: str, default_val: i64) -> i64 {
         var rows = self.query(sql)
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 || rows.is_null(0, 0) { return default_val }
         rows.i64(0, 0)
     }
@@ -21891,7 +22525,6 @@ impl Sqlite {
     /// Executes `sql` and returns the first row's first column as `f64` (or `0.0`).
     pub fn query_f64(mut self, sql: str) -> f64 {
         var rows = self.query(sql)
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0.0 }
         rows.f64(0, 0)
     }
@@ -21899,7 +22532,6 @@ impl Sqlite {
     /// Executes `sql` and returns the first row's first column as `str` (or `""`).
     pub fn query_str(mut self, sql: str) -> str {
         var rows = self.query(sql)
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return "" }
         rows.str(0, 0)
     }
@@ -21907,7 +22539,6 @@ impl Sqlite {
     /// Executes `sql` and returns the first row's first column as `bool`.
     pub fn query_bool(mut self, sql: str) -> bool {
         var rows = self.query(sql)
-        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return false }
         rows.bool(0, 0)
     }
@@ -21928,6 +22559,11 @@ impl Sqlite {
             return false
         }
         if !db_refresh(mut self) { return false }
+        // Others may write until this transaction does, and its snapshot must last.
+        if self.writer_fd < 0 && !self.is_memory {
+            self.big_pinned = true
+            if !db_big_load_all(mut self) { return pager_error(mut self, self.cold_failed) }
+        }
         self.tx_dirty = self.dirty
         self.tx_depth = 1
         self.undo_op.clear(); self.undo_a.clear(); self.undo_b.clear(); self.undo_c.clear(); self.undo_d.clear()
@@ -22106,7 +22742,7 @@ impl Sqlite {
         if self.is_memory { return true }
         if !self.flush() || !db_refresh(mut self) { return false }
         var counts = Vec.zeroed(2)
-        let rc = pager_transact_ex(self.path, -1, self.file_image, self.file_image, Bytes.new(), self.busy_timeout_ms, true, db_sync_mode(self), 0, true, mut self.wal_mark, mut counts)
+        let rc = db_checkpoint(mut self, self.busy_timeout_ms, mut counts)
         if rc != 0 { return pager_error(mut self, rc) }
         true
     }

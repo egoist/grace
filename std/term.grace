@@ -83,7 +83,8 @@ impl Tty {
     /// Writes UTF-8 string `s` directly to the terminal.
     pub fn write(self, s: str) {
         if self.fd < 0 || str.len(s) == 0 { return }
-        let _ = __rt.sys_fd_write(self.fd, Bytes.from_str(s))
+        let data = Bytes.from_str(s)
+        let _ = __rt.sys_fd_write(self.fd, data)
     }
 
     /// Writes raw bytes directly to the terminal.

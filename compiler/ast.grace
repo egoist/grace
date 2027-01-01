@@ -2213,7 +2213,7 @@ pub fn mod_register_module(key: str) -> i64 {
     g_mod_root.push(-1)
     g_mod_key_sym.push(sym_intern_str(key))
     g_mod_is_std.push(if str.starts_with(key, "std.") { 1 } else { 0 })
-    g_mod_is_rt.push(if str.starts_with(key, "std.rt_") { 1 } else { 0 })
+    g_mod_is_rt.push(if str.starts_with(key, "std.rt_") && !str.starts_with(key, "std.rt_sqlite_") { 1 } else { 0 }) // the SQLite files only use safe code
     g_mod_origin.push(MOD_ORIGIN_ROOT)
     g_mod_dep_chain.push("")
     g_mod_intrinsics.push(0)
@@ -2225,7 +2225,7 @@ pub fn mod_register_module(key: str) -> i64 {
 pub fn mod_set_fpath(mid: i64, fpath: str) {
     g_mod_fpath.set(mid, fpath)
     // A runtime module that is compiled on its own still is one
-    if str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_") { g_mod_is_rt[mid] = 1 }
+    if (str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_")) && !str.contains(fpath, "std/rt_sqlite_") { g_mod_is_rt[mid] = 1 }
     if g_mod_is_std[mid] == 0 && (str.starts_with(fpath, "std/") || str.find(fpath, "/std/") >= 0) {
         g_mod_is_std[mid] = 1
     }

@@ -15,6 +15,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 
 - **`Thread.detach()`** lets a thread run on by itself. Dropping a handle waits for its thread, and so does `let _ = thread.spawn(...)`. The stack and the record of a detached thread are freed after it ends.
 - **Terminals on Windows:** `std.term` opens the console, reads keys, the mouse and pastes as the escape sequences other systems send, and captures output. `sys.sigint_enable` works, and ctrl+d ends the input of a console.
+- **`sys.release_memory()`** gives memory that the program has freed back to the system, for the quiet time after a burst of work. Threads also start with normal pages instead of 2 MB ones, which makes small programs take less memory.
 - **`fs.file_id(path)` and `fs.link_count(path)`** tell whether two paths are one file, whatever they are called.
 
 ### Fixed
@@ -40,6 +41,11 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **Text:** `str` variables free what they replace, and text built by a function is freed by its caller.
 - **`--target wasm32`:** compiles the whole language, including `Vec`, maps, closures and strings, through the same backend as `--target web`.
 - **Errors in `main`:** an error that `main` does not handle traps with `uncaught_error` and exit code 101 instead of ending silently. Computed `assert` messages are shown.
+- **SQLite lost changes at a checkpoint:** after a commit that made a WAL database smaller, such as an update to a shorter text, Grace no longer knew every page in the log. The next checkpoint copied only some of them and deleted the log, which left a damaged database. All earlier versions with WAL support are affected. Update if you write to WAL databases, and run `PRAGMA integrity_check` on them.
+- **SQLite memory:** a database file was in memory twice, as the file and as decoded rows. Files from 256 KB on are now read page by page, and values from 1 KB on stay on disk until something reads them. An 83 MB database takes 12 MB instead of over 250 MB. The first write after opening one no longer reads and compares the whole file.
+- **SQLite writes next to other writers:** a single `INSERT`, `UPDATE` or `DELETE` that another connection got ahead of starts over until `busy_timeout`, as in SQLite, instead of failing with `database busy or snapshot changed`.
+- **SQLite statements** kept 3 to 10 KB each (parameters, contexts of expressions, subqueries and recursive queries). `SqliteRows` and `SqliteStmt` are now freed with their variables.
+- **Files:** reading at the end of a file or pipe, `Tty.write`, `Child.write_stdin` and starting a program each kept a buffer.
 - **SQLite memory growth:** `ORDER BY`, `LIMIT`/`OFFSET` and compound `SELECT`s freed neither the rows they replaced nor the right-hand side, a commit that rebuilds the file kept the previous image of the whole database, and the one-value helpers (`query_i64`, `query_str`, ...) kept their result. All are released now, and `SqliteRows.free()` releases a result that the caller is done with.
 - **Allocator growth with many short threads:** a thread that used its 4 MiB medium chunk only partly left an end that later threads could not use for small requests, so each new thread mapped another chunk. The unused end is now handed to the next thread.
 - **SQLite WAL writes next to open SQLite connections:** a libsqlite3 connection holds a shared lock on a WAL database for as long as it is open, even when idle, so every Grace commit waited for `busy_timeout` and failed with `database busy or snapshot changed`. Grace now appends to the log under SQLite's own WAL locks and publishes the new frames in the `-shm` WAL-index, and restarts the log at the automatic checkpoint threshold when no one is reading. `tests/sqlite_concurrency.py` covers idle and active peers, simultaneous writers, and killed processes.

@@ -13,7 +13,7 @@ CLI argument access, environment variables, working directory, and raw stdin str
 
 ## Types & Structs
 
-### `Child` · [L213](https://github.com/egoist/grace/blob/master/std/sys.grace#L213)
+### `Child` · [L220](https://github.com/egoist/grace/blob/master/std/sys.grace#L220)
 
 ```grace
 pub struct Child {
@@ -28,7 +28,7 @@ pub struct Child {
 
 Handle to a live child process spawned by `Command.spawn()`.
 
-### `Command` · [L328](https://github.com/egoist/grace/blob/master/std/sys.grace#L328)
+### `Command` · [L336](https://github.com/egoist/grace/blob/master/std/sys.grace#L336)
 
 ```grace
 pub struct Command {
@@ -172,7 +172,17 @@ Sends POSIX signal `sig` (e.g. `sys.SIGTERM`) to process `pid` (or probes
 liveness with `sig == 0` / terminates on Windows).
 Returns `false` on unsupported platforms (Web) or invalid `pid`.
 
-### `arch` · [L67](https://github.com/egoist/grace/blob/master/std/sys.grace#L67)
+### `release_memory` · [L69](https://github.com/egoist/grace/blob/master/std/sys.grace#L69)
+
+```grace
+pub fn release_memory()
+```
+
+Gives memory that was freed back to the operating system. Grace keeps freed blocks for reuse,
+which is faster. A long-running program can call this after work that needed much memory.
+Blocks kept by other running threads stay with them.
+
+### `arch` · [L74](https://github.com/egoist/grace/blob/master/std/sys.grace#L74)
 
 ```grace
 pub fn arch() -> str
@@ -180,7 +190,7 @@ pub fn arch() -> str
 
 Returns the host CPU architecture (`"x86_64"` or `"aarch64"`).
 
-### `os` · [L72](https://github.com/egoist/grace/blob/master/std/sys.grace#L72)
+### `os` · [L79](https://github.com/egoist/grace/blob/master/std/sys.grace#L79)
 
 ```grace
 pub fn os() -> str
@@ -188,7 +198,7 @@ pub fn os() -> str
 
 Returns the host operating system (`"linux"`, `"macos"`, `"ios"`, `"android"`, `"windows"`, or `"web"`).
 
-### `cwd` · [L77](https://github.com/egoist/grace/blob/master/std/sys.grace#L77)
+### `cwd` · [L84](https://github.com/egoist/grace/blob/master/std/sys.grace#L84)
 
 ```grace
 pub fn cwd() -> str
@@ -196,7 +206,7 @@ pub fn cwd() -> str
 
 Returns the current working directory path.
 
-### `chdir` · [L82](https://github.com/egoist/grace/blob/master/std/sys.grace#L82)
+### `chdir` · [L89](https://github.com/egoist/grace/blob/master/std/sys.grace#L89)
 
 ```grace
 pub fn chdir(dir: str) -> bool
@@ -204,7 +214,7 @@ pub fn chdir(dir: str) -> bool
 
 Changes current working directory to `dir`.
 
-### `temp_dir` · [L87](https://github.com/egoist/grace/blob/master/std/sys.grace#L87)
+### `temp_dir` · [L94](https://github.com/egoist/grace/blob/master/std/sys.grace#L94)
 
 ```grace
 pub fn temp_dir() -> str
@@ -212,7 +222,7 @@ pub fn temp_dir() -> str
 
 Returns the OS temporary directory (`$TMPDIR`, `$TEMP`, or `/tmp`).
 
-### `home_dir` · [L92](https://github.com/egoist/grace/blob/master/std/sys.grace#L92)
+### `home_dir` · [L99](https://github.com/egoist/grace/blob/master/std/sys.grace#L99)
 
 ```grace
 pub fn home_dir() -> str
@@ -220,7 +230,7 @@ pub fn home_dir() -> str
 
 Returns the current user's home directory (`$HOME` or `%USERPROFILE%`).
 
-### `find_in_path` · [L97](https://github.com/egoist/grace/blob/master/std/sys.grace#L97)
+### `find_in_path` · [L104](https://github.com/egoist/grace/blob/master/std/sys.grace#L104)
 
 ```grace
 pub fn find_in_path(bin: str) -> str
@@ -228,7 +238,7 @@ pub fn find_in_path(bin: str) -> str
 
 Searches `PATH` for executable `bin` and returns its resolved path, or `""` if not found.
 
-### `exec_argv` · [L102](https://github.com/egoist/grace/blob/master/std/sys.grace#L102)
+### `exec_argv` · [L109](https://github.com/egoist/grace/blob/master/std/sys.grace#L109)
 
 ```grace
 pub fn exec_argv(argv: StrVec) -> i64
@@ -236,7 +246,7 @@ pub fn exec_argv(argv: StrVec) -> i64
 
 Executes child process `argv` inheriting stdio and returns its exit code.
 
-### `exec_capture` · [L107](https://github.com/egoist/grace/blob/master/std/sys.grace#L107)
+### `exec_capture` · [L114](https://github.com/egoist/grace/blob/master/std/sys.grace#L114)
 
 ```grace
 pub fn exec_capture(argv: StrVec) -> i64
@@ -244,7 +254,7 @@ pub fn exec_capture(argv: StrVec) -> i64
 
 Executes `argv`, captures stdout/stderr (`last_stdout()` / `last_stderr()`), and returns exit code.
 
-### `exec_capture_stdin` · [L112](https://github.com/egoist/grace/blob/master/std/sys.grace#L112)
+### `exec_capture_stdin` · [L119](https://github.com/egoist/grace/blob/master/std/sys.grace#L119)
 
 ```grace
 pub fn exec_capture_stdin(argv: StrVec, stdin_data: str) -> i64
@@ -252,7 +262,7 @@ pub fn exec_capture_stdin(argv: StrVec, stdin_data: str) -> i64
 
 Executes `argv` feeding `stdin_data` to its stdin, capturing stdout/stderr without pipe deadlock.
 
-### `last_stdout` · [L117](https://github.com/egoist/grace/blob/master/std/sys.grace#L117)
+### `last_stdout` · [L124](https://github.com/egoist/grace/blob/master/std/sys.grace#L124)
 
 ```grace
 pub fn last_stdout() -> str
@@ -260,7 +270,7 @@ pub fn last_stdout() -> str
 
 Returns captured stdout from the most recent `exec_capture` / `exec_capture_stdin` call.
 
-### `last_stderr` · [L122](https://github.com/egoist/grace/blob/master/std/sys.grace#L122)
+### `last_stderr` · [L129](https://github.com/egoist/grace/blob/master/std/sys.grace#L129)
 
 ```grace
 pub fn last_stderr() -> str
@@ -268,7 +278,7 @@ pub fn last_stderr() -> str
 
 Returns captured stderr from the most recent `exec_capture` / `exec_parallel` call.
 
-### `cpu_count` · [L127](https://github.com/egoist/grace/blob/master/std/sys.grace#L127)
+### `cpu_count` · [L134](https://github.com/egoist/grace/blob/master/std/sys.grace#L134)
 
 ```grace
 pub fn cpu_count() -> i64
@@ -276,7 +286,7 @@ pub fn cpu_count() -> i64
 
 Returns the number of online CPU cores available on this host.
 
-### `exec_parallel` · [L132](https://github.com/egoist/grace/blob/master/std/sys.grace#L132)
+### `exec_parallel` · [L139](https://github.com/egoist/grace/blob/master/std/sys.grace#L139)
 
 ```grace
 pub fn exec_parallel(cmds: StrVec, max_jobs: i64) -> i64
@@ -284,7 +294,7 @@ pub fn exec_parallel(cmds: StrVec, max_jobs: i64) -> i64
 
 Executes newline-delimited argv commands in parallel (up to `max_jobs` workers, 0 = auto).
 
-### `read_stdin_line` · [L137](https://github.com/egoist/grace/blob/master/std/sys.grace#L137)
+### `read_stdin_line` · [L144](https://github.com/egoist/grace/blob/master/std/sys.grace#L144)
 
 ```grace
 pub fn read_stdin_line() -> str
@@ -292,7 +302,7 @@ pub fn read_stdin_line() -> str
 
 Reads a single line from stdin (stripping `\r` and `\n`).
 
-### `read_stdin_all` · [L142](https://github.com/egoist/grace/blob/master/std/sys.grace#L142)
+### `read_stdin_all` · [L149](https://github.com/egoist/grace/blob/master/std/sys.grace#L149)
 
 ```grace
 pub fn read_stdin_all() -> str
@@ -300,7 +310,7 @@ pub fn read_stdin_all() -> str
 
 Reads all remaining bytes from stdin until EOF as a UTF-8 string.
 
-### `stdin_eof` · [L147](https://github.com/egoist/grace/blob/master/std/sys.grace#L147)
+### `stdin_eof` · [L154](https://github.com/egoist/grace/blob/master/std/sys.grace#L154)
 
 ```grace
 pub fn stdin_eof() -> bool
@@ -308,7 +318,7 @@ pub fn stdin_eof() -> bool
 
 Returns `true` if stdin has reached end-of-file.
 
-### `read_stdin_bytes` · [L152](https://github.com/egoist/grace/blob/master/std/sys.grace#L152)
+### `read_stdin_bytes` · [L159](https://github.com/egoist/grace/blob/master/std/sys.grace#L159)
 
 ```grace
 pub fn read_stdin_bytes(n: i64) -> str
@@ -316,7 +326,7 @@ pub fn read_stdin_bytes(n: i64) -> str
 
 Reads up to `n` raw bytes from stdin as a string.
 
-### `exit` · [L157](https://github.com/egoist/grace/blob/master/std/sys.grace#L157)
+### `exit` · [L164](https://github.com/egoist/grace/blob/master/std/sys.grace#L164)
 
 ```grace
 pub fn exit(code: i64)
@@ -324,7 +334,7 @@ pub fn exit(code: i64)
 
 Terminates the process immediately with exit status `code`.
 
-### `self_exe` · [L162](https://github.com/egoist/grace/blob/master/std/sys.grace#L162)
+### `self_exe` · [L169](https://github.com/egoist/grace/blob/master/std/sys.grace#L169)
 
 ```grace
 pub fn self_exe() -> str
@@ -332,7 +342,7 @@ pub fn self_exe() -> str
 
 Returns the canonical path of the currently running executable, or `""` if unavailable.
 
-### `env_entries` · [L167](https://github.com/egoist/grace/blob/master/std/sys.grace#L167)
+### `env_entries` · [L174](https://github.com/egoist/grace/blob/master/std/sys.grace#L174)
 
 ```grace
 pub fn env_entries() -> StrVec
@@ -340,7 +350,7 @@ pub fn env_entries() -> StrVec
 
 Returns all active `"KEY=VALUE"` environment entries permitted by active capabilities.
 
-### `setsid` · [L172](https://github.com/egoist/grace/blob/master/std/sys.grace#L172)
+### `setsid` · [L179](https://github.com/egoist/grace/blob/master/std/sys.grace#L179)
 
 ```grace
 pub fn setsid() -> i64
@@ -348,7 +358,7 @@ pub fn setsid() -> i64
 
 Creates a new POSIX session (`setsid`) and detaches from the controlling terminal.
 
-### `ignore_sigpipe` · [L177](https://github.com/egoist/grace/blob/master/std/sys.grace#L177)
+### `ignore_sigpipe` · [L184](https://github.com/egoist/grace/blob/master/std/sys.grace#L184)
 
 ```grace
 pub fn ignore_sigpipe()
@@ -356,7 +366,7 @@ pub fn ignore_sigpipe()
 
 Configures `SIGPIPE` to be ignored so broken pipes/sockets return I/O errors instead of terminating.
 
-### `kill_group` · [L182](https://github.com/egoist/grace/blob/master/std/sys.grace#L182)
+### `kill_group` · [L189](https://github.com/egoist/grace/blob/master/std/sys.grace#L189)
 
 ```grace
 pub fn kill_group(pid: i64, sig: i64) -> bool
@@ -364,7 +374,7 @@ pub fn kill_group(pid: i64, sig: i64) -> bool
 
 Sends signal `sig` to both the process group `-pid` and process `pid`.
 
-### `suspend_self` · [L187](https://github.com/egoist/grace/blob/master/std/sys.grace#L187)
+### `suspend_self` · [L194](https://github.com/egoist/grace/blob/master/std/sys.grace#L194)
 
 ```grace
 pub fn suspend_self()
@@ -372,7 +382,7 @@ pub fn suspend_self()
 
 Suspends the current process (`SIGTSTP`, like Ctrl+Z in a shell).
 
-### `sigint_enable` · [L192](https://github.com/egoist/grace/blob/master/std/sys.grace#L192)
+### `sigint_enable` · [L199](https://github.com/egoist/grace/blob/master/std/sys.grace#L199)
 
 ```grace
 pub fn sigint_enable() -> bool
@@ -380,7 +390,7 @@ pub fn sigint_enable() -> bool
 
 Enables non-blocking `SIGINT` (Ctrl+C) polling via `sigint_poll()`.
 
-### `sigint_poll` · [L197](https://github.com/egoist/grace/blob/master/std/sys.grace#L197)
+### `sigint_poll` · [L204](https://github.com/egoist/grace/blob/master/std/sys.grace#L204)
 
 ```grace
 pub fn sigint_poll() -> bool
@@ -388,7 +398,7 @@ pub fn sigint_poll() -> bool
 
 Returns `true` if a `SIGINT` arrived since the last `sigint_poll()` call.
 
-### `sigint_disable` · [L202](https://github.com/egoist/grace/blob/master/std/sys.grace#L202)
+### `sigint_disable` · [L209](https://github.com/egoist/grace/blob/master/std/sys.grace#L209)
 
 ```grace
 pub fn sigint_disable()
@@ -396,7 +406,7 @@ pub fn sigint_disable()
 
 Restores default `SIGINT` handling after `sigint_enable()`.
 
-### `exec_replace` · [L208](https://github.com/egoist/grace/blob/master/std/sys.grace#L208)
+### `exec_replace` · [L215](https://github.com/egoist/grace/blob/master/std/sys.grace#L215)
 
 ```grace
 pub fn exec_replace(argv: StrVec) -> i64
@@ -407,7 +417,7 @@ Only returns (with a negative error code) if exec fails.
 
 ## Methods
 
-### `Child.is_valid` · [L224](https://github.com/egoist/grace/blob/master/std/sys.grace#L224)
+### `Child.is_valid` · [L231](https://github.com/egoist/grace/blob/master/std/sys.grace#L231)
 
 ```grace
 pub fn is_valid(self) -> bool
@@ -415,7 +425,7 @@ pub fn is_valid(self) -> bool
 
 Returns `true` if the child was spawned successfully (`pid > 0`).
 
-### `Child.write_stdin_bytes` · [L227](https://github.com/egoist/grace/blob/master/std/sys.grace#L227)
+### `Child.write_stdin_bytes` · [L234](https://github.com/egoist/grace/blob/master/std/sys.grace#L234)
 
 ```grace
 pub fn write_stdin_bytes(self, data: Bytes) -> i64
@@ -423,7 +433,7 @@ pub fn write_stdin_bytes(self, data: Bytes) -> i64
 
 Writes `data` bytes to the child's stdin pipe; returns bytes written or `-1`.
 
-### `Child.write_stdin` · [L233](https://github.com/egoist/grace/blob/master/std/sys.grace#L233)
+### `Child.write_stdin` · [L240](https://github.com/egoist/grace/blob/master/std/sys.grace#L240)
 
 ```grace
 pub fn write_stdin(self, data: str) -> i64
@@ -431,7 +441,7 @@ pub fn write_stdin(self, data: str) -> i64
 
 Writes UTF-8 string `data` to the child's stdin pipe; returns bytes written or `-1`.
 
-### `Child.close_stdin` · [L239](https://github.com/egoist/grace/blob/master/std/sys.grace#L239)
+### `Child.close_stdin` · [L247](https://github.com/egoist/grace/blob/master/std/sys.grace#L247)
 
 ```grace
 pub fn close_stdin(mut self)
@@ -439,7 +449,7 @@ pub fn close_stdin(mut self)
 
 Closes the child's stdin pipe, signaling EOF.
 
-### `Child.poll_stdout` · [L247](https://github.com/egoist/grace/blob/master/std/sys.grace#L247)
+### `Child.poll_stdout` · [L255](https://github.com/egoist/grace/blob/master/std/sys.grace#L255)
 
 ```grace
 pub fn poll_stdout(self, timeout_ms: i64) -> bool
@@ -447,7 +457,7 @@ pub fn poll_stdout(self, timeout_ms: i64) -> bool
 
 Returns `true` if stdout has readable bytes or EOF within `timeout_ms` (`< 0` waits forever).
 
-### `Child.poll_stderr` · [L253](https://github.com/egoist/grace/blob/master/std/sys.grace#L253)
+### `Child.poll_stderr` · [L261](https://github.com/egoist/grace/blob/master/std/sys.grace#L261)
 
 ```grace
 pub fn poll_stderr(self, timeout_ms: i64) -> bool
@@ -455,7 +465,7 @@ pub fn poll_stderr(self, timeout_ms: i64) -> bool
 
 Returns `true` if stderr has readable bytes or EOF within `timeout_ms`.
 
-### `Child.read_stdout` · [L259](https://github.com/egoist/grace/blob/master/std/sys.grace#L259)
+### `Child.read_stdout` · [L267](https://github.com/egoist/grace/blob/master/std/sys.grace#L267)
 
 ```grace
 pub fn read_stdout(self, max_bytes: i64) -> Bytes
@@ -463,7 +473,7 @@ pub fn read_stdout(self, max_bytes: i64) -> Bytes
 
 Reads up to `max_bytes` from child stdout (empty `Bytes` on EOF or error).
 
-### `Child.read_stderr` · [L265](https://github.com/egoist/grace/blob/master/std/sys.grace#L265)
+### `Child.read_stderr` · [L273](https://github.com/egoist/grace/blob/master/std/sys.grace#L273)
 
 ```grace
 pub fn read_stderr(self, max_bytes: i64) -> Bytes
@@ -471,7 +481,7 @@ pub fn read_stderr(self, max_bytes: i64) -> Bytes
 
 Reads up to `max_bytes` from child stderr (empty `Bytes` on EOF or error).
 
-### `Child.close_stdout` · [L271](https://github.com/egoist/grace/blob/master/std/sys.grace#L271)
+### `Child.close_stdout` · [L279](https://github.com/egoist/grace/blob/master/std/sys.grace#L279)
 
 ```grace
 pub fn close_stdout(mut self)
@@ -479,7 +489,7 @@ pub fn close_stdout(mut self)
 
 Closes child stdout pipe descriptor.
 
-### `Child.close_stderr` · [L279](https://github.com/egoist/grace/blob/master/std/sys.grace#L279)
+### `Child.close_stderr` · [L287](https://github.com/egoist/grace/blob/master/std/sys.grace#L287)
 
 ```grace
 pub fn close_stderr(mut self)
@@ -487,7 +497,7 @@ pub fn close_stderr(mut self)
 
 Closes child stderr pipe descriptor.
 
-### `Child.try_wait` · [L287](https://github.com/egoist/grace/blob/master/std/sys.grace#L287)
+### `Child.try_wait` · [L295](https://github.com/egoist/grace/blob/master/std/sys.grace#L295)
 
 ```grace
 pub fn try_wait(mut self) -> i64
@@ -495,7 +505,7 @@ pub fn try_wait(mut self) -> i64
 
 Non-blocking status check: returns exit code (`>= 0`), `-2` if still running, or `-1` on error.
 
-### `Child.wait` · [L298](https://github.com/egoist/grace/blob/master/std/sys.grace#L298)
+### `Child.wait` · [L306](https://github.com/egoist/grace/blob/master/std/sys.grace#L306)
 
 ```grace
 pub fn wait(mut self) -> i64
@@ -503,7 +513,7 @@ pub fn wait(mut self) -> i64
 
 Blocks until the child process exits and returns its exit code.
 
-### `Child.kill` · [L307](https://github.com/egoist/grace/blob/master/std/sys.grace#L307)
+### `Child.kill` · [L315](https://github.com/egoist/grace/blob/master/std/sys.grace#L315)
 
 ```grace
 pub fn kill(self, sig: i64) -> bool
@@ -511,7 +521,7 @@ pub fn kill(self, sig: i64) -> bool
 
 Sends signal `sig` to the child process.
 
-### `Child.kill_group` · [L313](https://github.com/egoist/grace/blob/master/std/sys.grace#L313)
+### `Child.kill_group` · [L321](https://github.com/egoist/grace/blob/master/std/sys.grace#L321)
 
 ```grace
 pub fn kill_group(self, sig: i64) -> bool
@@ -519,7 +529,7 @@ pub fn kill_group(self, sig: i64) -> bool
 
 Sends signal `sig` to the child's process group (`-pid`) and `pid`.
 
-### `Child.close_pipes` · [L319](https://github.com/egoist/grace/blob/master/std/sys.grace#L319)
+### `Child.close_pipes` · [L327](https://github.com/egoist/grace/blob/master/std/sys.grace#L327)
 
 ```grace
 pub fn close_pipes(mut self)
@@ -527,7 +537,7 @@ pub fn close_pipes(mut self)
 
 Closes all open stdio pipe descriptors on this handle.
 
-### `Command.new` · [L341](https://github.com/egoist/grace/blob/master/std/sys.grace#L341)
+### `Command.new` · [L349](https://github.com/egoist/grace/blob/master/std/sys.grace#L349)
 
 ```grace
 pub fn new(program: str) -> Command
@@ -535,7 +545,7 @@ pub fn new(program: str) -> Command
 
 Creates a new `Command` for executable `program`.
 
-### `Command.from_argv` · [L357](https://github.com/egoist/grace/blob/master/std/sys.grace#L357)
+### `Command.from_argv` · [L365](https://github.com/egoist/grace/blob/master/std/sys.grace#L365)
 
 ```grace
 pub fn from_argv(argv: StrVec) -> Command
@@ -543,7 +553,7 @@ pub fn from_argv(argv: StrVec) -> Command
 
 Creates a new `Command` from an explicit `argv` vector (`argv[0]` is program).
 
-### `Command.arg` · [L374](https://github.com/egoist/grace/blob/master/std/sys.grace#L374)
+### `Command.arg` · [L382](https://github.com/egoist/grace/blob/master/std/sys.grace#L382)
 
 ```grace
 pub fn arg(mut self, a: str)
@@ -551,7 +561,7 @@ pub fn arg(mut self, a: str)
 
 Appends one CLI argument.
 
-### `Command.args` · [L377](https://github.com/egoist/grace/blob/master/std/sys.grace#L377)
+### `Command.args` · [L385](https://github.com/egoist/grace/blob/master/std/sys.grace#L385)
 
 ```grace
 pub fn args(mut self, extra: StrVec)
@@ -559,7 +569,7 @@ pub fn args(mut self, extra: StrVec)
 
 Appends all arguments from `extra`.
 
-### `Command.cwd` · [L383](https://github.com/egoist/grace/blob/master/std/sys.grace#L383)
+### `Command.cwd` · [L391](https://github.com/egoist/grace/blob/master/std/sys.grace#L391)
 
 ```grace
 pub fn cwd(mut self, dir: str)
@@ -567,7 +577,7 @@ pub fn cwd(mut self, dir: str)
 
 Sets the child's working directory.
 
-### `Command.env_clear` · [L386](https://github.com/egoist/grace/blob/master/std/sys.grace#L386)
+### `Command.env_clear` · [L394](https://github.com/egoist/grace/blob/master/std/sys.grace#L394)
 
 ```grace
 pub fn env_clear(mut self)
@@ -575,7 +585,7 @@ pub fn env_clear(mut self)
 
 Clears the child's environment so only explicitly set variables are passed.
 
-### `Command.env_entries` · [L392](https://github.com/egoist/grace/blob/master/std/sys.grace#L392)
+### `Command.env_entries` · [L400](https://github.com/egoist/grace/blob/master/std/sys.grace#L400)
 
 ```grace
 pub fn env_entries(mut self, entries: StrVec)
@@ -583,7 +593,7 @@ pub fn env_entries(mut self, entries: StrVec)
 
 Replaces the child's environment with a full `"KEY=VAL"` list.
 
-### `Command.env` · [L400](https://github.com/egoist/grace/blob/master/std/sys.grace#L400)
+### `Command.env` · [L408](https://github.com/egoist/grace/blob/master/std/sys.grace#L408)
 
 ```grace
 pub fn env(mut self, key: str, val: str)
@@ -591,7 +601,7 @@ pub fn env(mut self, key: str, val: str)
 
 Sets environment variable `key=val` for the child process.
 
-### `Command.env_remove` · [L419](https://github.com/egoist/grace/blob/master/std/sys.grace#L419)
+### `Command.env_remove` · [L427](https://github.com/egoist/grace/blob/master/std/sys.grace#L427)
 
 ```grace
 pub fn env_remove(mut self, key: str)
@@ -599,7 +609,7 @@ pub fn env_remove(mut self, key: str)
 
 Removes environment variable `key` from the child process.
 
-### `Command.stdin` · [L436](https://github.com/egoist/grace/blob/master/std/sys.grace#L436)
+### `Command.stdin` · [L444](https://github.com/egoist/grace/blob/master/std/sys.grace#L444)
 
 ```grace
 pub fn stdin(mut self, mode: i64)
@@ -607,7 +617,7 @@ pub fn stdin(mut self, mode: i64)
 
 Sets child stdin redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`).
 
-### `Command.stdout` · [L439](https://github.com/egoist/grace/blob/master/std/sys.grace#L439)
+### `Command.stdout` · [L447](https://github.com/egoist/grace/blob/master/std/sys.grace#L447)
 
 ```grace
 pub fn stdout(mut self, mode: i64)
@@ -615,7 +625,7 @@ pub fn stdout(mut self, mode: i64)
 
 Sets child stdout redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`).
 
-### `Command.stderr` · [L442](https://github.com/egoist/grace/blob/master/std/sys.grace#L442)
+### `Command.stderr` · [L450](https://github.com/egoist/grace/blob/master/std/sys.grace#L450)
 
 ```grace
 pub fn stderr(mut self, mode: i64)
@@ -623,15 +633,16 @@ pub fn stderr(mut self, mode: i64)
 
 Sets child stderr redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`, `STDIO_MERGE`).
 
-### `Command.new_session` · [L445](https://github.com/egoist/grace/blob/master/std/sys.grace#L445)
+### `Command.new_session` · [L454](https://github.com/egoist/grace/blob/master/std/sys.grace#L454)
 
 ```grace
 pub fn new_session(mut self, enable: bool)
 ```
 
-Starts the child in a new POSIX session (`setsid`) so `kill_group` terminates its whole tree.
+Starts the child in a new POSIX session (`setsid`), or its own job on Windows, so
+`kill_group` terminates its whole tree.
 
-### `Command.spawn` · [L448](https://github.com/egoist/grace/blob/master/std/sys.grace#L448)
+### `Command.spawn` · [L457](https://github.com/egoist/grace/blob/master/std/sys.grace#L457)
 
 ```grace
 pub fn spawn(self) -> Child

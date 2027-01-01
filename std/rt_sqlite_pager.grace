@@ -2,8 +2,8 @@
 // follow SQLite's on-disk protocol. Locks are held only while taking a
 // snapshot or publishing it, except for BEGIN IMMEDIATE reservations.
 use std.rt_fs_sys_time.{sql_open, sql_close, sql_lock, sql_size, sql_file_stamp, sql_read, sql_read_into, sql_write, sql_write_slice, sql_sync, sql_data_sync, sql_truncate, sql_sync_parent}
-use std.rt_sqlite_wal.{wal_replay_count, wal_transaction, wal_transaction_dirty, wal_transaction_dirty_into, changed_pages, wal_index_sum}
-use std.rt_os.{os_monotonic_ns, os_sleep_ns}
+use std.rt_sqlite_wal.{wal_replay_count, wal_locate, wal_transaction, wal_transaction_dirty, wal_transaction_dirty_into, changed_pages, wal_index_sum}
+use std.rt_os.{os_monotonic_ns, os_sleep_ns, os_discard, os_sparse}
 use std.crypto
 use std.enc
 use std.str
@@ -20,6 +20,12 @@ const MARK_SYNCED: i64 = 1
 const MARK_DIRTY_MAP: i64 = 2
 const MARK_DELETE_MODE: i64 = 4
 const MARK_HAS_HASH: i64 = 8
+const MARK_QUIET: i64 = 16 // a WAL database without any frames in its log
+
+// Databases from this size on are read page by page, see PageMap
+const SPARSE_MIN: i64 = 262144
+const SPARSE_KEEP: i64 = 262144
+const SPARSE_ROOM: i64 = 1048576
 
 // Each descriptor owns its locks (OFD locks on Unix, LockFileEx on
 // Windows), so independent handles in one process contend just like peers.
@@ -28,6 +34,11 @@ fn retry(start: i64, ms: i64) -> bool {
     let _ = os_sleep_ns(1000000)
     true
 }
+
+pub fn pager_clock() -> i64 { os_monotonic_ns() }
+
+// Waits a moment unless `ms` have passed since `start`, a pager_clock.
+pub fn pager_retry(start: i64, ms: i64) -> bool { retry(start, ms) }
 
 fn publish(path: str, data: Bytes) -> bool {
     let nonce = crypto.random_bytes(16)
@@ -73,7 +84,7 @@ pub fn pager_backup(source: str, path: str, data: Bytes) -> bool {
     defer { pager_release(fd) }
     if !lock_write(fd) { return false }
     defer { unlock_write(fd) }
-    if __rt.fs_exists(path + "-journal") || __rt.fs_exists(path + "-wal") || __rt.fs_exists(path + "-shm") { return false }
+    if has_file(path, "-journal") || has_file(path, "-wal") || has_file(path, "-shm") { return false }
     let n = sql_size(fd)
     if n < 0 { return false }
     let current = sql_read(fd, 0, n)
@@ -296,7 +307,7 @@ struct Snapshot {
 fn snapshot_into(fd: i64, path: str, exclusive: bool, mut image: Bytes) -> Snapshot {
     var result = Snapshot { image: Bytes.new(), dirty: Bytes.new(), tail: Bytes.new(), log_size: 0, committed: 0, rc: 0 }
     let wal = path + "-wal"
-    if __rt.fs_exists(path + "-journal") {
+    if has_file(path, "-journal") {
         if !exclusive { result.rc = BUSY; return result }
         if __rt.fs_exists(wal) || !recover(fd, path) { result.rc = CORRUPT; return result }
     }
@@ -332,6 +343,266 @@ fn read_snapshot(fd: i64, path: str, mut image: Bytes, exclusive: bool) -> i64 {
     let result = snapshot_into(fd, path, exclusive, mut image)
     if result.rc != 0 { image.clear() }
     result.rc
+}
+
+// ---- Images that are only partly in memory -----------------------------------
+// An image has room for the whole database, but a page is read when something
+// needs it. Nothing touches the memory of the other pages, so it costs nothing.
+// A page comes from the snapshot the image was opened with, or not at all: each
+// read takes the locks of a snapshot reader and compares the mark first.
+pub struct PageMap {
+    pub size: i64,      // page size, or 0 when the image is complete
+    pub want: bool,
+    pub untried: bool,  // a commit replaced the image: see pages_find
+    loaded: Bytes,      // one byte per page
+    at: Vec[i64],       // where the newest content of a page is in the log, or -1
+    count: i64,
+    pub failed: i64,    // why the last page_need did not load a page, or 0
+    pub fd: i64,        // open and locked between the first read and pages_end
+    index: i64,
+    log: i64,
+    header: Bytes,      // of the WAL-index
+}
+
+pub fn pages_new(want: bool) -> PageMap {
+    PageMap { size: 0, want: want, untried: false, loaded: Bytes.new(), at: Vec.new(), count: 0, failed: 0, fd: -1, index: -1, log: -1, header: Bytes.new() }
+}
+
+pub fn pages_end(mut map: PageMap) {
+    if map.log >= 0 { sql_close(map.log); map.log = -1 }
+    if map.index >= 0 { sql_close(map.index); map.index = -1 }
+    if map.fd >= 0 {
+        let _ = sql_lock(map.fd, SHARED, 510, 0)
+        sql_close(map.fd)
+        map.fd = -1
+    }
+}
+
+// The image is complete from now on.
+pub fn pages_whole(mut map: PageMap) {
+    map.size = 0
+    map.count = 0
+    map.loaded.clear()
+    map.at.clear()
+}
+
+// The caller added or removed pages at the end, which exist only in memory.
+pub fn pages_resize(mut map: PageMap, pages: i64) {
+    if map.size == 0 { return }
+    while map.loaded.len() < pages { map.loaded.push(1); map.at.push(-1); map.count += 1 }
+    while map.loaded.len() > pages {
+        if map.loaded.pop() != 0 { map.count -= 1 }
+        let _ = map.at.pop()
+    }
+}
+
+// `frames` were written to the log at `start`, the first one at `first`.
+fn pages_logged(mut map: PageMap, frames: Bytes, first: i64, start: i64) {
+    if map.size == 0 { return }
+    var off = first
+    while off < frames.len() {
+        let pg = frames.read_u32_be(off)
+        if pg >= 1 && pg <= map.at.len() { map.at[pg - 1] = start + off + 24 }
+        off += map.size + 24
+    }
+}
+
+// Everything in the log was copied to the database.
+pub fn pages_stored(mut map: PageMap) {
+    for i in 0..map.at.len() { map.at[i] = -1 }
+}
+
+// Forget the pages in memory, which must not hold anything new.
+pub fn pages_drop(mut map: PageMap, image: Bytes) {
+    if map.size == 0 || map.count * map.size <= SPARSE_KEEP { return }
+    let data = __mem.load_i64(__mem.ptr_of(image), 0)
+    let from = (data + map.size + 4095) & ~4095
+    let end = (data + image.len()) & ~4095
+    if end <= from { return }
+    os_discard(from, end - from)
+    // Parts of the first and the last system page stay, but count as gone.
+    for i in 1..map.loaded.len() { map.loaded[i] = 0 }
+    map.count = 1
+}
+
+fn page_read(mut map: PageMap, mut image: Bytes, pg: i64) -> bool {
+    let logged = map.at[pg] >= 0
+    let fd = if logged { map.log } else { map.fd }
+    let off = if logged { map.at[pg] } else { pg * map.size }
+    let data = sql_read(fd, off, map.size)
+    if data.len() != map.size { return false }
+    image.copy_from(pg * map.size, data, 0, map.size)
+    map.loaded[pg] = 1
+    map.count += 1
+    true
+}
+
+fn page_fetch(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes, pg: i64) -> i64 {
+    if map.fd < 0 {
+        let start = os_monotonic_ns()
+        var rc = open_locked(path, mut map)
+        while rc == BUSY && retry(start, if ms < 250 { 250 } else { ms }) { rc = open_locked(path, mut map) }
+        if rc != 0 { return rc }
+        if !unchanged(path, image, mark, map) { pages_end(mut map); return BUSY }
+    }
+    if map.at[pg] >= 0 && map.log < 0 {
+        map.log = sql_open(path + "-wal", 0)
+        if map.log < 0 { return IOERR }
+    }
+    if page_read(mut map, mut image, pg) { 0 } else { IOERR }
+}
+
+// Bring page `pg`, counted from 0, into `image`. Returns 0, or an error code;
+// BUSY when the database changed since the image was opened.
+pub fn page_need(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes, pg: i64) -> i64 {
+    map.failed = 0
+    if map.size == 0 { return 0 }
+    map.failed = if pg < 0 || pg >= map.loaded.len() { CORRUPT } else if map.loaded[pg] != 0 { 0 }
+        else { page_fetch(path, ms, mut map, mut image, mark, pg) }
+    map.failed
+}
+
+pub fn pages_all(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 {
+    for pg in 0..map.loaded.len() {
+        let rc = page_need(path, ms, mut map, mut image, mark, pg)
+        if rc != 0 { pages_end(mut map); return rc }
+    }
+    pages_end(mut map)
+    0
+}
+
+// The pages a checkpoint of the log behind `mark` copies.
+pub fn pages_dirty(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 {
+    if map.size == 0 { return 0 }
+    if mark.len() != MARK_HDR_LEN + map.loaded.len() || (mark[88] & MARK_DIRTY_MAP) == 0 {
+        return pages_all(path, ms, mut map, mut image, mark)
+    }
+    for pg in 0..map.loaded.len() {
+        if mark[MARK_HDR_LEN + pg] == 0 { continue }
+        let rc = page_need(path, ms, mut map, mut image, mark, pg)
+        if rc != 0 { pages_end(mut map); return rc }
+    }
+    pages_end(mut map)
+    0
+}
+
+// Under the exclusive lock of a commit, whose mark was verified.
+fn pages_load_dirty(fd: i64, path: str, mut map: PageMap, mut image: Bytes, dirty: Bytes) -> bool {
+    if map.size == 0 { return true }
+    let log = sql_open(path + "-wal", 0)
+    if log < 0 { return false }
+    map.fd = fd
+    map.log = log
+    var ok = true
+    for pg in 0..map.loaded.len() {
+        if pg < dirty.len() && dirty[pg] != 0 && map.loaded[pg] == 0 && !page_read(mut map, mut image, pg) { ok = false; break }
+    }
+    map.fd = -1
+    map.log = -1
+    sql_close(log)
+    ok
+}
+
+// Only what the engine patches in place can stay on disk: no reserved bytes,
+// no pointer maps.
+fn sparse_header(hdr: Bytes, length: i64) -> i64 {
+    let size = header_page_size(hdr)
+    if length < SPARSE_MIN || size < 4096 || length % size != 0 || hdr[20] != 0 || hdr.read_u32_be(52) != 0 ||
+       hdr[18] != hdr[19] || (hdr[18] != 1 && hdr[18] != 2) || !hdr.slice_eq_str(0, 15, "SQLite format 3") { return 0 }
+    size
+}
+
+// -98 when this database has to be read as a whole
+fn sparse_snapshot(path: str, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 {
+    let length = sql_size(map.fd)
+    if length < SPARSE_MIN || has_file(path, "-journal") { return -98 }
+    let hdr = sql_read(map.fd, 0, 100)
+    let size = if hdr.len() == 100 { sparse_header(hdr, length) } else { 0 }
+    if size == 0 || (map.index >= 0 && map.header.len() != SHM_MARK) { return -98 }
+    let wal = path + "-wal"
+    var frames = Bytes.new()
+    if __rt.fs_exists(wal) {
+        frames = __rt.fs_read_bytes(wal)
+        if frames.len() != __rt.fs_file_size(wal) { return IOERR }
+    }
+    var tail = Bytes.new()
+    let committed = wal_locate(size, length, frames, mut map.at, mut tail)
+    if committed < 0 || (committed > 0 && (hdr[18] != 2 || (map.index < 0 && tail.len() != 16))) ||
+       (map.index >= 0 && map.header.read_u32_le(16) != committed) { return -98 }
+    let pages = map.at.len()
+    image.clear()
+    // Room to grow: moving the image would touch all of it.
+    image.reserve(pages * size + pages * size / 4 + SPARSE_ROOM)
+    image.set_len(pages * size)
+    let data = __mem.load_i64(__mem.ptr_of(image), 0)
+    let from = (data + 4095) & ~4095
+    os_sparse(from, ((data + pages * size + pages * size / 4 + SPARSE_ROOM) & ~4095) - from)
+    map.size = size
+    map.count = 0
+    map.loaded = Bytes.zeroed(pages)
+    if committed > 0 { map.log = sql_open(wal, 0) }
+    if (committed > 0 && map.log < 0) || !page_read(mut map, mut image, 0) { pages_whole(mut map); return IOERR }
+    if sparse_header(image, pages * size) != size || image[18] != hdr[18] { pages_whole(mut map); return -98 }
+    if map.index >= 0 && committed > 0 {
+        mark.push_bytes(map.header)
+        return 0
+    }
+    var stamp = Vec.zeroed(4)
+    if !sql_file_stamp(map.fd, mut stamp) { pages_whole(mut map); return IOERR }
+    if committed == 0 {
+        mark_write_common(mut mark, stamp, image, if image[18] == 1 { MARK_DELETE_MODE } else { MARK_QUIET }, 0, 0, Bytes.new(), 0, false)
+        return 0
+    }
+    mark_write_common(mut mark, stamp, image, MARK_DIRTY_MAP, frames.len(), committed, tail, 0, false)
+    for pg in 0..pages { mark.push(if map.at[pg] >= 0 { 1 } else { 0 }) }
+    0
+}
+
+// A complete image that was just committed or read: find its pages on disk, so
+// that they do not have to stay in memory.
+pub fn pages_find(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool {
+    if map.size != 0 || !map.want { map.untried = false; return map.size != 0 }
+    if image.len() < SPARSE_MIN || image.len() < 100 { return false } // it may still grow
+    map.untried = false
+    let size = sparse_header(image, image.len())
+    if size == 0 || open_locked(path, mut map) != 0 { return false }
+    defer { pages_end(mut map) }
+    if !unchanged(path, image, mark, map) { return false }
+    let length = sql_size(map.fd)
+    let wal = path + "-wal"
+    var frames = Bytes.new()
+    if __rt.fs_exists(wal) { frames = __rt.fs_read_bytes(wal) }
+    var tail = Bytes.new()
+    if length < size || wal_locate(size, length, frames, mut map.at, mut tail) < 0 || map.at.len() * size != image.len() {
+        map.at.clear()
+        return false
+    }
+    map.size = size
+    map.loaded.clear()
+    for i in 0..map.at.len() { map.loaded.push(1) }
+    map.count = map.at.len()
+    true
+}
+
+fn mark_store_quiet(mut mark: Bytes, fd: i64, image: Bytes) {
+    mark.clear()
+    if image.len() < 100 || image[18] != 2 { return }
+    var stamp = Vec.zeroed(4)
+    if !sql_file_stamp(fd, mut stamp) { return }
+    mark_write_common(mut mark, stamp, image, MARK_QUIET, 0, 0, Bytes.new(), 0, false)
+}
+
+pub fn pager_log_empty(mark: Bytes) -> bool { quiet_mark(mark) }
+
+fn quiet_mark(mark: Bytes) -> bool { mark.len() == MARK_HDR_LEN && (mark[88] & MARK_QUIET) != 0 }
+
+// Nothing in the log then and now, and the database file is as it was.
+fn quiet_unchanged(fd: i64, mark: Bytes) -> bool {
+    if !quiet_mark(mark) { return false }
+    var stamp = Vec.zeroed(4)
+    if !sql_file_stamp(fd, mut stamp) || !mark_matches_stamp(mark, stamp) { return false }
+    let hdr = sql_read(fd, 0, 100)
+    hdr.len() == 100 && hdr.slice_eq(0, 100, mark, 92)
 }
 
 fn lock_write(fd: i64) -> bool {
@@ -433,10 +704,11 @@ fn mark_store_wal(mut mark: Bytes, fd: i64, after: Bytes, frames: Bytes, previou
     if !sql_file_stamp(fd, mut stamp) { return }
     let pages = after.len() / size
     var flags = if synced { MARK_SYNCED } else { 0 }
-    if dirty.len() == pages { flags = flags | MARK_DIRTY_MAP }
+    // A transaction that made the database smaller lists the pages it dropped, too
+    if dirty.len() >= pages { flags = flags | MARK_DIRTY_MAP }
     mark_write_common(mut mark, stamp, after, flags, previous + frames.len(), committed, frames, frames.len() - size - 16, need_hash)
-    if dirty.len() == pages {
-        mark.push_bytes(dirty)
+    if dirty.len() >= pages {
+        mark.push_bytes_slice(dirty, 0, pages)
     }
 }
 
@@ -452,7 +724,7 @@ fn mark_store_delete(mut mark: Bytes, fd: i64, after: Bytes, need_hash: bool) {
 // Returns 1 (delete), 2 (wal), 0 (new/empty file), -1 (fallback to full refresh), or -errcode.
 pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 {
     if !__rt.fs_exists(path) { return 0 }
-    if __rt.fs_exists(path + "-journal") || __rt.fs_exists(path + "-wal") || __rt.fs_exists(path + "-shm") {
+    if has_file(path, "-journal") || has_file(path, "-wal") || has_file(path, "-shm") {
         return -1
     }
     let start = os_monotonic_ns()
@@ -471,7 +743,7 @@ pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 {
             if !retry(start, ms) { return -BUSY }
             continue
         }
-        if __rt.fs_exists(path + "-journal") || __rt.fs_exists(path + "-wal") || __rt.fs_exists(path + "-shm") {
+        if has_file(path, "-journal") || has_file(path, "-wal") || has_file(path, "-shm") {
             let _ = sql_lock(fd, SHARED, 510, 0)
             sql_close(fd)
             return -1
@@ -523,59 +795,93 @@ fn index_unchanged(hdr: Bytes, mark: Bytes) -> bool {
     mark.len() == SHM_MARK && hdr.len() == SHM_MARK && hdr.read_u32_le(16) > 0 && hdr.eq(mark)
 }
 
-fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut mark: Bytes) -> i64 {
-    let hot = __rt.fs_exists(path + "-journal")
-    if !__rt.fs_exists(path) {
-        if readonly || hot || __rt.fs_exists(path + "-wal") || __rt.fs_exists(path + "-shm") { return 14 }
-        return -2
-    }
-    if hot && readonly { return BUSY }
-    let fd = sql_open(path, if hot { 3 } else { 0 })
+fn has_file(path: str, suffix: str) -> bool {
+    let name = path + suffix
+    __rt.fs_exists(name)
+}
+
+// Open the database and take the locks of a snapshot reader.
+fn open_locked(path: str, mut map: PageMap) -> i64 {
+    map.header.clear()
+    let fd = sql_open(path, 0)
     if fd < 0 { return IOERR }
-    defer { sql_close(fd) }
-    if hot {
-        mark.clear()
-        if !sql_lock(fd, RESERVED, 1, 2) || !lock_write(fd) { return BUSY }
-        return read_snapshot(fd, path, mut image, true)
-    }
-    if !sql_lock(fd, PENDING, 1, 1) { return BUSY }
+    if !sql_lock(fd, PENDING, 1, 1) { sql_close(fd); return BUSY }
     let ok = sql_lock(fd, SHARED, 510, 1)
     let _ = sql_lock(fd, PENDING, 1, 0)
-    if !ok { return BUSY }
-    defer { let _ = sql_lock(fd, SHARED, 510, 0) }
+    if !ok { sql_close(fd); return BUSY }
+    map.fd = fd
     // Hold SQLite's WAL write, checkpoint and recovery slots while reading
     // an externally managed WAL. Other snapshot readers may continue.
     let shm = path + "-shm"
     if __rt.fs_exists(shm) {
-        let index = sql_open(shm, 0)
-        if index < 0 { mark.clear(); return BUSY }
-        defer { sql_close(index) }
-        if !sql_lock(index, SHM_WRITE, 3, 1) { return BUSY }
-        let hdr = index_header(index)
-        if previous.len() >= 100 && previous[18] == 2 && index_unchanged(hdr, mark) { return -1 }
-        mark.clear()
-        let result = snapshot_into(fd, path, false, mut image)
-        if result.rc != 0 { image.clear(); return result.rc }
-        if hdr.len() == SHM_MARK && hdr.read_u32_le(16) == result.committed { mark.push_bytes(hdr) }
-        return 0
+        map.index = sql_open(shm, 0)
+        if map.index < 0 || !sql_lock(map.index, SHM_WRITE, 3, 1) { pages_end(mut map); return BUSY }
+        map.header = index_header(map.index)
     }
+    0
+}
+
+// Whether the database is still the one `previous` and `mark` came from.
+fn unchanged(path: str, previous: Bytes, mark: Bytes, map: PageMap) -> bool {
+    if previous.len() < 100 { return false }
     let wal = path + "-wal"
-    if previous.len() >= 100 && previous[18] == 2 && !__rt.fs_exists(path + "-journal") &&
-       same_wal(wal, mark) { return -1 }
+    if map.index >= 0 {
+        return previous[18] == 2 && (index_unchanged(map.header, mark) ||
+            (map.header.len() == SHM_MARK && map.header.read_u32_le(16) == 0 && quiet_unchanged(map.fd, mark)))
+    }
+    if has_file(path, "-journal") { return false }
+    if previous[18] == 2 {
+        if quiet_mark(mark) {
+            return (!__rt.fs_exists(wal) || __rt.fs_file_size(wal) == 0) && quiet_unchanged(map.fd, mark)
+        }
+        return same_wal(wal, mark)
+    }
     // A WAL checkpoint can change data without changing page one. Only
     // rollback-mode databases can use the header alone for cache validation.
-    if previous.len() >= 100 && previous[18] == 1 && sql_size(fd) == previous.len() &&
-       !__rt.fs_exists(wal) && !__rt.fs_exists(path + "-journal") {
-        let header = sql_read(fd, 0, 100)
-        if header.len() == 100 && header.slice_eq(0, 100, previous, 0) {
-            if mark.len() < MARK_HDR_LEN || (mark[88] & MARK_DELETE_MODE) == 0 { mark.clear() }
-            return -1
-        }
+    if previous[18] != 1 || __rt.fs_exists(wal) { return false }
+    let header = sql_read(map.fd, 0, 100)
+    // `previous` may be in the middle of a change. The mark has what was committed.
+    if mark.len() == MARK_HDR_LEN && (mark[88] & MARK_DELETE_MODE) != 0 {
+        return sql_size(map.fd) == mark.read_u64_be(64) && header.len() == 100 && header.slice_eq(0, 100, mark, 92)
+    }
+    sql_size(map.fd) == previous.len() && header.len() == 100 && header.slice_eq(0, 100, previous, 0)
+}
+
+fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 {
+    let hot = has_file(path, "-journal")
+    if !__rt.fs_exists(path) {
+        if readonly || hot || has_file(path, "-wal") || has_file(path, "-shm") { return 14 }
+        return -2
+    }
+    if hot && readonly { return BUSY }
+    if hot {
+        let fd = sql_open(path, 3)
+        if fd < 0 { return IOERR }
+        defer { sql_close(fd) }
+        mark.clear()
+        if !sql_lock(fd, RESERVED, 1, 2) || !lock_write(fd) { return BUSY }
+        return read_snapshot(fd, path, mut image, true)
+    }
+    let opened = open_locked(path, mut map)
+    if opened != 0 { return opened }
+    var keep = false
+    defer { if !keep { pages_end(mut map) } }
+    if unchanged(path, previous, mark, map) {
+        if map.index < 0 && previous[18] == 1 && (mark.len() < MARK_HDR_LEN || (mark[88] & MARK_DELETE_MODE) == 0) { mark.clear() }
+        return -1
     }
     mark.clear()
-    let result = snapshot_into(fd, path, false, mut image)
+    if map.want {
+        let rc = sparse_snapshot(path, mut image, mut mark, mut map)
+        if rc == 0 { keep = true; return 0 }
+        mark.clear()
+        if rc != -98 { return rc }
+    }
+    let result = snapshot_into(map.fd, path, false, mut image)
     if result.rc != 0 { image.clear(); return result.rc }
-    if result.tail.len() == 16 {
+    if map.index >= 0 {
+        if map.header.len() == SHM_MARK && map.header.read_u32_le(16) == result.committed { mark.push_bytes(map.header) }
+    } else if result.tail.len() == 16 {
         mark.push_u64_be(result.log_size)
         mark.push_bytes(result.tail)
     }
@@ -588,10 +894,17 @@ pub fn pager_read(path: str, readonly: bool, ms: i64, previous: Bytes, mut image
 }
 
 pub fn pager_read_cached(path: str, readonly: bool, ms: i64, previous: Bytes, mut image: Bytes, mut mark: Bytes) -> i64 {
+    var map = pages_new(false)
+    pager_open_pages(path, readonly, ms, previous, mut image, mut mark, mut map)
+}
+
+// Like `pager_read_cached`, but reads just the first page of a large database
+// when `map` wants that. The snapshot stays locked until `pages_end` then.
+pub fn pager_open_pages(path: str, readonly: bool, ms: i64, previous: Bytes, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 {
     let start = os_monotonic_ns()
     while true {
         image.clear()
-        let rc = read_once(path, readonly, previous, mut image, mut mark)
+        let rc = read_once(path, readonly, previous, mut image, mut mark, mut map)
         if rc != BUSY || !retry(start, ms) { return rc }
     }
     IOERR
@@ -678,7 +991,10 @@ fn auto_checkpoint(fd: i64, path: str, before: Bytes, after: Bytes, prior: Bytes
     }
     if !persist(fd, after, dirty, size) { return }
     mark.clear()
-    if __rt.fs_remove(path + "-wal") && extra { let _ = sql_sync_parent(path) }
+    if __rt.fs_remove(path + "-wal") {
+        mark_store_quiet(mut mark, fd, after)
+        if extra { let _ = sql_sync_parent(path) }
+    }
 }
 
 // Release the append handle before attempting to retire the WAL.
@@ -691,6 +1007,13 @@ fn append_wal(path: str, previous: i64, frames: Bytes, sync: bool) -> bool {
     if sql_write(log, previous, frames) && (!sync || sql_data_sync(log)) { return true }
     if sql_truncate(log, previous) { let _ = sql_sync(log) }
     false
+}
+
+// For a log whose pages are not known. A checkpoint that misses one loses it.
+fn every_page(pages: i64) -> Bytes {
+    var all = Bytes.with_capacity(pages)
+    for i in 0..pages { all.push(1) }
+    all
 }
 
 fn merge_dirty(mut dst: Bytes, add: Bytes, pages: i64) {
@@ -712,7 +1035,7 @@ fn merge_dirty(mut dst: Bytes, add: Bytes, pages: i64) {
 // See https://sqlite.org/walformat.html for the layout used below.
 // `in_place` callers pass only the old header page as `before`, so they get
 // -99 unless the index proves that their cached image is current.
-fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Bytes, sync: bool, threshold: i64, trusted_before: bool, in_place: bool, mut mark: Bytes) -> i64 {
+fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Bytes, sync: bool, threshold: i64, trusted_before: bool, in_place: bool, mut mark: Bytes, mut map: PageMap) -> i64 {
     let shm = path + "-shm"
     // While SHARED is held no peer can retire the log or its index.
     if !sql_lock(fd, PENDING, 1, 1) { return BUSY }
@@ -720,7 +1043,7 @@ fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: By
     let _ = sql_lock(fd, PENDING, 1, 0)
     if !shared { return BUSY }
     defer { let _ = sql_lock(fd, SHARED, 510, 0) }
-    if !__rt.fs_exists(shm) || __rt.fs_exists(path + "-journal") { return BUSY }
+    if !__rt.fs_exists(shm) || has_file(path, "-journal") { return BUSY }
     let index = sql_open(shm, 3)
     if index < 0 { return BUSY }
     defer { sql_close(index) }
@@ -731,7 +1054,7 @@ fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: By
     var hdr = index_header(index)
     if hdr.len() == 0 { return BUSY }
     let last = hdr.read_u32_le(16)
-    if !trusted_before || !index_unchanged(hdr, mark) {
+    if !trusted_before || !(index_unchanged(hdr, mark) || (last == 0 && quiet_unchanged(fd, mark))) {
         if in_place { return -99 }
         let result = snapshot(fd, path, false)
         if result.rc != 0 { return result.rc }
@@ -783,7 +1106,8 @@ fn commit_shared(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: By
         return IOERR
     }
     mark.clear()
-    if threshold > 0 && last + count >= threshold && restart_shared(fd, path, index, log, size, mut hdr) { return 0 }
+    pages_logged(mut map, frames, first, start)
+    if threshold > 0 && last + count >= threshold && restart_shared(fd, path, index, log, size, mut hdr) { pages_stored(mut map); return 0 }
     if trusted_before { mark.push_bytes(hdr) }
     0
 }
@@ -865,7 +1189,8 @@ fn restart_shared(fd: i64, path: str, index: i64, log: i64, size: i64, mut hdr: 
 fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Bytes, checkpoint: bool, sync_mode: i64, threshold: i64, trusted_before: bool, mut mark: Bytes, mut counts: Vec[i64]) -> i64 {
     if !lock_write(fd) {
         if checkpoint { return BUSY }
-        return commit_shared(fd, path, before, after, dirty_hint, sync_mode > 0, threshold, trusted_before, false, mut mark)
+        var map = pages_new(false)
+        return commit_shared(fd, path, before, after, dirty_hint, sync_mode > 0, threshold, trusted_before, false, mut mark, mut map)
     }
     defer { unlock_write(fd) }
     let normal = sync_mode == 0
@@ -901,7 +1226,7 @@ fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Byte
                     if !persist(fd, before, prior_dirty, size) { return IOERR }
                     if !__rt.fs_remove(wal) { return IOERR }
                     if extra && !sql_sync_parent(path) { return IOERR }
-                    mark.clear()
+                    mark_store_quiet(mut mark, fd, before)
                     if counts.len() >= 2 { counts[1] = committed }
                     return 0
                 }
@@ -919,8 +1244,8 @@ fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Byte
                     let due = threshold > 0 && total_committed >= threshold
                     let do_sync = !normal || due
                     if !append_wal(wal, log_size, frames, do_sync) { return IOERR }
-                    var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { Bytes.new() }
-                    if has_dmap { merge_dirty(mut cum_dirty, cur_dirty, pages) }
+                    var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { every_page(pages) }
+                    merge_dirty(mut cum_dirty, cur_dirty, pages)
                     if due {
                         auto_checkpoint(fd, path, before, after, cum_dirty, cur_dirty, extra, mut mark)
                     } else {
@@ -1003,6 +1328,7 @@ fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Byte
     }
     if checkpoint {
         if counts.len() >= 2 { counts[1] = result.committed }
+        if trusted_before { mark_store_quiet(mut mark, fd, before) }
         return 0
     }
     if after.len() < 100 { return IOERR }
@@ -1087,12 +1413,12 @@ pub fn pager_transact_ex(path: str, reserved: i64, before: Bytes, after: Bytes, 
     IOERR
 }
 
-fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
+fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes, mut map: PageMap) -> i64 {
     if !lock_write(fd) {
-        if !__rt.fs_exists(path + "-shm") { return BUSY }
+        if !has_file(path, "-shm") { return BUSY }
         let size = header_page_size(after)
-        if mark.len() != SHM_MARK || size < 4096 || dirty_hint.len() != after.len() / size { return -99 }
-        return commit_shared(fd, path, old_hdr, after, dirty_hint, sync_mode > 0, threshold, true, true, mut mark)
+        if (mark.len() != SHM_MARK && !quiet_mark(mark)) || size < 4096 || dirty_hint.len() != after.len() / size { return -99 }
+        return commit_shared(fd, path, old_hdr, after, dirty_hint, sync_mode > 0, threshold, true, true, mut mark, mut map)
     }
     defer { unlock_write(fd) }
     let normal = sync_mode == 0
@@ -1105,6 +1431,29 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
     let pages = after.len() / size
     let old_pages = old_len / size
     if dirty_hint.len() != pages { return -99 }
+
+    // The log is empty: start one. No peer is connected, so an index is stale.
+    if quiet_mark(mark) && !__rt.fs_exists(journal) &&
+       old_hdr.len() == 100 && old_hdr[18] == 2 && after[18] == 2 &&
+       old_hdr.read_u16_be(16) == after.read_u16_be(16) && after.len() >= old_len &&
+       mark_matches_hdr(mark, old_hdr, old_len, old_img_ptr) && quiet_unchanged(fd, mark) {
+        if __rt.fs_exists(wal) && (__rt.fs_file_size(wal) != 0 || !__rt.fs_remove(wal)) { return -99 }
+        if __rt.fs_exists(shm) && !__rt.fs_remove(shm) { return -99 }
+        let frames = wal_transaction_dirty(after, after, Bytes.new(), dirty_hint)
+        if frames.len() == 0 { return IOERR }
+        let new_frames = (frames.len() - 32) / (size + 24)
+        let due = threshold > 0 && new_frames >= threshold
+        let do_sync = !normal || due
+        if !publish_wal(wal, frames, do_sync) { return IOERR }
+        if due {
+            auto_checkpoint(fd, path, after, after, Bytes.new(), dirty_hint, extra, mut mark)
+            if quiet_mark(mark) { pages_stored(mut map) } else { mark.clear(); pages_logged(mut map, frames, 32, 0) }
+        } else {
+            mark_store_wal(mut mark, fd, after, frames, 0, new_frames, size, do_sync, dirty_hint, false)
+            pages_logged(mut map, frames, 32, 0)
+        }
+        return 0
+    }
 
     // Fast Path A (in-place WAL append, supports same-size and growing DBs, zero full-image copy)
     if mark.len() >= MARK_HDR_LEN && (mark[88] & MARK_DELETE_MODE) == 0 &&
@@ -1143,9 +1492,14 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
                         }
                         sql_close(log)
                         if due {
-                            var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { Bytes.new() }
-                            if has_dmap { merge_dirty(mut cum_dirty, dirty_hint, pages) }
-                            auto_checkpoint(fd, path, after, after, cum_dirty, dirty_hint, extra, mut mark)
+                            var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { every_page(pages) }
+                            merge_dirty(mut cum_dirty, dirty_hint, pages)
+                            // A failed read leaves the log, like a failed checkpoint.
+                            var image = (__mem.ptr_of(after) as Bytes)
+                            if pages_load_dirty(fd, path, mut map, mut image, cum_dirty) {
+                                auto_checkpoint(fd, path, after, after, cum_dirty, dirty_hint, extra, mut mark)
+                            }
+                            if quiet_mark(mark) { pages_stored(mut map) } else { mark.clear(); pages_logged(mut map, wal_buf, 0, log_size) }
                         } else if has_dmap && mark.len() == MARK_HDR_LEN + old_pages {
                             // Update verified WAL mark in-place: DB file stamp did not change.
                             if pages > old_pages {
@@ -1168,10 +1522,11 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
                                 np += 1
                             }
                         } else {
-                            var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { Bytes.new() }
-                            if has_dmap { merge_dirty(mut cum_dirty, dirty_hint, pages) }
+                            var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { every_page(pages) }
+                            merge_dirty(mut cum_dirty, dirty_hint, pages)
                             mark_store_wal(mut mark, fd, after, wal_buf, log_size, total_committed, size, wal_synced && do_sync, cum_dirty, false)
                         }
+                        if !due { pages_logged(mut map, wal_buf, 0, log_size) }
                         return 0
                     }
                 }
@@ -1210,13 +1565,13 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
 // a sparse backup of modified pages. Returns 0 on success, -99 if the caller
 // should restore the original pages and run full-snapshot `pager_transact_ex`,
 // or an SQLite error code on lock timeout / I/O failure.
-pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
+pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes, mut map: PageMap) -> i64 {
     let start = os_monotonic_ns()
     let fd = if reserved >= 0 { reserved } else { pager_reserve(path, ms) }
     if fd < 0 { mark.clear(); return -fd }
     defer { if reserved < 0 { pager_release(fd) } }
     while true {
-        let rc = commit_inplace_once(fd, path, after, dirty_hint, old_pgs, old_data, old_hdr, old_len, old_img_ptr, sync_mode, threshold, mut mark, mut wal_buf)
+        let rc = commit_inplace_once(fd, path, after, dirty_hint, old_pgs, old_data, old_hdr, old_len, old_img_ptr, sync_mode, threshold, mut mark, mut wal_buf, mut map)
         if rc == -99 { return -99 }
         if rc != BUSY || !retry(start, ms) {
             if rc != 0 { mark.clear() }

@@ -2086,11 +2086,12 @@ pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     let want = if max_bytes > 1048576 { 1048576 } else { max_bytes }
     var buf = Bytes.with_capacity(want)
     var n: i64 = 0
-    if win_u32(ReadFile(fd, bytes_data(buf), want, __mem.addr_of(n), 0)) == 0 {
+    let ok = win_u32(ReadFile(fd, bytes_data(buf), want, __mem.addr_of(n), 0)) != 0
+    let got = win_u32(n)
+    if !ok || got <= 0 {
+        rt_core.grace_bytes_free(__mem.ptr_of(buf))
         return Bytes.new()
     }
-    let got = win_u32(n)
-    if got <= 0 { return Bytes.new() }
     buf.set_len(got)
     buf
 }

@@ -6,7 +6,7 @@
 
 use std.str
 use std.rt_alloc.*
-use std.rt_core.{grace_cap_env_check, grace_cap_proc_check}
+use std.rt_core.{grace_bytes_free, grace_cap_env_check, grace_cap_proc_check}
 use std.rt_linux.*
 use std.rt_linux_abi.*
 use std.rt_posix_paths.*
@@ -1024,6 +1024,7 @@ pub fn sql_sync_parent(path: str) -> bool {
     let parent = grace_fs_path_parent(path)
     let dir = if str.is_empty(parent) { "." } else { parent }
     let fd = sys_openat_str(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    grace_free(__mem.ptr_of(parent))
     if fd < 0 { return false }
     let synced = sql_sync(fd)
     let closed = sys_close(fd)
@@ -3676,7 +3677,11 @@ pub fn grace_sys_spawn_ex(
             ei += 1
         }
         exe = find_in_path_str(custom_path, argv.get(0))
-        if str.len(exe) == 0 { exe = resolve_exec_path(argv.get(0)) }
+        if str.len(custom_path) > 0 { grace_free(__mem.ptr_of(custom_path)) }
+        if str.len(exe) == 0 {
+            grace_free(__mem.ptr_of(exe))
+            exe = resolve_exec_path(argv.get(0))
+        }
     } else {
         exe = resolve_exec_path(argv.get(0))
     }
@@ -3769,6 +3774,7 @@ pub fn grace_sys_spawn_ex(
     out_fds[0] = in_w
     out_fds[1] = out_r
     out_fds[2] = err_r
+    grace_free(__mem.ptr_of(exe))
     pid
 }
 
@@ -3785,7 +3791,10 @@ pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     if fd < 0 || max_bytes <= 0 { return Bytes.new() }
     var buf = Bytes.with_capacity(max_bytes)
     let n = linux_read_retry(fd, bytes_data(buf), max_bytes)
-    if n <= 0 { return Bytes.new() }
+    if n <= 0 {
+        grace_bytes_free(__mem.ptr_of(buf))
+        return Bytes.new()
+    }
     buf.set_len(n)
     buf
 }

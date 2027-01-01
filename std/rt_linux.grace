@@ -409,6 +409,18 @@ pub fn os_map(bytes: i64) -> i64 {
     ptr
 }
 
+// The pages stay mapped. Their contents are lost and they take no memory until the next use.
+/// Fresh memory that will be used here and there: no huge pages, which make 2 MB
+/// resident at the first touch.
+pub fn os_sparse(base: i64, bytes: i64) {
+    let _ = __sys.call3(SYS_MADVISE, base, bytes, 15) // MADV_NOHUGEPAGE
+    os_discard(base, bytes)
+}
+
+pub fn os_discard(base: i64, bytes: i64) {
+    let _ = __sys.call3(SYS_MADVISE, base, bytes, 4) // MADV_DONTNEED
+}
+
 pub fn os_unmap(base: i64, bytes: i64) -> i64 {
     linux_munmap(base, bytes)
 }

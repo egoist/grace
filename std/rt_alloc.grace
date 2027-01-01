@@ -6,7 +6,7 @@
 use std.rt_common.*
 use std.simd.{u8x32}
 use std.rt_os.{OS_PAGE_SIZE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
-    os_map, os_unmap, os_remap, os_futex_wait, os_futex_wake}
+    os_map, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
 
 // ===========================================================================
 // 1. Runtime Startup Globals (`argc`, `argv`, `envp`) & Arena Fast-Path Cursors
@@ -117,6 +117,9 @@ const ALLOC_MAGIC_FREE:  i64 = 0x4752414345465245 // "GRACEFRE"
 const ALLOC_MED_CLASSES: i64 = 11
 const ALLOC_MED_MAX_RAW: i64 = 1048576 // 1 MiB including 16B header
 const ALLOC_MED_CHUNK:   i64 = 2097152 // 2 MiB hugepage chunk
+// A thread's first chunks are below the size from which `os_map` asks for huge pages: with those, the
+// first byte used would take all of it
+const ALLOC_MED_FIRST:   i64 = 2031616
 const META_MED_OFF:      i64 = 1216
 const TC_MED_CUR_OFF:    i64 = 1536
 const TC_MED_END_OFF:    i64 = 1544
@@ -412,11 +415,12 @@ fn rt_alloc_med(bytes: i64, need_zero: bool) -> i64 {
                     }
                 }
                 if cur == 0 {
-                    cur = os_map(ALLOC_MED_CHUNK)
+                    let chunk = if mcnt < 24 { ALLOC_MED_FIRST } else { ALLOC_MED_CHUNK }
+                    cur = os_map(chunk)
                     if cur == 0 {
                         grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to map hugepage medium chunk"))
                     }
-                    end = cur + ALLOC_MED_CHUNK
+                    end = cur + chunk
                 }
                 __mem.store_i64(tc, TC_MED_END_OFF, end)
             }
@@ -687,6 +691,57 @@ fn rt_large_cache_flush() {
     while i < n {
         let _ = os_unmap(__mem.load_i64(ps, i << 4), __mem.load_i64(ps, (i << 4) + 8))
         i += 1
+    }
+}
+
+// Free blocks of a medium class keep their first page, which has the link to the next one
+fn rt_med_discard(head: i64, mcls: i64) {
+    let size = rt_med_class_size(mcls)
+    var p = head
+    while p != 0 {
+        let from = (p + 8 + OS_PAGE_SIZE - 1) & ~(OS_PAGE_SIZE - 1)
+        let end = (p - ALLOC_HDR_SIZE + size) & ~(OS_PAGE_SIZE - 1)
+        if end > from { os_discard(from, end - from) }
+        p = __mem.load_i64(p, 0)
+    }
+}
+
+fn rt_tc_large_flush(tc: i64) {
+    if __mem.load_i64(tc, TC_LARGE_BYTES_OFF) == 0 { return }
+    let tbl = tc + TC_LARGE_TBL_OFF
+    var i: i64 = 0
+    while i < 64 {
+        let off = i << 4
+        let p = __mem.load_i64(tbl, off)
+        if p != 0 {
+            let _ = os_unmap(p, __mem.load_i64(tbl, off + 8))
+            __mem.store_i64(tbl, off, 0)
+            __mem.store_i64(tbl, off + 8, 0)
+        }
+        i += 1
+    }
+    __mem.store_i64(tc, TC_LARGE_BYTES_OFF, 0)
+}
+
+/// Gives the memory of freed blocks back to the system: what this thread and the whole
+/// program keep for reuse, but not what other running threads keep.
+pub fn grace_sys_release_memory() {
+    let tc = rt_tcache_lookup(__cpu.thread_ptr())
+    if tc != 0 { rt_tc_large_flush(tc) }
+    rt_large_cache_flush()
+    let meta = __atomic.load(__mem.addr_of(g_alloc_meta))
+    var mcls: i64 = 0
+    while mcls < ALLOC_MED_CLASSES {
+        if tc != 0 { rt_med_discard(__mem.load_i64(tc + TC_MED_TBL_OFF + (mcls << 4), 0), mcls) }
+        if meta != 0 {
+            let desc = meta + META_MED_OFF + (mcls << 6)
+            if __atomic.load(desc + 8) != 0 {
+                rt_alloc_lock(desc)
+                rt_med_discard(__mem.load_i64(desc, 8), mcls)
+                rt_alloc_unlock(desc)
+            }
+        }
+        mcls += 1
     }
 }
 

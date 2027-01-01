@@ -33,7 +33,7 @@ pub struct Tty {
 
 Handle to the controlling terminal (`/dev/tty` or the real stdio PTY device).
 
-### `StdioCapture` · [L115](https://github.com/egoist/grace/blob/master/std/term.grace#L115)
+### `StdioCapture` · [L116](https://github.com/egoist/grace/blob/master/std/term.grace#L116)
 
 ```grace
 pub struct StdioCapture {
@@ -73,7 +73,7 @@ pub fn size_fd(fd: i64) -> TermSize
 
 Returns the terminal size of file descriptor `fd` (or 80x24 if unknown).
 
-### `has_tty` · [L106](https://github.com/egoist/grace/blob/master/std/term.grace#L106)
+### `has_tty` · [L107](https://github.com/egoist/grace/blob/master/std/term.grace#L107)
 
 ```grace
 pub fn has_tty() -> bool
@@ -155,7 +155,7 @@ pub fn write(self, s: str)
 
 Writes UTF-8 string `s` directly to the terminal.
 
-### `Tty.write_bytes` · [L90](https://github.com/egoist/grace/blob/master/std/term.grace#L90)
+### `Tty.write_bytes` · [L91](https://github.com/egoist/grace/blob/master/std/term.grace#L91)
 
 ```grace
 pub fn write_bytes(self, data: Bytes)
@@ -163,7 +163,7 @@ pub fn write_bytes(self, data: Bytes)
 
 Writes raw bytes directly to the terminal.
 
-### `Tty.close` · [L96](https://github.com/egoist/grace/blob/master/std/term.grace#L96)
+### `Tty.close` · [L97](https://github.com/egoist/grace/blob/master/std/term.grace#L97)
 
 ```grace
 pub fn close(mut self)
@@ -171,7 +171,7 @@ pub fn close(mut self)
 
 Restores terminal state (if raw) and closes the terminal descriptor.
 
-### `StdioCapture.start` · [L124](https://github.com/egoist/grace/blob/master/std/term.grace#L124)
+### `StdioCapture.start` · [L125](https://github.com/egoist/grace/blob/master/std/term.grace#L125)
 
 ```grace
 pub fn start() -> StdioCapture
@@ -179,7 +179,7 @@ pub fn start() -> StdioCapture
 
 Starts redirecting stdout and stderr into a pipe.
 
-### `StdioCapture.is_active` · [L138](https://github.com/egoist/grace/blob/master/std/term.grace#L138)
+### `StdioCapture.is_active` · [L139](https://github.com/egoist/grace/blob/master/std/term.grace#L139)
 
 ```grace
 pub fn is_active(self) -> bool
@@ -187,7 +187,7 @@ pub fn is_active(self) -> bool
 
 Returns `true` if stdout/stderr capture is currently active.
 
-### `StdioCapture.poll` · [L141](https://github.com/egoist/grace/blob/master/std/term.grace#L141)
+### `StdioCapture.poll` · [L142](https://github.com/egoist/grace/blob/master/std/term.grace#L142)
 
 ```grace
 pub fn poll(self, timeout_ms: i64) -> bool
@@ -195,7 +195,7 @@ pub fn poll(self, timeout_ms: i64) -> bool
 
 Polls the capture pipe for readable bytes within `timeout_ms`.
 
-### `StdioCapture.read` · [L147](https://github.com/egoist/grace/blob/master/std/term.grace#L147)
+### `StdioCapture.read` · [L148](https://github.com/egoist/grace/blob/master/std/term.grace#L148)
 
 ```grace
 pub fn read(self, max_bytes: i64) -> Bytes
@@ -203,7 +203,7 @@ pub fn read(self, max_bytes: i64) -> Bytes
 
 Reads up to `max_bytes` of captured stdout+stderr output.
 
-### `StdioCapture.stop` · [L153](https://github.com/egoist/grace/blob/master/std/term.grace#L153)
+### `StdioCapture.stop` · [L154](https://github.com/egoist/grace/blob/master/std/term.grace#L154)
 
 ```grace
 pub fn stop(mut self)

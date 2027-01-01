@@ -101,8 +101,62 @@ pub fn wal_replay(mut image: Bytes, wal: Bytes, mut dirty: Bytes, mut tail: Byte
 // Return the number of frames through the last valid commit, including
 // any repeated pages. A negative result denotes an unusable log.
 pub fn wal_replay_count(mut image: Bytes, wal: Bytes, mut dirty: Bytes, mut tail: Bytes) -> i64 {
-    tail.clear()
     dirty.clear()
+    var pages = Vec.zeroed(1)
+    let size = if wal.len() >= WAL_HEADER { wal.read_u32_be(8) } else { 0 }
+    let count = wal_scan(page_size(image, 0), image.len(), wal, mut tail, mut pages)
+    if count <= 0 { return count }
+
+    // No mutation until the whole committed prefix is known to be usable.
+    // Walk backwards so each dirty page is copied only once, even if
+    // many transactions rewrote the page before this checkpoint.
+    let bytes = pages[0] * size
+    let locked = LOCK_BYTE / size + 1
+    let skip = image.len() / size < locked && locked <= pages[0]
+    if bytes > image.len() { image.reserve(bytes - image.len()) }
+    dirty.push_bytes(Bytes.zeroed(pages[0]))
+    image.set_len(bytes)
+    if skip { image.copy_from(LOCK_BYTE, Bytes.zeroed(size), 0, size) }
+    let stride = FRAME_HEADER + size
+    var off = WAL_HEADER + count * stride
+    while off > WAL_HEADER {
+        off -= stride
+        let pg = wal.read_u32_be(off)
+        if pg <= pages[0] && dirty[pg - 1] == 0 {
+            dirty[pg - 1] = 1
+            image.copy_from((pg - 1) * size, wal, off + FRAME_HEADER, size)
+        }
+    }
+    count
+}
+
+// Like `wal_replay_count` for a database that stays on disk: `at` gets, for
+// each page, the offset of its newest committed content in the log, or -1.
+// `base` and `length` are the page size and the length of the database file.
+pub fn wal_locate(base: i64, length: i64, wal: Bytes, mut at: Vec[i64], mut tail: Bytes) -> i64 {
+    at.clear()
+    var pages = Vec.zeroed(1)
+    let count = wal_scan(base, length, wal, mut tail, mut pages)
+    if count < 0 { return count }
+    let n = if count > 0 { pages[0] } else { length / base }
+    at.reserve(n)
+    for i in 0..n { at.push(-1) }
+    if count > 0 {
+        let size = wal.read_u32_be(8)
+        if size != base { return -1 }
+        let stride = FRAME_HEADER + size
+        for i in 0..count {
+            let off = WAL_HEADER + i * stride
+            let pg = wal.read_u32_be(off)
+            if pg <= n { at[pg - 1] = off + FRAME_HEADER }
+        }
+    }
+    count
+}
+
+// Verify the log up to its last valid commit, which leaves `pages[0]` pages.
+fn wal_scan(base: i64, length: i64, wal: Bytes, mut tail: Bytes, mut pages_out: Vec[i64]) -> i64 {
+    tail.clear()
     if wal.len() == 0 { return 0 }
     if wal.len() < WAL_HEADER { return -1 }
     let magic = wal.read_u32_be(0)
@@ -143,8 +197,7 @@ pub fn wal_replay_count(mut image: Bytes, wal: Bytes, mut dirty: Bytes, mut tail
     // A checkpoint interrupted during page one can leave no trustworthy
     // header. A committed page one supplies the layout in that case.
     // Only complete base pages may fill holes in a sparse transaction.
-    let base = page_size(image, 0)
-    let available = if base == size || (base == 0 && committed_header) { image.len() / size } else { 0 }
+    let available = if base == size || (base == 0 && committed_header) { length / size } else { 0 }
     let extra = if pages > available { pages - available } else { 0 }
     let skip = if available < locked && locked <= pages { 1 } else { 0 }
     // Bound all allocations by the input lengths, even for a forged commit.
@@ -175,23 +228,7 @@ pub fn wal_replay_count(mut image: Bytes, wal: Bytes, mut dirty: Bytes, mut tail
         }
     }
 
-    // No mutation until the whole committed prefix is known to be usable.
-    // Walk backwards so each dirty page is copied only once, even if
-    // many transactions rewrote the page before this checkpoint.
-    let bytes = pages * size
-    if bytes > image.len() { image.reserve(bytes - image.len()) }
-    dirty.push_bytes(Bytes.zeroed(pages))
-    image.set_len(bytes)
-    if skip > 0 { image.copy_from(LOCK_BYTE, Bytes.zeroed(size), 0, size) }
-    off = end
-    while off > WAL_HEADER {
-        off -= stride
-        let pg = wal.read_u32_be(off)
-        if pg <= pages && dirty[pg - 1] == 0 {
-            dirty[pg - 1] = 1
-            image.copy_from((pg - 1) * size, wal, off + FRAME_HEADER, size)
-        }
-    }
+    pages_out[0] = pages
     (end - WAL_HEADER) / stride
 }
 

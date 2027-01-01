@@ -7,6 +7,7 @@ use std.rt_arch.{ARCH_ARM64}
 extern "C" {
     fn mmap(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64
     fn munmap(addr: i64, len: i64) -> i64
+    fn madvise(addr: i64, len: i64, advice: i64) -> i64
     fn mprotect(addr: i64, len: i64, prot: i64) -> i64
     fn write(fd: i64, buf: i64, len: i64) -> i64
     fn __error() -> i64
@@ -88,6 +89,16 @@ pub fn os_map(bytes: i64) -> i64 {
     let base = mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
     if base == -1 { return 0 }
     base
+}
+
+// The pages stay mapped. Their contents may be lost and they no longer count as used.
+pub fn os_sparse(base: i64, bytes: i64) { os_discard(base, bytes) }
+
+pub fn os_discard(base: i64, bytes: i64) {
+    // Apple silicon has 16 KiB pages
+    let from = (base + 16383) & ~16383
+    let end = (base + bytes) & ~16383
+    if end > from { let _ = madvise(from, end - from, 7) } // MADV_FREE_REUSABLE
 }
 
 pub fn os_unmap(base: i64, bytes: i64) -> i64 {

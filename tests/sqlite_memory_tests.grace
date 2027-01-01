@@ -88,3 +88,37 @@ test "short threads share medium chunks" {
     }
     assert(resident_kb() - base < 60000, "one chunk per thread")
 }
+
+test "statements leave nothing behind" {
+    var db = sqlite.open_memory()
+    assert(db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, p INTEGER, a TEXT); CREATE INDEX tp ON t(p)"))
+    for i in 0..50 {
+        var add = db.prepare("INSERT INTO t VALUES(?,?,'row')")
+        assert(add.arg_i64(i).arg_i64(i - 1).run())
+    }
+    var base: i64 = 0
+    for i in 0..30000 {
+        if i == 3000 { base = resident_kb() }
+        var put = db.prepare("UPDATE t SET a = ? WHERE id = ?")
+        assert(put.arg_str("text").arg_i64(i % 50).run())
+        var get = db.prepare("SELECT a FROM t WHERE p = ? ORDER BY id LIMIT 1")
+        assert(get.arg_i64(i % 40).query().len() == 1)
+        assert(db.exec("DELETE FROM t WHERE id = 1000"))
+    }
+    // About 9 KB each without the release, 240 MB
+    assert(resident_kb() - base < 40000, str.from_i64(resident_kb() - base) + " KB")
+    db.close()
+}
+
+test "sys.release_memory gives free memory back and keeps the rest" {
+    let keep = str.repeat("kept ", 50000)
+    for i in 0..6 {
+        let big = str.repeat("x", 3000000 + i)
+        assert(str.len(big) == 3000000 + i)
+    }
+    let before = resident_kb()
+    sys.release_memory()
+    assert(resident_kb() <= before)
+    if before > 0 { assert(resident_kb() < 30000, str.from_i64(resident_kb()) + " KB") }
+    assert(keep == str.repeat("kept ", 50000))
+}

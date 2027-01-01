@@ -463,7 +463,29 @@ pub fn mtime_ns(path: str) -> i64 with fs.Read
 
 Returns modification time of `path` in Unix nanoseconds, or `0` on error.
 
-### `realpath` · [L338](https://github.com/egoist/grace/blob/master/std/fs.grace#L338)
+### `file_id` · [L340](https://github.com/egoist/grace/blob/master/std/fs.grace#L340)
+
+```grace
+pub fn file_id(path: str) -> str with fs.Read
+```
+
+**Effects:** `with fs.Read`
+
+Names the file or directory that `path` leads to, whatever it is called there: two paths with
+the same `file_id` are one file, also through hard links, network shares of this machine and
+second mounts. Empty when nothing is there.
+
+### `link_count` · [L347](https://github.com/egoist/grace/blob/master/std/fs.grace#L347)
+
+```grace
+pub fn link_count(path: str) -> i64 with fs.Read
+```
+
+**Effects:** `with fs.Read`
+
+Number of hard links to the file `path` leads to, or `0` when nothing is there.
+
+### `realpath` · [L353](https://github.com/egoist/grace/blob/master/std/fs.grace#L353)
 
 ```grace
 pub fn realpath(path: str) -> str with fs.Read
@@ -473,7 +495,7 @@ pub fn realpath(path: str) -> str with fs.Read
 
 Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
 
-### `read_dir_entries` · [L344](https://github.com/egoist/grace/blob/master/std/fs.grace#L344)
+### `read_dir_entries` · [L359](https://github.com/egoist/grace/blob/master/std/fs.grace#L359)
 
 ```grace
 pub fn read_dir_entries(path: str) -> DirEntries with fs.Read

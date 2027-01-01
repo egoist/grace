@@ -7,6 +7,7 @@ use std.rt_arch.{ARCH_ARM64}
 extern "C" {
     fn VirtualAlloc(base: i64, size: i64, flags: i64, protection: i64) -> i64
     fn VirtualFree(base: i64, size: i64, flags: i64) -> i64
+    fn DiscardVirtualMemory(base: i64, size: i64) -> i64
     fn VirtualProtect(base: i64, size: i64, protection: i64, old: i64) -> i64
     fn GetStdHandle(which: i64) -> i64
     fn WriteFile(file_h: i64, buf: i64, size: i64, written: i64, overlapped: i64) -> i64
@@ -63,6 +64,11 @@ pub fn os_map(bytes: i64) -> i64 {
     if bytes <= 0 { return 0 }
     VirtualAlloc(0, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
 }
+
+// The pages stay committed. Their contents are lost and they leave the working set.
+pub fn os_sparse(base: i64, bytes: i64) { os_discard(base, bytes) }
+
+pub fn os_discard(base: i64, bytes: i64) { let _ = DiscardVirtualMemory(base, bytes) }
 
 pub fn os_unmap(base: i64, bytes: i64) -> i64 {
     if base == 0 || bytes <= 0 { return 0 }

@@ -323,6 +323,7 @@ pub fn sql_sync_parent(path: str) -> bool {
     let parent = grace_fs_path_parent(path)
     let dir = if str.is_empty(parent) { "." } else { parent }
     let fd = open_file_at(AT_FDCWD, dir, O_RDONLY | O_DIRECTORY)
+    grace_free(__mem.ptr_of(parent))
     if fd < 0 { return false }
     let synced = sql_fsync(fd)
     let closed = c_int(close(fd))
@@ -2179,7 +2180,10 @@ pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     if fd < 0 || max_bytes <= 0 { return Bytes.new() }
     var buf = Bytes.with_capacity(max_bytes)
     let n = read_retry(fd, bytes_data(buf), max_bytes)
-    if n <= 0 { return Bytes.new() }
+    if n <= 0 {
+        rt_core.grace_bytes_free(__mem.ptr_of(buf))
+        return Bytes.new()
+    }
     buf.set_len(n)
     buf
 }
