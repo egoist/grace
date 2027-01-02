@@ -357,8 +357,23 @@ pub fn grace_buf_clone(v: i64, elem_sz: i64) -> i64 {
     out
 }
 
+/// Traps unless `v` is a live buffer handle with a positive stride and `i` names an element of it.
+fn grace_buf_close_check(v: i64, i: i64, elem_sz: i64) {
+    if v == 0 || elem_sz <= 0 {
+        grace_trap(__mem.ptr_of("bounds_check"), __mem.ptr_of("Vec.remove invalid buffer handle or stride"))
+    }
+    if __mem.load_i64(v, 0) == 0 {
+        grace_trap(__mem.ptr_of("bounds_check"), __mem.ptr_of("Vec.remove on buffer without storage"))
+    }
+    let len = __mem.load_i64(v, 8)
+    if i < 0 || i >= len {
+        grace_trap(__mem.ptr_of("bounds_check"), __mem.ptr_of("Vec.remove index out of bounds"))
+    }
+}
+
 /// Takes element `i` out of the buffer. The elements after it move down by one.
 pub fn grace_buf_close(v: i64, i: i64, elem_sz: i64) {
+    grace_buf_close_check(v, i, elem_sz)
     let last = __mem.load_i64(v, 8) - 1
     let p = __mem.load_i64(v, 0) + i * elem_sz
     if i < last { __mem.memmove(p, p + elem_sz, (last - i) * elem_sz) }
@@ -367,6 +382,7 @@ pub fn grace_buf_close(v: i64, i: i64, elem_sz: i64) {
 
 /// Takes element `i` out of the buffer. The last element takes its place.
 pub fn grace_buf_swap_close(v: i64, i: i64, elem_sz: i64) {
+    grace_buf_close_check(v, i, elem_sz)
     let last = __mem.load_i64(v, 8) - 1
     let data = __mem.load_i64(v, 0)
     if i < last { __mem.memcpy(data + i * elem_sz, data + last * elem_sz, elem_sz) }
