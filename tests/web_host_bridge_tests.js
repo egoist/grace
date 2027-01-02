@@ -1064,6 +1064,42 @@ async function runInjectedScriptTests(srcdoc) {
   assert.deepEqual(Array.from(mem.subarray(page - 4, page)), [0x61, 0x62, 0x63, 0x00]);
   assert.equal(strHost.inputs.at(-1)?.text, "abc");
 
+  // A url-declared WebView filled via webview_load_html must keep that loaded
+  // HTML and live bridge across redraws with the same declared src, and drop
+  // it when the declared src changes.
+  {
+    const urlHost = await bootHost();
+    const cssPtr = writeCString(urlHost.wasm.raw, 512, "body{}");
+    const sameSrcBody = writeCString(
+      urlHost.wasm.raw,
+      560,
+      '<iframe id="wv" data-gr-view data-gr="1" src="https://example.test/page"></iframe>'
+    );
+    urlHost.grace.grace_js_commit(cssPtr, sameSrcBody);
+    const frame = urlHost.document.getElementById("wv");
+    assert.ok(frame, "expected url-declared iframe");
+    frame.contentWindow = { postMessage() {} };
+    urlHost.frame = frame;
+    const loaded = establish(urlHost, "<p>imperative</p>");
+    // Redraw with the exact same declared src must preserve srcdoc and bridge.
+    urlHost.grace.grace_js_commit(cssPtr, sameSrcBody);
+    assert.ok(frame.hasAttribute("srcdoc"), "redraw with same declared src cleared loaded html");
+    const beforeSame = urlHost.messages.length;
+    loaded.port.postMessage({ grace: "kept-across-redraw", nonce: loaded.nonce });
+    assert.deepEqual(urlHost.messages.slice(beforeSame).map(m => m.text), ["kept-across-redraw"]);
+    // Redraw with a different declared src must drop the inline bridge and srcdoc.
+    const changedSrcBody = writeCString(
+      urlHost.wasm.raw,
+      560,
+      '<iframe id="wv" data-gr-view data-gr="1" src="https://example.test/other"></iframe>'
+    );
+    urlHost.grace.grace_js_commit(cssPtr, changedSrcBody);
+    assert.equal(frame.hasAttribute("srcdoc"), false, "changed declared src did not clear srcdoc");
+    const beforeChanged = urlHost.messages.length;
+    loaded.port.postMessage({ grace: "after-src-change", nonce: loaded.nonce });
+    assert.equal(urlHost.messages.length, beforeChanged);
+  }
+
   // 7. Every event order up to length 4, retaining retired ports across drops.
   const events = ["load_html", "bind", "command", "message", "navigate", "load_url", "reload"];
   function oracle(trace) {

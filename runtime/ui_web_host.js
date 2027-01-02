@@ -169,16 +169,23 @@ window.__graceBootWeb = async function (options) {
     })();<\/script>` + html;
   }
   const contents = new WeakMap();
+  const declaredSrcs = new WeakMap();
   function webview(el, model) {
     const markup = model.dataset.grHtml ?? model.firstElementChild?.innerHTML;
+    const declaredSrc = model.hasAttribute("src") ? model.getAttribute("src") : null;
     if (markup == null) {
-      if (el.localName === "iframe" && (contents.has(el) || model.hasAttribute("src"))) {
+      const srcChanged = declaredSrc != null && declaredSrcs.has(el) && declaredSrcs.get(el) !== declaredSrc;
+      if (el.localName === "iframe" && (contents.has(el) || srcChanged)) {
         dropBridge(el);
         if (el.hasAttribute("srcdoc")) el.removeAttribute("srcdoc");
         contents.delete(el);
       }
+      if (declaredSrc != null) declaredSrcs.set(el, declaredSrc);
+      else declaredSrcs.delete(el);
       return;
     }
+    if (declaredSrc != null) declaredSrcs.set(el, declaredSrc);
+    else declaredSrcs.delete(el);
     if (contents.get(el) === markup) return;
     const first = !contents.has(el);
     contents.set(el, markup);
