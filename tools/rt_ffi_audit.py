@@ -407,7 +407,20 @@ def _scan_char_literal(src: str, pos: int, rel_path: str, line: int) -> tuple[in
     raise AuditError("lex_error", "unterminated char literal", f"{rel_path}:{start_line}")
 
 
+_TOKEN_CACHE: dict[tuple[str, str], list[Tok]] = {}
+
+
 def tokenize(src: str, rel_path: str) -> list[Tok]:
+    """Memoized per run; keyed on the source text so an edited file is always re-lexed."""
+    key = (src, rel_path)
+    cached = _TOKEN_CACHE.get(key)
+    if cached is None:
+        cached = _tokenize_uncached(src, rel_path)
+        _TOKEN_CACHE[key] = cached
+    return cached
+
+
+def _tokenize_uncached(src: str, rel_path: str) -> list[Tok]:
     """Character-by-character Grace lexer (nested block comments, all string forms)."""
     tokens: list[Tok] = []
     n = len(src)
