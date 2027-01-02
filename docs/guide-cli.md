@@ -119,6 +119,28 @@ when it begins with a dash, so `--offset -42` works. In strict mode,
 are recognized as help and version unless you register those options yourself.
 Use `--` before positional arguments that start with a dash.
 
+## Repeated options and floating-point values
+
+Register a repeatable option with `opt` just like any other option.
+For `-d src --dir=tests`, `cmd.get_list("dir")` returns `src` and `tests` in
+that order, while `cmd.get("dir")` returns only `tests`. If the option is
+absent, the list is empty even when the option has a default.
+
+```grace
+var cmd = Cli.new("scan", "1.0", "Scan directories")
+cmd.opt("dir", "d", ".", "Directory to scan (repeatable)")
+cmd.opt("scale", "s", "1.0", "Scale factor")
+if cmd.parse() {
+    let dirs = cmd.get_list("dir")
+    for dir in dirs { println(dir) }
+    let scale = cmd.get_f64("scale", 1.0)
+    println(scale)
+}
+```
+
+`get_f64` parses the last supplied value or the registered default. It returns
+the fallback argument if the option is unknown or the value cannot be parsed.
+
 ## Subcommands, Short Flag Bundling & `--`
 
 `Cli` handles POSIX/GNU conventions automatically:
