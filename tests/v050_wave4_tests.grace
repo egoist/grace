@@ -16,6 +16,13 @@ use std.crypto
 use std.ffi.{NonNullPtr, NonNullMut, CStr, PinnedBuf}
 use std.wasm_sandbox.{WasmSandbox}
 use std.collections.{Dict}
+use std.thread
+use std.sync.{AtomicI64}
+use __mem
+use std.rt_core.{
+    grace_cap_env_push, grace_cap_env_pop, grace_cap_env_check,
+    grace_cap_proc_push, grace_cap_proc_pop, grace_cap_proc_check,
+}
 use compiler.parser.{parse_program}
 use compiler.incr_cache.{incr_compute_def_digests, incr_compute_invalidated, incr_cache_store, incr_cache_load}
 
@@ -496,4 +503,273 @@ test "wave4: CLI tooling (new --workspace, test -k/--seed, lint --fix, bench, pr
     let rw = run_grace3("new", "--workspace", ws_dir)
     assert rw.exit_code == 0
     assert fs.is_file(fs.path_join(ws_dir, "workspace.grace"))
+}
+
+fn assert_capability_denied(res: CmdRes) {
+    assert res.exit_code != 0
+    assert str.contains(res.stderr, "capability_denied")
+    assert !str.contains(res.stdout, "SHOULD_DENY")
+}
+
+// Bounded cases: every named proc and net entry point, one program each.
+// Expected denial comes from the allowlist rule, not from the runtime's parser.
+test "wave4: proc and net capability checks before resolution" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cap_paths_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(dir)
+    defer { let _ = fs.remove_all(dir) }
+
+    let saved_filter = sys.env("GRACE_TEST_FILTER")
+    let _ = sys.unset_env("GRACE_TEST_FILTER")
+    let proc_head = "use std.sys\nfn main() with Process {\n    with proc.allow_bins([\"true\"]) {\n"
+    let proc_tail = "        println(\"SHOULD_DENY\")\n    }\n}\n"
+    let p_argv = fs.path_join(dir, "proc_argv.grace")
+    let _ = fs.write_text(p_argv,
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"true\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"echo\"); av.push(\"nope\")\n" +
+        "        let _ = sys.exec_argv(av)\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_argv))
+    let p_cap = fs.path_join(dir, "proc_capture.grace")
+    let _ = fs.write_text(p_cap,
+        proc_head +
+        "        var av = StrVec.new(); av.push(\"echo\"); av.push(\"nope\")\n" +
+        "        let _ = sys.exec_capture(av)\n" +
+        proc_tail)
+    assert_capability_denied(run_grace2("run", p_cap))
+    if str.len(saved_filter) > 0 { let _ = sys.set_env("GRACE_TEST_FILTER", saved_filter) }
+    let p_par = fs.path_join(dir, "proc_parallel.grace")
+    let _ = fs.write_text(p_par,
+        proc_head +
+        "        var cmds = StrVec.new(); cmds.push(\"echo\\nnope\")\n" +
+        "        let _ = sys.exec_parallel(cmds, 1)\n" +
+        proc_tail)
+    assert_capability_denied(run_grace2("run", p_par))
+    let p_spawn = fs.path_join(dir, "proc_spawn.grace")
+    let linux_rt = str.eq(sys.os(), "linux") || str.eq(sys.os(), "android")
+    if linux_rt {
+        let _ = fs.write_text(p_spawn,
+            "use std.sys\nuse std.rt_fs_sys_time.{Command}\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"true\"]) {\n" +
+            "        var c = Command.new(\"echo\")\n" +
+            "        c.arg(\"nope\")\n" +
+            "        let child = c.spawn()\n" +
+            "        let _ = child\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_spawn))
+        let p_out = fs.path_join(dir, "proc_output.grace")
+        let _ = fs.write_text(p_out,
+            "use std.sys\nuse std.rt_fs_sys_time.{Command}\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"true\"]) {\n" +
+            "        var c = Command.new(\"echo\")\n" +
+            "        c.arg(\"nope\")\n" +
+            "        let out = c.output()\n" +
+            "        let _ = out.status\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_out))
+    } else {
+        let _ = fs.write_text(p_spawn,
+            "use std.sys\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"true\"]) {\n" +
+            "        var c = sys.Command.new(\"echo\")\n" +
+            "        c.arg(\"nope\")\n" +
+            "        let child = c.spawn()\n" +
+            "        let _ = child\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_spawn))
+    }
+
+    let allowed = if str.eq(sys.os(), "windows") {
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"cmd.exe\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"cmd.exe\"); av.push(\"/c\"); av.push(\"exit\"); av.push(\"0\")\n" +
+        "        assert sys.exec_argv(av) == 0\n" +
+        "    }\n    println(\"PROC_ALLOW_OK\")\n}\n"
+    } else {
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"/bin/true\", \"true\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"true\")\n" +
+        "        assert sys.exec_argv(av) == 0\n" +
+        "    }\n    println(\"PROC_ALLOW_OK\")\n}\n"
+    }
+    let p_ok = fs.path_join(dir, "proc_allow.grace")
+    let _ = fs.write_text(p_ok, allowed)
+    let r_ok = run_grace2("run", p_ok)
+    assert r_ok.exit_code == 0
+    assert str.contains(r_ok.stdout, "PROC_ALLOW_OK")
+
+    let net_head = "use std.rt_net_http.*\nuse std.str\nfn main() with Net {\n    with net.allow_hosts([\"127.0.0.1\"]) {\n"
+    let net_tail = "        println(\"SHOULD_DENY\")\n    }\n}\n"
+    let p_dns = fs.path_join(dir, "dns_resolve.grace")
+    let _ = fs.write_text(p_dns, net_head + "        let _ = net_dns_resolve_v4(\"example.com\")\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_dns))
+    let p_look = fs.path_join(dir, "dns_lookup.grace")
+    let _ = fs.write_text(p_look, net_head + "        let _ = net_dns_lookup(\"example.com\")\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_look))
+    let p_type = fs.path_join(dir, "dns_type.grace")
+    let _ = fs.write_text(p_type, net_head + "        let _ = net_dns_lookup_type(\"example.com\", 16)\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_type))
+    let p_all = fs.path_join(dir, "dns_all.grace")
+    let _ = fs.write_text(p_all, net_head + "        let _ = net_dns_lookup_all(\"example.com\")\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_all))
+    let p_lit = fs.path_join(dir, "dns_literal.grace")
+    let _ = fs.write_text(p_lit, net_head + "        let _ = net_dns_resolve_v4(\"1.2.3.4\")\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_lit))
+    let p_udp = fs.path_join(dir, "udp_connect.grace")
+    let _ = fs.write_text(p_udp,
+        net_head +
+        "        let sock = UdpSocket.bind(\"127.0.0.1\", 0)\n" +
+        "        let _ = sock.connect(\"example.com\", 9)\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_udp))
+    let p_send = fs.path_join(dir, "udp_send.grace")
+    let _ = fs.write_text(p_send,
+        net_head +
+        "        let sock = UdpSocket.bind(\"127.0.0.1\", 0)\n" +
+        "        let _ = sock.send_to(Bytes.from_str(\"x\"), \"example.com\", 9)\n" + net_tail)
+    assert_capability_denied(run_grace2("run", p_send))
+    let p_http = fs.path_join(dir, "http_req.grace")
+    let _ = fs.write_text(p_http,
+        net_head +
+        "        let _ = grace_http_client_request(\"GET\", \"http://example.com/\", \"\", \"\", \"\")\n" +
+        net_tail)
+    assert_capability_denied(run_grace2("run", p_http))
+
+    let p_net = fs.path_join(dir, "net_allow.grace")
+    let _ = fs.write_text(p_net,
+        "use std.rt_net_http.*\nuse std.str\nfn main() with Net {\n" +
+        "    with net.allow_hosts([\"127.0.0.1\"]) {\n" +
+        "        let ip = net_dns_resolve_v4(\"127.0.0.1\")\n" +
+        "        assert ip >= 0\n" +
+        "        let looked = net_dns_lookup(\"127.0.0.1\")\n" +
+        "        assert looked.len() == 1\n" +
+        "        let all = net_dns_lookup_all(\"127.0.0.1\")\n" +
+        "        assert all.len() == 1\n" +
+        "        let resp = grace_http_client_request(\"GET\", \"http://127.0.0.1:1/\", \"\", \"\", \"\")\n" +
+        "        let _ = resp\n" +
+        "    }\n    println(\"NET_ALLOW_OK\")\n}\n")
+    let r_net = run_grace2("run", p_net)
+    assert r_net.exit_code == 0
+    assert str.contains(r_net.stdout, "NET_ALLOW_OK")
+    assert !str.contains(r_net.stderr, "capability_denied")
+}
+
+fn cap_tok(id: i64) -> i64 {
+    if id == 1 { return __mem.ptr_of("t1") }
+    if id == 2 { return __mem.ptr_of("t2") }
+    if id == 3 { return __mem.ptr_of("t3") }
+    if id == 4 { return __mem.ptr_of("t4") }
+    if id == 5 { return __mem.ptr_of("t5") }
+    if id == 6 { return __mem.ptr_of("t6") }
+    __mem.ptr_of("t7")
+}
+
+fn cap_xorshift(s: i64) -> i64 {
+    var x = s
+    x = x ^ ((x << 13) & 0x7FFFFFFFFFFFFFFF)
+    x = x ^ (x >> 7)
+    x = x ^ ((x << 17) & 0x7FFFFFFFFFFFFFFF)
+    if x == 0 { return 1 }
+    x
+}
+
+// Expected answer is the intersection rule on this thread's own token list.
+fn cap_hammer(seed: i64) -> i64 {
+    var s = seed
+    var frames = Vec[i64].new()
+    var i: i64 = 0
+    while i < 48 {
+        s = cap_xorshift(s)
+        let op = s % 3
+        if op == 0 || frames.len() == 0 {
+            let tok = (s % 7) + 1
+            grace_cap_env_push(cap_tok(tok))
+            frames.push(tok)
+        } else if op == 1 {
+            grace_cap_env_pop()
+            let _ = frames.pop()
+        } else {
+            s = cap_xorshift(s)
+            let tok = (s % 7) + 1
+            var expect: i64 = 1
+            var k: i64 = 0
+            while k < frames.len() {
+                if frames[k] != tok { expect = 0 }
+                k += 1
+            }
+            if grace_cap_env_check(cap_tok(tok)) != expect { return 1 }
+        }
+        i += 1
+    }
+    while frames.len() > 0 {
+        grace_cap_env_pop()
+        let _ = frames.pop()
+    }
+    0
+}
+
+fn cap_stack_once() -> i64 {
+    let phase = AtomicI64.new(0)
+    var sibling = thread.spawn(|| {
+        while phase.load() == 0 { thread.yield_now() }
+        grace_cap_proc_push(__mem.ptr_of("only-a"))
+        let denied = grace_cap_proc_check(__mem.ptr_of("other"))
+        let allowed = grace_cap_proc_check(__mem.ptr_of("only-a"))
+        phase.store(2)
+        while phase.load() != 3 { thread.yield_now() }
+        grace_cap_proc_pop()
+        if denied != 0 || allowed != 1 { return 1 }
+        0
+    })
+    var idle = thread.spawn(|| {
+        phase.store(1)
+        while phase.load() != 2 { thread.yield_now() }
+        let saw = grace_cap_proc_check(__mem.ptr_of("other"))
+        phase.store(3)
+        if saw != 1 { return 1 }
+        0
+    })
+    if !sibling.is_valid() || !idle.is_valid() { return 4 }
+    if sibling.join() != 0 || idle.join() != 0 { return 5 }
+
+    grace_cap_proc_push(__mem.ptr_of("only-parent"))
+    var child = thread.spawn(|| {
+        if grace_cap_proc_check(__mem.ptr_of("other")) != 0 { return 1 }
+        if grace_cap_proc_check(__mem.ptr_of("only-parent")) != 1 { return 2 }
+        grace_cap_proc_push(__mem.ptr_of("only-parent"))
+        grace_cap_proc_pop()
+        if grace_cap_proc_check(__mem.ptr_of("other")) != 0 { return 3 }
+        0
+    })
+    if !child.is_valid() { grace_cap_proc_pop(); return 6 }
+    let child_rc = child.join()
+    let parent_still = grace_cap_proc_check(__mem.ptr_of("other"))
+    grace_cap_proc_pop()
+    let parent_after = grace_cap_proc_check(__mem.ptr_of("other"))
+    if child_rc != 0 || parent_still != 0 || parent_after != 1 { return 7 }
+
+    // Fixed seed 12648430. Each case varies the push, pop, and check order on two threads.
+    var round: i64 = 0
+    var seed: i64 = 12648430
+    while round < 8 {
+        seed = cap_xorshift(seed)
+        let seed_a = seed
+        seed = cap_xorshift(seed)
+        let seed_b = seed
+        var ta = thread.spawn(|| { cap_hammer(seed_a) })
+        var tb = thread.spawn(|| { cap_hammer(seed_b) })
+        if !ta.is_valid() || !tb.is_valid() { return 8 }
+        if ta.join() != 0 || tb.join() != 0 { return 9 }
+        round += 1
+    }
+    0
+}
+
+test "wave4: capability stacks isolate siblings and inherit parent frames" {
+    let rc = cap_stack_once()
+    assert rc == 0
+    println("CAP_STACK_OK")
+    println("CAP_INHERIT_OK")
 }

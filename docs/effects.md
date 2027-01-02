@@ -177,7 +177,7 @@ fn read_plugin_config(dir: str) -> str with fs.Read {
 }
 ```
 
-Grace v0.5.0 also ships non-escalatable intersection allowlist handlers for environment variables (`with env.allow_keys(["PATH"])`), child processes (`with proc.allow_bins(["/bin/true"])`), and outbound sockets (`with net.allow_hosts(["127.0.0.1"])`)—any nested handler can only narrow permissions, and violations trap with `capability_denied`.
+Grace v0.5.0 also ships non-escalatable intersection allowlist handlers for environment variables (`with env.allow_keys(["PATH"])`), child processes (`with proc.allow_bins(["/bin/true"])`), and outbound sockets (`with net.allow_hosts(["127.0.0.1"])`)—any nested handler can only narrow permissions, and violations trap with `capability_denied`. The process check runs before path resolution on `exec_argv`, `exec_capture`, `exec_parallel`, and `Command.output` / `Command.spawn`. The network check runs before DNS lookup, address-literal parsing, UDP connect/send, TCP connect, and HTTP keep-alive reuse. Each thread has its own frames. `thread.spawn` copies the parent's active frames, and that copy is released when the thread returns, so one thread cannot pop or observe another thread's narrowing. With no frames on the current thread the check does not walk an allowlist.
 
 ## 6. One-Shot Continuations (`ctl`/`resume`), Structural Multi-Errors & `std.task`
 

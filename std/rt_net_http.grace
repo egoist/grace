@@ -854,9 +854,17 @@ fn dns_query_udp(host: str, qtype: i64, mut out_records: StrVec) -> i64 {
     dns_query_servers(query, txid, qtype, dns_parse_nameservers(os_net_resolvers()), mut out_records)
 }
 
+fn net_cap_require(host: str) {
+    if str.len(host) == 0 { return }
+    if grace_cap_net_check(host as i64) == 0 {
+        grace_trap("capability_denied" as i64, "network host blocked by net.allow_hosts" as i64)
+    }
+}
+
 /// Resolves `host` to a packed network-order IPv4 `u32` (returns `-1` on failure).
 /// Checks literals, localhost and the local hosts file before querying the configured DNS servers.
 pub fn net_dns_resolve_v4(host: str) -> i64 {
+    net_cap_require(host)
     if str.len(host) == 0 || str_ascii_ieq(host, "localhost") {
         return IPV4_LOOPBACK
     }
@@ -873,6 +881,7 @@ pub fn net_dns_resolve_v4(host: str) -> i64 {
 
 /// Resolves `host` to all IPv4 addresses as dotted-quad strings.
 pub fn net_dns_lookup(host: str) -> StrVec {
+    net_cap_require(host)
     var out = StrVec.new()
     if str.len(host) == 0 || str_ascii_ieq(host, "localhost") {
         out.push("127.0.0.1")
@@ -891,6 +900,7 @@ pub fn net_dns_lookup(host: str) -> StrVec {
 
 /// Performs an RFC 1035 DNS lookup for `host` with explicit `qtype` (`DNS_QTYPE_A=1`, `DNS_QTYPE_TXT=16`, `DNS_QTYPE_AAAA=28`).
 pub fn net_dns_lookup_type(host: str, qtype: i64) -> StrVec {
+    net_cap_require(host)
     if qtype == DNS_QTYPE_A {
         return net_dns_lookup(host)
     }
@@ -908,6 +918,7 @@ pub fn net_dns_lookup_type(host: str, qtype: i64) -> StrVec {
 
 /// Dual-stack DNS resolution returning both IPv4 and IPv6 addresses (hosts file + DNS A/AAAA).
 pub fn net_dns_lookup_all(host: str) -> StrVec {
+    net_cap_require(host)
     var out = StrVec.new()
     if str.len(host) == 0 { return out }
     let lit4 = net_parse_ipv4(host)
@@ -1240,6 +1251,7 @@ impl UdpSocket {
     /// Associates a default remote peer `host:port` with this UDP socket.
     pub fn connect(self, host: str, port: i64) -> bool {
         if self.fd < 0 || port <= 0 || port > 65535 { return false }
+        net_cap_require(host)
         let ip_net = net_dns_resolve_v4(host)
         if ip_net < 0 { return false }
         os_net_connect(self.fd, ip_net, port) == 0
@@ -1248,6 +1260,7 @@ impl UdpSocket {
     /// Sends a UDP datagram `buf` to `host:port`. Returns bytes sent, `-2` on `EAGAIN`, or `-1` on error.
     pub fn send_to(self, buf: Bytes, host: str, port: i64) -> i64 {
         if self.fd < 0 || port <= 0 || port > 65535 { return -1 }
+        net_cap_require(host)
         let ip_net = net_dns_resolve_v4(host)
         if ip_net < 0 { return -1 }
         os_net_send(self.fd, net_data(buf), buf.len(), ip_net, port)
@@ -3594,6 +3607,10 @@ pub fn grace_http_client_request(
         if port == 0 { return 0 }
     }
     let host_ptr = rt_strndup(raw_url + 7, host_end - 7)
+    if grace_cap_net_check(host_ptr) == 0 {
+        grace_free(host_ptr)
+        grace_trap("capability_denied" as i64, "network host blocked by net.allow_hosts" as i64)
+    }
     let ip_net = net_dns_resolve_v4(__mem.str_from_ptr(host_ptr))
     grace_free(host_ptr)
     if ip_net < 0 { return 0 }
