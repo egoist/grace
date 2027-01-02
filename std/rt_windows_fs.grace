@@ -305,7 +305,12 @@ pub fn grace_fs_abs_path(path: str) -> str {
         let h = open_target(sub)
         if h == 0 - ERROR_CANT_RESOLVE_FILENAME { return dup_str("") }
         let found = if h > 0 { final_path(h) } else { dup_str("") }
-        if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
+        if str.len(found) > 0 {
+            if end >= str.len(full) { return found }
+            // The root already includes its separator
+            let rest = if end <= root { end } else { end + 1 }
+            return grace_fs_path_join(found, str.slice(full, rest, str.len(full)))
+        }
         if end <= root { break }
         if is_link(sub) { return dup_str("") }
         end -= 1

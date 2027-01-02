@@ -58,6 +58,18 @@ test "abs_path resolves directory links, also for files that do not exist yet" {
     }
 }
 
+test "abs_path keeps the whole name of what is missing directly under the root" {
+    let dir = fs.abs_path(fs.make_temp_dir("grace_ident_"))
+    defer { let _ = fs.remove_all(dir) }
+    let root = if win() { str.slice(dir, 0, 3) } else { "/" }
+    let missing = root + "grace_ident_missing"
+    assert(!fs.exists(missing))
+    assert(str.eq(fs.abs_path(missing), missing))
+    let below = fs.path_join(fs.path_join(missing, "a"), "b.txt")
+    assert(str.eq(fs.abs_path(below), below))
+    if win() { assert(str.eq(fs.abs_path("\\\\?\\" + below), below)) }
+}
+
 fn make_link(target: str, at: str, directory: bool) -> bool with fs.Write {
     if !win() { return fs.symlink(target, at) }
     win_mklink(if directory { "/J" } else { "" }, at, target)
