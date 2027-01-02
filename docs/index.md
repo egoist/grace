@@ -62,6 +62,8 @@ grace run
 | Goal | Guide |
 | --- | --- |
 | Learn the syntax and type system | [Language tour](./tour.md) |
+| Write Grace with an AI coding agent | [AI coding guide](./guide-ai.md) |
+| Port code or habits from Rust or Zig | [Migrating from Rust and Zig](./from-rust-zig.md) |
 | Manage owned values, references, split borrows and arenas | [Ownership and borrowing](./ownership.md) |
 | Declare capabilities, handle errors and schedule deterministic tasks | [Effects and concurrency](./effects.md) |
 | Embed text files and use tagged literals | [Compile-time features](./comptime.md) |

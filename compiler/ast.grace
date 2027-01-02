@@ -507,15 +507,6 @@ pub static mut SYM_PROP_F64: i64 = 0
 pub static mut SYM_JSON: i64 = 0
 pub static mut SYM_QUERY_I64: i64 = 0
 pub static mut SYM_OK: i64 = 0
-pub static mut SYM_HELP_TEXT: i64 = 0
-pub static mut SYM_CLI_NAME: i64 = 0
-pub static mut SYM_CLI_VERSION: i64 = 0
-pub static mut SYM_CLI_DESCRIPTION: i64 = 0
-pub static mut SYM_CLI_VERSION_TEXT: i64 = 0
-pub static mut SYM_ERRORS: i64 = 0
-pub static mut SYM_ERROR: i64 = 0
-pub static mut SYM_POS: i64 = 0
-pub static mut SYM_SUBCOMMAND: i64 = 0
 pub static mut SYM_TAG: i64 = 0
 pub static mut SYM_ID: i64 = 0
 pub static mut SYM_CLASS: i64 = 0
@@ -1210,15 +1201,6 @@ pub fn sym_init() {
     SYM_JSON = sym_intern_str("json")
     SYM_QUERY_I64 = sym_intern_str("query_i64")
     SYM_OK = sym_intern_str("ok")
-    SYM_HELP_TEXT = sym_intern_str("help_text")
-    SYM_CLI_NAME = sym_intern_str("name")
-    SYM_CLI_VERSION = sym_intern_str("version")
-    SYM_CLI_DESCRIPTION = sym_intern_str("description")
-    SYM_CLI_VERSION_TEXT = sym_intern_str("version_text")
-    SYM_ERRORS = sym_intern_str("errors")
-    SYM_ERROR = sym_intern_str("error")
-    SYM_POS = sym_intern_str("pos")
-    SYM_SUBCOMMAND = sym_intern_str("subcommand")
     SYM_TAG = sym_intern_str("tag")
     SYM_ID = sym_intern_str("id")
     SYM_CLASS = sym_intern_str("class")
@@ -1352,7 +1334,6 @@ pub fn sym_init() {
     let _ = sym_add_flag("JsonDoc", SYMF_MOD_OWNED_RT)
     let _ = sym_add_flag("JsonBuilder", SYMF_MOD_OWNED_RT)
     let _ = sym_add_flag("Regex", SYMF_MOD_OWNED_RT)
-    let _ = sym_add_flag("Cli", SYMF_MOD_OWNED_RT)
     let _ = sym_add_flag("Rng", SYMF_MOD_OWNED_RT)
     let _ = sym_add_flag("AtomicI64", SYMF_MOD_OWNED_RT)
     let _ = sym_add_flag("EventLoop", SYMF_MOD_OWNED_RT)
@@ -1459,7 +1440,6 @@ pub fn sym_init() {
     let _ = sym_add_flag("parse_i64_or", SYMF_MTH_RET_INT)
     let _ = sym_add_flag("get_i64", SYMF_MTH_RET_INT)
     let _ = sym_add_flag("get_path_i64", SYMF_MTH_RET_INT)
-    let _ = sym_add_flag("pos_count", SYMF_MTH_RET_INT)
     let _ = sym_add_flag("child_count", SYMF_MTH_RET_INT)
     let _ = sym_add_flag("diff_count", SYMF_MTH_RET_INT)
     let _ = sym_add_flag("serve", SYMF_MTH_RET_INT)
@@ -1474,8 +1454,6 @@ pub fn sym_init() {
     let _ = sym_add_flag("has_key", SYMF_MTH_RET_BOOL)
     let _ = sym_add_flag("has", SYMF_MTH_RET_BOOL)
     let _ = sym_add_flag("ok", SYMF_MTH_RET_BOOL)
-    let _ = sym_add_flag("wants_help", SYMF_MTH_RET_BOOL)
-    let _ = sym_add_flag("wants_version", SYMF_MTH_RET_BOOL)
     let _ = sym_add_flag("get_bool", SYMF_MTH_RET_BOOL)
     let _ = sym_add_flag("at_bool", SYMF_MTH_RET_BOOL)
     let _ = sym_add_flag("has_prop", SYMF_MTH_RET_BOOL)
@@ -1504,8 +1482,6 @@ pub fn sym_init() {
     let _ = sym_add_flag("to_str_lossy", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("body", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("param", SYMF_MTH_RET_STR)
-    let _ = sym_add_flag("help_text", SYMF_MTH_RET_STR)
-    let _ = sym_add_flag("errors", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("get_ssr_data", SYMF_MTH_RET_STR)
 
     let _ = sym_add_flag("parse_f64", SYMF_MTH_RET_FLOAT)

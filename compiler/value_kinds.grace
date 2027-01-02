@@ -32,7 +32,6 @@ pub const LK_FLOAT: i64            = 23
 pub const LK_JSON_BUILDER: i64     = 24
 pub const LK_DICT: i64             = 25
 pub const LK_REGEX: i64            = 26
-pub const LK_CLI: i64              = 27
 pub const LK_HTTP_REQ: i64         = 28
 pub const LK_HTTP_RESP: i64        = 29
 pub const LK_HTTP_CLIENT_RESP: i64 = 30
@@ -201,7 +200,6 @@ pub fn lk_from_type_name(name: str) -> i64 {
     if str.eq(name, "JsonBuilder") { return LK_JSON_BUILDER }
     if str.eq(name, "Dict")        { return LK_DICT }
     if str.eq(name, "Regex")       { return LK_REGEX }
-    if str.eq(name, "Cli")         { return LK_CLI }
     if str.eq(name, "Request")     { return LK_HTTP_REQ }
     if str.eq(name, "Response")    { return LK_HTTP_RESP }
     if str.eq(name, "HttpResp")    { return LK_HTTP_CLIENT_RESP }
@@ -235,7 +233,6 @@ pub fn rt_static_ctor_kind(tname: str, mth: str) -> i64 {
     if str.eq(tname, "JsonBuilder") && (str.eq(mth, "new") || str.eq(mth, "with_capacity")) { return LK_JSON_BUILDER }
     if str.eq(tname, "Dict") && (str.eq(mth, "new") || str.eq(mth, "with_capacity")) { return LK_DICT }
     if str.eq(tname, "Regex") && str.eq(mth, "compile") { return LK_REGEX }
-    if str.eq(tname, "Cli") && str.eq(mth, "new") { return LK_CLI }
     if str.eq(tname, "Response") && (str.eq(mth, "new") || str.eq(mth, "bytes") || str.eq(mth, "html") || str.eq(mth, "json") || str.eq(mth, "text") || str.eq(mth, "empty") || str.eq(mth, "redirect")) { return LK_HTTP_RESP }
     if str.eq(tname, "Rng") && str.eq(mth, "seeded") { return LK_RNG }
     if str.eq(tname, "AtomicI64") && str.eq(mth, "new") { return LK_ATOMIC }
@@ -270,8 +267,7 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "sys_read_stdin_bytes") || str.eq(method, "sys_read_stdin_all") ||
         str.eq(method, "sys_home_dir") || str.eq(method, "time_format_iso8601") ||
         str.eq(method, "time_format_http_date") || str.eq(method, "http_url_encode") ||
-        str.eq(method, "http_url_decode") || str.eq(method, "cli_ansi_wrap") ||
-        str.eq(method, "cli_ansi_strip") || str.eq(method, "cli_prompt") ||
+        str.eq(method, "http_url_decode") ||
         str.eq(method, "regex_find") || str.eq(method, "regex_replace_all") ||
         str.eq(method, "crypto_sha256_str") || str.eq(method, "crypto_sha256_bytes") ||
         str.eq(method, "crypto_sha384_bytes") || str.eq(method, "crypto_sha512_bytes") ||
@@ -336,8 +332,7 @@ pub fn rt_return_kind(method: str) -> i64 {
         str.eq(method, "fs_append_text") || str.eq(method, "fs_glob_match") ||
         str.eq(method, "sys_has_env") || str.eq(method, "sys_stdin_eof") ||
         str.eq(method, "sys_set_env") || str.eq(method, "sys_unset_env") || str.eq(method, "sys_chdir") ||
-        str.eq(method, "cli_term_is_tty") || str.eq(method, "cli_term_color_enabled") ||
-        str.eq(method, "cli_confirm") || str.eq(method, "regex_is_match") ||
+        str.eq(method, "regex_is_match") ||
         str.eq(method, "hint_likely") || str.eq(method, "hint_unlikely") ||
         str.eq(method, "bits_ult") || str.eq(method, "bits_ule") ||
         str.eq(method, "bits_ugt") || str.eq(method, "bits_uge") ||

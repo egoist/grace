@@ -1,5 +1,5 @@
 // tests/std_web_cli_pure_tests.grace — Exhaustive Tests & Differential Verification
-// for 100% Pure-Grace `std.web_pure` and `std.cli_pure`.
+// for 100% Pure-Grace `std.web_pure` and `std.cli`.
 
 use std.str
 use std.sys
@@ -9,8 +9,7 @@ use std.web_pure
 use std.web_pure.{PureHtml, PureUiNode}
 use std.cli
 use std.cli.{Cli}
-use std.cli_pure
-use std.cli_pure.{PureCli}
+use std.term
 
 // ===========================================================================
 // 1. `PureHtml` Builder Tests + Differential Verification vs Legacy `Html`
@@ -398,7 +397,7 @@ test "web_pure: document, island_tag, and islands_runtime_js exact parity" {
 }
 
 // ===========================================================================
-// 4. `PureCli` Argument Parser Tests + Differential Verification vs Legacy `Cli`
+// 4. `Cli` argument parser tests
 // ===========================================================================
 
 fn cli_name_after_drop() -> str {
@@ -426,144 +425,95 @@ fn cli_empty_vtext_after_drop() -> str {
     cmd.version_text()
 }
 
-fn pure_name_after_drop() -> str {
-    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
-    pure.name()
-}
-
-fn pure_version_after_drop() -> str {
-    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
-    pure.version()
-}
-
-fn pure_desc_after_drop() -> str {
-    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
-    pure.description()
-}
-
-fn pure_vtext_after_drop() -> str {
-    let pure = PureCli.new("grâce-cli", "2.0.0-β", "  Fast UTF-8 🚀 search  ")
-    pure.version_text()
-}
-
-fn pure_empty_vtext_after_drop() -> str {
-    let pure = PureCli.new("", "", "")
-    pure.version_text()
-}
-
-test "Cli and PureCli expose constructor metadata and the help header" {
+test "Cli exposes constructor metadata and the help header" {
     var cmd = Cli.new("gg", "0.1.0", "Recursive regex file search")
-    var pure = PureCli.new("gg", "0.1.0", "Recursive regex file search")
     assert str.eq(cmd.name(), "gg")
     assert str.eq(cmd.version(), "0.1.0")
     assert str.eq(cmd.description(), "Recursive regex file search")
     assert str.eq(cmd.version_text(), "gg 0.1.0")
     var args = StrVec.new()
     args.push("--version")
-    assert cmd.parse_args(args) && pure.parse_args(args)
-    assert str.eq(pure.name(), cmd.name())
-    assert str.eq(pure.version(), cmd.version())
-    assert str.eq(pure.description(), cmd.description())
-    assert str.eq(pure.version_text(), cmd.version_text())
+    assert cmd.parse_args(args)
     assert str.starts_with(cmd.help_text(), cmd.version_text() + "\n")
-    assert str.starts_with(pure.help_text(), pure.version_text() + "\n")
     let empty = Cli.new("tool", "dev", "")
     assert str.eq(empty.description(), "")
     assert str.eq(empty.version_text(), "tool dev")
 }
 
-test "Cli and PureCli handle empty name and version combinations cleanly" {
+test "Cli handles empty name and version combinations cleanly" {
     // Non-empty name, empty version
     let c_name = Cli.new("app", "", "")
-    let p_name = PureCli.new("app", "", "")
-    assert str.eq(c_name.name(), "app") && str.eq(p_name.name(), "app")
-    assert str.eq(c_name.version(), "") && str.eq(p_name.version(), "")
-    assert str.eq(c_name.description(), "") && str.eq(p_name.description(), "")
+    assert str.eq(c_name.name(), "app")
+    assert str.eq(c_name.version(), "")
+    assert str.eq(c_name.description(), "")
     assert str.eq(c_name.version_text(), "app")
-    assert str.eq(p_name.version_text(), "app")
-    assert str.eq(c_name.help_text(), p_name.help_text())
     assert str.starts_with(c_name.help_text(), "app\n\nUSAGE:\n  app [OPTIONS]")
     assert str.starts_with(c_name.help_text(), c_name.version_text() + "\n")
-    assert str.starts_with(p_name.help_text(), p_name.version_text() + "\n")
 
     // Empty name, non-empty version
     let c_ver = Cli.new("", "1.0.0", "")
-    let p_ver = PureCli.new("", "1.0.0", "")
-    assert str.eq(c_ver.name(), "") && str.eq(p_ver.name(), "")
-    assert str.eq(c_ver.version(), "1.0.0") && str.eq(p_ver.version(), "1.0.0")
-    assert str.eq(c_ver.description(), "") && str.eq(p_ver.description(), "")
+    assert str.eq(c_ver.name(), "")
+    assert str.eq(c_ver.version(), "1.0.0")
+    assert str.eq(c_ver.description(), "")
     assert str.eq(c_ver.version_text(), "1.0.0")
-    assert str.eq(p_ver.version_text(), "1.0.0")
-    assert str.eq(c_ver.help_text(), p_ver.help_text())
     assert str.starts_with(c_ver.help_text(), "1.0.0\n\nUSAGE:\n")
     assert str.starts_with(c_ver.help_text(), c_ver.version_text() + "\n")
-    assert str.starts_with(p_ver.help_text(), p_ver.version_text() + "\n")
 
     // Both name and version empty (owned empty string, no stray space)
     let c_empty = Cli.new("", "", "")
-    let p_empty = PureCli.new("", "", "")
-    assert str.eq(c_empty.name(), "") && str.eq(p_empty.name(), "")
-    assert str.eq(c_empty.version(), "") && str.eq(p_empty.version(), "")
-    assert str.eq(c_empty.description(), "") && str.eq(p_empty.description(), "")
+    assert str.eq(c_empty.name(), "")
+    assert str.eq(c_empty.version(), "")
+    assert str.eq(c_empty.description(), "")
     assert str.eq(c_empty.version_text(), "")
-    assert str.eq(p_empty.version_text(), "")
     assert !c_empty.version_text().contains(" ")
-    assert !p_empty.version_text().contains(" ")
-    assert str.eq(c_empty.help_text(), p_empty.help_text())
     assert str.starts_with(c_empty.help_text(), "\n\nUSAGE:\n")
     assert str.starts_with(c_empty.help_text(), c_empty.version_text() + "\n")
-    assert str.starts_with(p_empty.help_text(), p_empty.version_text() + "\n")
 
     // Empty name and version with non-empty description
     let c_desc = Cli.new("", "", "Only description")
-    let p_desc = PureCli.new("", "", "Only description")
-    assert str.eq(c_desc.version_text(), "") && str.eq(p_desc.version_text(), "")
+    assert str.eq(c_desc.version_text(), "")
     assert str.eq(c_desc.description(), "Only description")
-    assert str.eq(c_desc.help_text(), p_desc.help_text())
     assert str.starts_with(c_desc.help_text(), "\nOnly description\n\nUSAGE:\n")
     assert str.starts_with(c_desc.help_text(), c_desc.version_text() + "\n")
 }
 
-test "Cli and PureCli metadata: UTF-8, whitespace, chained string methods, and survival after drop" {
+test "Cli metadata: UTF-8, whitespace, chained string methods, and survival after drop" {
     let raw_name = "  grâce tool  "
     let raw_ver = " 1.2.3-β 🚀 "
     let raw_desc = "Line 1 — café\n\tLine 2  "
     let exp_vtext = "  grâce tool    1.2.3-β 🚀 "
 
     var cmd = Cli.new(raw_name, raw_ver, raw_desc)
-    var pure = PureCli.new(raw_name, raw_ver, raw_desc)
-    assert str.eq(cmd.name(), raw_name) && str.eq(pure.name(), raw_name)
-    assert str.eq(cmd.version(), raw_ver) && str.eq(pure.version(), raw_ver)
-    assert str.eq(cmd.description(), raw_desc) && str.eq(pure.description(), raw_desc)
-    assert str.eq(cmd.version_text(), exp_vtext) && str.eq(pure.version_text(), exp_vtext)
-    assert str.eq(cmd.help_text(), pure.help_text())
+    assert str.eq(cmd.name(), raw_name)
+    assert str.eq(cmd.version(), raw_ver)
+    assert str.eq(cmd.description(), raw_desc)
+    assert str.eq(cmd.version_text(), exp_vtext)
     assert str.starts_with(cmd.help_text(), exp_vtext + "\n" + raw_desc + "\n")
 
     // Whitespace-only name and version are non-empty, so the separator space is included
     let c_ws = Cli.new(" ", " ", " ")
-    let p_ws = PureCli.new(" ", " ", " ")
-    assert str.eq(c_ws.name(), " ") && str.eq(p_ws.name(), " ")
-    assert str.eq(c_ws.version(), " ") && str.eq(p_ws.version(), " ")
-    assert str.eq(c_ws.description(), " ") && str.eq(p_ws.description(), " ")
-    assert str.eq(c_ws.version_text(), "   ") && str.eq(p_ws.version_text(), "   ")
+    assert str.eq(c_ws.name(), " ")
+    assert str.eq(c_ws.version(), " ")
+    assert str.eq(c_ws.description(), " ")
+    assert str.eq(c_ws.version_text(), "   ")
 
     // Chained string methods directly on returned owned metadata
-    assert cmd.name().contains("grâce") && pure.name().contains("grâce")
-    assert str.eq(cmd.name().trim(), "grâce tool") && str.eq(pure.name().trim(), "grâce tool")
-    assert cmd.version().contains("β 🚀") && pure.version().contains("β 🚀")
-    assert cmd.description().contains("café") && pure.description().contains("café")
-    assert cmd.description().lines().len() == 2 && pure.description().lines().len() == 2
-    assert cmd.version_text().contains("grâce tool") && pure.version_text().contains("grâce tool")
-    assert cmd.version_text().contains("1.2.3-β") && pure.version_text().contains("1.2.3-β")
+    assert cmd.name().contains("grâce")
+    assert str.eq(cmd.name().trim(), "grâce tool")
+    assert cmd.version().contains("β 🚀")
+    assert cmd.description().contains("café")
+    assert cmd.description().lines().len() == 2
+    assert cmd.version_text().contains("grâce tool")
+    assert cmd.version_text().contains("1.2.3-β")
 
     // Repeated chained metadata calls + reparses exercise owned-str cleanup and slab stability
     var i: i64 = 0
     while i < 100 {
         var args = StrVec.new()
         args.push("item-" + str.from_i64(i))
-        assert cmd.parse_args(args) && pure.parse_args(args)
-        assert cmd.version_text().contains("🚀") && pure.version_text().contains("🚀")
-        assert str.eq(cmd.name(), raw_name) && str.eq(pure.version(), raw_ver)
+        assert cmd.parse_args(args)
+        assert cmd.version_text().contains("🚀")
+        assert str.eq(cmd.name(), raw_name)
         i += 1
     }
 
@@ -573,33 +523,21 @@ test "Cli and PureCli metadata: UTF-8, whitespace, chained string methods, and s
     let cd = cli_desc_after_drop()
     let ct = cli_vtext_after_drop()
     let ce = cli_empty_vtext_after_drop()
-    let pn = pure_name_after_drop()
-    let pv = pure_version_after_drop()
-    let pd = pure_desc_after_drop()
-    let pt = pure_vtext_after_drop()
-    let pe = pure_empty_vtext_after_drop()
-    assert str.eq(cn, "grâce-cli") && str.eq(pn, cn)
-    assert str.eq(cv, "2.0.0-β") && str.eq(pv, cv)
-    assert str.eq(cd, "  Fast UTF-8 🚀 search  ") && str.eq(pd, cd)
-    assert str.eq(ct, "grâce-cli 2.0.0-β") && str.eq(pt, ct)
-    assert str.eq(ce, "") && str.eq(pe, "")
-    assert ct.contains("2.0.0-β") && pt.contains("2.0.0-β")
+    assert str.eq(cn, "grâce-cli")
+    assert str.eq(cv, "2.0.0-β")
+    assert str.eq(cd, "  Fast UTF-8 🚀 search  ")
+    assert str.eq(ct, "grâce-cli 2.0.0-β")
+    assert str.eq(ce, "")
+    assert ct.contains("2.0.0-β")
 }
 
-test "PureCli: flags, options, clusters, --, positionals, subcommand, help_text parity" {
-    var cmd = PureCli.new("demo", "0.2.2", "Demo CLI utility")
+test "Cli: flags, options, clusters, --, positionals, subcommand, help_text" {
+    var cmd = Cli.new("demo", "0.2.2", "Demo CLI utility")
     cmd.flag("verbose", "v", "Enable verbose logs")
     cmd.flag("json", "j", "Output JSON")
     cmd.flag("dry-run", "", "Simulate without writing")
     cmd.opt("port", "p", "3000", "Listen port")
     cmd.opt("host", "H", "127.0.0.1", "Bind address")
-
-    var leg = Cli.new("demo", "0.2.2", "Demo CLI utility")
-    leg.flag("verbose", "v", "Enable verbose logs")
-    leg.flag("json", "j", "Output JSON")
-    leg.flag("dry-run", "", "Simulate without writing")
-    leg.opt("port", "p", "3000", "Listen port")
-    leg.opt("host", "H", "127.0.0.1", "Bind address")
 
     var args = StrVec.new()
     args.push("serve")
@@ -611,21 +549,15 @@ test "PureCli: flags, options, clusters, --, positionals, subcommand, help_text 
     args.push("--literal-file")
 
     assert cmd.parse_args(args)
-    assert leg.parse_args(args)
 
     assert str.eq(cmd.subcommand(), "serve")
-    assert str.eq(cmd.subcommand(), leg.subcommand())
-    assert cmd.has("verbose") && leg.has("verbose")
-    assert cmd.has("json") && leg.has("json")
-    assert !cmd.has("dry-run") && !leg.has("dry-run")
+    assert cmd.has("verbose")
+    assert cmd.has("json")
+    assert !cmd.has("dry-run")
     assert str.eq(cmd.get("port"), "9090")
-    assert str.eq(cmd.get("port"), leg.get("port"))
     assert cmd.get_i64("port", 0) == 9090
-    assert cmd.get_i64("port", 0) == leg.get_i64("port", 0)
     assert str.eq(cmd.get("host"), "0.0.0.0")
-    assert str.eq(cmd.get("host"), leg.get("host"))
     assert cmd.pos_count() == 2
-    assert cmd.pos_count() == leg.pos_count()
     assert str.eq(cmd.pos(0), "serve")
     assert str.eq(cmd.pos(1), "--literal-file")
     assert str.eq(cmd.pos(2), "")
@@ -633,17 +565,14 @@ test "PureCli: flags, options, clusters, --, positionals, subcommand, help_text 
     assert !cmd.wants_help()
     assert !cmd.wants_version()
 
-    // Exact byte-for-byte help_text parity with legacy C Cli!
-    let ht_p = cmd.help_text()
-    let ht_l = leg.help_text()
-    assert str.eq(ht_p, ht_l)
-    assert str.contains(ht_p, "--port <VAL>")
-    assert str.contains(ht_p, "[default: 3000]")
-    assert str.contains(ht_p, "      --dry-run    Simulate without writing")
+    let help = cmd.help_text()
+    assert str.contains(help, "--port <VAL>")
+    assert str.contains(help, "[default: 3000]")
+    assert str.contains(help, "      --dry-run    Simulate without writing")
 }
 
-test "PureCli: repeatable options (get_list), get_f64, short attached values, help/version, re-parse" {
-    var cmd = PureCli.new("builder", "1.0.0", "Pure Grace build tool")
+test "Cli: repeatable options (get_list), get_f64, short attached values, help/version, re-parse" {
+    var cmd = Cli.new("builder", "1.0.0", "Pure Grace build tool")
     cmd.flag("verbose", "v", "Verbose")
     cmd.opt("tag", "t", "", "Repeatable tag")
     cmd.opt("scale", "s", "1.5", "Scale factor")
@@ -713,13 +642,10 @@ test "PureCli: repeatable options (get_list), get_f64, short attached values, he
     assert cmd.parse()
 }
 
-test "Cli and PureCli collect strict diagnostics in order and reset on reparse" {
+test "Cli collects strict diagnostics in order and resets on reparse" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.flag("verbose", "v", "")
-    pure.flag("verbose", "v", "")
     cmd.opt("port", "p", "", "")
-    pure.opt("port", "p", "", "")
     var bad = StrVec.new()
     bad.push("--unknown")
     bad.push("--other=val")
@@ -729,15 +655,11 @@ test "Cli and PureCli collect strict diagnostics in order and reset on reparse" 
     bad.push("--verbose=1")
     bad.push("-vp")
     assert cmd.parse_args(bad)
-    assert pure.parse_args(bad)
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert str.eq(cmd.errors(), "")
     cmd.strict(true)
-    pure.strict(true)
     assert !cmd.parse_args(bad)
-    assert !pure.parse_args(bad)
     let expected = "unknown option: --unknown\nunknown option: --other\nmissing option name before '='\nunknown option: -x\nunknown option: -x\nflag takes no value: --verbose\nmissing value for -p"
     assert str.eq(cmd.errors(), expected)
-    assert str.eq(pure.errors(), expected)
 
     var good = StrVec.new()
     good.push("-vhV")
@@ -746,88 +668,66 @@ test "Cli and PureCli collect strict diagnostics in order and reset on reparse" 
     good.push("--")
     good.push("-x")
     assert cmd.parse_args(good)
-    assert pure.parse_args(good)
     assert cmd.wants_help() && cmd.wants_version() && cmd.has("verbose")
-    assert pure.wants_help() && pure.wants_version() && pure.has("verbose")
-    assert str.eq(cmd.get("port"), "-42") && str.eq(pure.get("port"), "-42")
-    assert str.eq(cmd.pos(0), "-x") && str.eq(pure.pos(0), "-x")
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert str.eq(cmd.get("port"), "-42")
+    assert str.eq(cmd.pos(0), "-x")
+    assert str.eq(cmd.errors(), "")
 
     var missing = StrVec.new()
     missing.push("--port")
     assert !cmd.parse_args(missing)
-    assert !pure.parse_args(missing)
     assert str.eq(cmd.errors(), "missing value for --port")
-    assert str.eq(pure.errors(), cmd.errors())
     var short = StrVec.new()
     short.push("-p")
     assert !cmd.parse_args(short)
-    assert !pure.parse_args(short)
     assert str.eq(cmd.errors(), "missing value for -p")
-    assert str.eq(pure.errors(), cmd.errors())
     cmd.strict(false)
-    pure.strict(false)
-    assert cmd.parse_args(bad) && pure.parse_args(bad)
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert cmd.parse_args(bad)
+    assert str.eq(cmd.errors(), "")
 }
 
-test "Cli and PureCli expose individual diagnostics in argument order" {
+test "Cli exposes individual diagnostics in argument order" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.strict(true)
-    pure.strict(true)
-    assert cmd.error_count() == 0 && pure.error_count() == 0
-    assert str.eq(cmd.error(0), "") && str.eq(pure.error(0), "")
+    assert cmd.error_count() == 0
+    assert str.eq(cmd.error(0), "")
 
     var args = StrVec.new()
     args.push("--bad")
     args.push("-xy")
-    assert !cmd.parse_args(args) && !pure.parse_args(args)
-    assert cmd.error_count() == 3 && pure.error_count() == 3
-    assert str.eq(cmd.error(-1), "") && str.eq(pure.error(-1), "")
-    assert str.eq(cmd.error(3), "") && str.eq(pure.error(3), "")
+    assert !cmd.parse_args(args)
+    assert cmd.error_count() == 3
+    assert str.eq(cmd.error(-1), "")
+    assert str.eq(cmd.error(3), "")
     assert str.eq(cmd.error(2), "unknown option: -y")
     assert str.eq(cmd.error(0), "unknown option: --bad")
     assert str.eq(cmd.error(1), "unknown option: -x")
-    for i in 0..cmd.error_count() {
-        assert str.eq(cmd.error(i), pure.error(i))
-    }
 
     let first = cmd.error(0)
-    let other = pure.error(0)
     var good = StrVec.new()
     good.push("file")
-    assert cmd.parse_args(good) && pure.parse_args(good)
-    assert cmd.error_count() == 0 && pure.error_count() == 0
-    assert str.eq(cmd.error(0), "") && str.eq(pure.error(0), "")
-    assert str.eq(first, "unknown option: --bad") && str.eq(first, other)
+    assert cmd.parse_args(good)
+    assert cmd.error_count() == 0
+    assert str.eq(cmd.error(0), "")
+    assert str.eq(first, "unknown option: --bad")
 }
 
 test "strict short clusters prefer registered flags over help and version" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.strict(true)
-    pure.strict(true)
     cmd.flag("hidden", "h", "")
-    pure.flag("hidden", "h", "")
     cmd.flag("verify", "V", "")
-    pure.flag("verify", "V", "")
     var args = StrVec.new()
     args.push("-hV")
-    assert cmd.parse_args(args) && pure.parse_args(args)
+    assert cmd.parse_args(args)
     assert cmd.has("hidden") && cmd.has("verify")
-    assert pure.has("hidden") && pure.has("verify")
     assert !cmd.wants_help() && !cmd.wants_version()
-    assert !pure.wants_help() && !pure.wants_version()
 }
 
 test "strict edge cases: --=, ---, --verbose=, --help=1, --version=, and strict --help/--version" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.flag("verbose", "v", "")
-    pure.flag("verbose", "v", "")
     cmd.strict(true)
-    pure.strict(true)
 
     var bad = StrVec.new()
     bad.push("--=")
@@ -836,135 +736,109 @@ test "strict edge cases: --=, ---, --verbose=, --help=1, --version=, and strict 
     bad.push("--help=1")
     bad.push("--version=")
     assert !cmd.parse_args(bad)
-    assert !pure.parse_args(bad)
     let expected = "missing option name before '='\nunknown option: ---\nflag takes no value: --verbose\nflag takes no value: --help\nflag takes no value: --version"
     assert str.eq(cmd.errors(), expected)
-    assert str.eq(pure.errors(), expected)
     assert !cmd.wants_help() && !cmd.wants_version()
-    assert !pure.wants_help() && !pure.wants_version()
 
     // Unregistered --help and --version still work in strict mode
     var hv = StrVec.new()
     hv.push("--help")
     hv.push("--version")
     assert cmd.parse_args(hv)
-    assert pure.parse_args(hv)
     assert cmd.wants_help() && cmd.wants_version()
-    assert pure.wants_help() && pure.wants_version()
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert str.eq(cmd.errors(), "")
 }
 
 test "strict UTF-8 short flags emit one valid UTF-8 error per codepoint" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.flag("verbose", "v", "")
-    pure.flag("verbose", "v", "")
     cmd.strict(true)
-    pure.strict(true)
 
     // 2-byte UTF-8 alone
     var a1 = StrVec.new()
     a1.push("-é")
     assert !cmd.parse_args(a1)
-    assert !pure.parse_args(a1)
     assert str.eq(cmd.errors(), "unknown option: -é")
-    assert str.eq(pure.errors(), "unknown option: -é")
 
     // ASCII flag clustered with 2-byte UTF-8
     var a2 = StrVec.new()
     a2.push("-vé")
     assert !cmd.parse_args(a2)
-    assert !pure.parse_args(a2)
-    assert cmd.has("verbose") && pure.has("verbose")
+    assert cmd.has("verbose")
     assert str.eq(cmd.errors(), "unknown option: -é")
-    assert str.eq(pure.errors(), "unknown option: -é")
 
     // 4-byte UTF-8 emoji + mixed multi-codepoint cluster
     var a3 = StrVec.new()
     a3.push("-🚀")
     a3.push("-é🚀x")
     assert !cmd.parse_args(a3)
-    assert !pure.parse_args(a3)
     let exp3 = "unknown option: -🚀\nunknown option: -é\nunknown option: -🚀\nunknown option: -x"
     assert str.eq(cmd.errors(), exp3)
-    assert str.eq(pure.errors(), exp3)
 
     // Lenient mode skips multi-byte short flags without error
     cmd.strict(false)
-    pure.strict(false)
-    assert cmd.parse_args(a2) && pure.parse_args(a2)
-    assert cmd.has("verbose") && pure.has("verbose")
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert cmd.parse_args(a2)
+    assert cmd.has("verbose")
+    assert str.eq(cmd.errors(), "")
 }
 
 test "strict custom help/version options work consistently across short and long forms" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.opt("help", "h", "", "Help topic")
-    pure.opt("help", "h", "", "Help topic")
     cmd.opt("version", "V", "", "Version format")
-    pure.opt("version", "V", "", "Version format")
     cmd.strict(true)
-    pure.strict(true)
 
     var a_long = StrVec.new()
     a_long.push("--help")
     a_long.push("topics")
     a_long.push("--version=json")
-    assert cmd.parse_args(a_long) && pure.parse_args(a_long)
-    assert cmd.has("help") && pure.has("help")
-    assert str.eq(cmd.get("help"), "topics") && str.eq(pure.get("help"), "topics")
-    assert cmd.has("version") && pure.has("version")
-    assert str.eq(cmd.get("version"), "json") && str.eq(pure.get("version"), "json")
-    assert !cmd.wants_help() && !pure.wants_help()
-    assert !cmd.wants_version() && !pure.wants_version()
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert cmd.parse_args(a_long)
+    assert cmd.has("help")
+    assert str.eq(cmd.get("help"), "topics")
+    assert cmd.has("version")
+    assert str.eq(cmd.get("version"), "json")
+    assert !cmd.wants_help()
+    assert !cmd.wants_version()
+    assert str.eq(cmd.errors(), "")
 
     var a_short = StrVec.new()
     a_short.push("-h")
     a_short.push("topics")
     a_short.push("-V")
     a_short.push("short")
-    assert cmd.parse_args(a_short) && pure.parse_args(a_short)
-    assert cmd.has("help") && pure.has("help")
-    assert str.eq(cmd.get("help"), "topics") && str.eq(pure.get("help"), "topics")
-    assert cmd.has("version") && pure.has("version")
-    assert str.eq(cmd.get("version"), "short") && str.eq(pure.get("version"), "short")
-    assert !cmd.wants_help() && !pure.wants_help()
-    assert !cmd.wants_version() && !pure.wants_version()
+    assert cmd.parse_args(a_short)
+    assert cmd.has("help")
+    assert str.eq(cmd.get("help"), "topics")
+    assert cmd.has("version")
+    assert str.eq(cmd.get("version"), "short")
+    assert !cmd.wants_help()
+    assert !cmd.wants_version()
 
     var a_eq = StrVec.new()
     a_eq.push("--help=commands")
-    assert cmd.parse_args(a_eq) && pure.parse_args(a_eq)
-    assert str.eq(cmd.get("help"), "commands") && str.eq(pure.get("help"), "commands")
-    assert !cmd.wants_help() && !pure.wants_help()
+    assert cmd.parse_args(a_eq)
+    assert str.eq(cmd.get("help"), "commands")
+    assert !cmd.wants_help()
 
     var a_miss = StrVec.new()
     a_miss.push("--help")
-    assert !cmd.parse_args(a_miss) && !pure.parse_args(a_miss)
+    assert !cmd.parse_args(a_miss)
     assert str.eq(cmd.errors(), "missing value for --help")
-    assert str.eq(pure.errors(), "missing value for --help")
 }
 
 test "strict errors().contains(), errors().lines(), and repeated strict-error parse loops" {
     var cmd = Cli.new("demo", "1", "")
-    var pure = PureCli.new("demo", "1", "")
     cmd.flag("verbose", "v", "")
-    pure.flag("verbose", "v", "")
     cmd.opt("port", "p", "3000", "")
-    pure.opt("port", "p", "3000", "")
     cmd.strict(true)
-    pure.strict(true)
 
     // Valid parse: empty errors(), contains() false, lines() empty
     var ok = StrVec.new()
     ok.push("-v")
     ok.push("--port=8080")
-    assert cmd.parse_args(ok) && pure.parse_args(ok)
+    assert cmd.parse_args(ok)
     assert !cmd.errors().contains("unknown")
-    assert !pure.errors().contains("unknown")
     assert cmd.errors().lines().len() == 0
-    assert pure.errors().lines().len() == 0
 
     // Repeated strict-error parse loop exercising all error paths + method chaining on errors()
     var iter: i64 = 0
@@ -975,34 +849,29 @@ test "strict errors().contains(), errors().lines(), and repeated strict-error pa
         bad.push("-é")
         bad.push("--port")
         assert !cmd.parse_args(bad)
-        assert !pure.parse_args(bad)
         assert cmd.errors().contains("unknown option: --bad-" + str.from_i64(iter))
-        assert pure.errors().contains("unknown option: --bad-" + str.from_i64(iter))
         assert cmd.errors().contains("flag takes no value: --verbose")
         assert cmd.errors().contains("unknown option: -é")
         assert cmd.errors().contains("missing value for --port")
         let cl = cmd.errors().lines()
-        let pl = pure.errors().lines()
-        assert cl.len() == 4 && pl.len() == 4
+        assert cl.len() == 4
         assert str.eq(cl.get(0), "unknown option: --bad-" + str.from_i64(iter))
         assert str.eq(cl.get(1), "flag takes no value: --verbose")
         assert str.eq(cl.get(2), "unknown option: -é")
         assert str.eq(cl.get(3), "missing value for --port")
-        assert str.eq(pl.get(0), cl.get(0))
-        assert str.eq(pl.get(3), cl.get(3))
         iter += 1
     }
 
     // Final valid parse clears all accumulated error state
-    assert cmd.parse_args(ok) && pure.parse_args(ok)
-    assert str.eq(cmd.errors(), "") && str.eq(pure.errors(), "")
+    assert cmd.parse_args(ok)
+    assert str.eq(cmd.errors(), "")
 }
 
 // ===========================================================================
-// 5. `std.cli_pure` ANSI Styling, 24-bit RGB, strip_ansi & Terminal Env Helpers
+// 5. `std.cli` ANSI Styling, strip_ansi & Terminal Env Helpers
 // ===========================================================================
 
-test "cli_pure: ANSI styling, 24-bit rgb truecolor, NO_COLOR/FORCE_COLOR/TERM/COLUMNS, strip_ansi" {
+test "cli: ANSI styling, NO_COLOR/FORCE_COLOR/TERM/COLUMNS, strip_ansi" {
     // Save existing env state
     let had_nc = sys.has_env("NO_COLOR")
     let old_nc = sys.env("NO_COLOR")
@@ -1013,69 +882,61 @@ test "cli_pure: ANSI styling, 24-bit rgb truecolor, NO_COLOR/FORCE_COLOR/TERM/CO
     let had_cols = sys.has_env("COLUMNS")
     let old_cols = sys.env("COLUMNS")
 
-    // 1. FORCE_COLOR=1 enables ANSI SGR & 24-bit RGB
+    // 1. FORCE_COLOR=1 enables ANSI SGR styling
     let _ = sys.unset_env("NO_COLOR")
     assert sys.set_env("FORCE_COLOR", "1")
-    assert cli_pure.color_enabled()
+    assert cli.color_enabled()
 
-    let r = cli_pure.red("boom")
+    let r = cli.red("boom")
     assert str.eq(r, "\x1b[31mboom\x1b[0m")
-    assert str.eq(r, cli.red("boom"))
-    assert str.eq(cli_pure.bold("hi"), "\x1b[1mhi\x1b[0m")
-    assert str.eq(cli_pure.dim("lo"), "\x1b[2mlo\x1b[0m")
-    assert str.eq(cli_pure.green("ok"), "\x1b[32mok\x1b[0m")
-    assert str.eq(cli_pure.yellow("warn"), "\x1b[33mwarn\x1b[0m")
-    assert str.eq(cli_pure.blue("info"), "\x1b[34minfo\x1b[0m")
-    assert str.eq(cli_pure.magenta("m"), "\x1b[35mm\x1b[0m")
-    assert str.eq(cli_pure.cyan("c"), "\x1b[36mc\x1b[0m")
-    assert str.eq(cli_pure.gray("g"), "\x1b[90mg\x1b[0m")
-    assert str.eq(cli_pure.style("1;4;32", "combo"), "\x1b[1;4;32mcombo\x1b[0m")
-    assert str.eq(cli_pure.style("", "plain"), "plain")
+    assert str.eq(cli.strip_ansi(r), "boom")
+    assert str.eq(cli.bold("hi"), "\x1b[1mhi\x1b[0m")
+    assert str.eq(cli.dim("lo"), "\x1b[2mlo\x1b[0m")
+    assert str.eq(cli.green("ok"), "\x1b[32mok\x1b[0m")
+    assert str.eq(cli.yellow("warn"), "\x1b[33mwarn\x1b[0m")
+    assert str.eq(cli.blue("info"), "\x1b[34minfo\x1b[0m")
+    assert str.eq(cli.magenta("m"), "\x1b[35mm\x1b[0m")
+    assert str.eq(cli.cyan("c"), "\x1b[36mc\x1b[0m")
+    assert str.eq(cli.gray("g"), "\x1b[90mg\x1b[0m")
+    assert str.eq(cli.style("1;4;32", "combo"), "\x1b[1;4;32mcombo\x1b[0m")
+    assert str.eq(cli.style("", "plain"), "plain")
 
-    // 24-bit truecolor rgb() + channel clamping
-    let tc = cli_pure.rgb(255, 128, 0, "fire")
+    let tc = cli.style("38;2;255;128;0", "fire")
     assert str.eq(tc, "\x1b[38;2;255;128;0mfire\x1b[0m")
-    let clamped = cli_pure.rgb(-10, 999, 42, "clamp")
-    assert str.eq(clamped, "\x1b[38;2;0;255;42mclamp\x1b[0m")
 
-    // strip_ansi on CSI, 24-bit RGB, nested styles, cursor codes, OSC hyperlinks, truncated ESC
-    assert str.eq(cli_pure.strip_ansi(r), "boom")
-    assert str.eq(cli_pure.strip_ansi(tc), "fire")
-    let nested = str.concat(cli_pure.bold(cli_pure.red("ERR")), str.concat(": ", cli_pure.rgb(10, 200, 50, "fixed")))
-    assert str.eq(cli_pure.strip_ansi(nested), "ERR: fixed")
-    assert str.eq(cli_pure.strip_ansi("\x1b[2J\x1b[Hhello\x1b[K"), "hello")
-    assert str.eq(cli_pure.strip_ansi("\x1b]8;;https://grace.dev\x07Grace\x1b]8;;\x07"), "Grace")
-    assert str.eq(cli_pure.strip_ansi("\x1b]0;Window Title\x1b\\body"), "body")
-    assert str.eq(cli_pure.strip_ansi("plain text"), "plain text")
-    assert str.eq(cli_pure.strip_ansi("abc\x1b[31"), "abc")
+    // strip_ansi on CSI, SGR sequences, nested styles, cursor codes, OSC hyperlinks, truncated ESC
+    assert str.eq(cli.strip_ansi(tc), "fire")
+    let nested = str.concat(cli.bold(cli.red("ERR")), str.concat(": ", cli.style("38;2;10;200;50", "fixed")))
+    assert str.eq(cli.strip_ansi(nested), "ERR: fixed")
+    assert str.eq(cli.strip_ansi("\x1b[2J\x1b[Hhello\x1b[K"), "hello")
+    assert str.eq(cli.strip_ansi("\x1b]8;;https://grace.dev\x07Grace\x1b]8;;\x07"), "Grace")
+    assert str.eq(cli.strip_ansi("\x1b]0;Window Title\x1b\\body"), "body")
+    assert str.eq(cli.strip_ansi("plain text"), "plain text")
+    assert str.eq(cli.strip_ansi("abc\x1b[31"), "abc")
 
     // 2. NO_COLOR=1 overrides FORCE_COLOR and disables all color emission
     assert sys.set_env("NO_COLOR", "1")
-    assert !cli_pure.color_enabled()
-    assert str.eq(cli_pure.bold("plain"), "plain")
-    assert str.eq(cli_pure.red("plain"), "plain")
-    assert str.eq(cli_pure.rgb(255, 0, 0, "plain"), "plain")
+    assert !cli.color_enabled()
+    assert str.eq(cli.bold("plain"), "plain")
+    assert str.eq(cli.red("plain"), "plain")
+    assert str.eq(cli.style("38;2;255;0;0", "plain"), "plain")
 
-    // 3. TERM-based TTY & color detection when FORCE_COLOR/NO_COLOR unset
+    // 3. Changing TERM cannot change whether stdout is a terminal.
     let _ = sys.unset_env("NO_COLOR")
     let _ = sys.unset_env("FORCE_COLOR")
     assert sys.set_env("TERM", "dumb")
-    assert !cli_pure.is_tty()
-    assert !cli_pure.color_enabled()
-    assert str.eq(cli_pure.green("dumb"), "dumb")
+    assert cli.is_tty() == term.is_tty_fd(1)
 
     assert sys.set_env("TERM", "xterm-256color")
-    assert cli_pure.is_tty()
-    assert cli_pure.color_enabled()
-    assert str.eq(cli_pure.green("tty"), "\x1b[32mtty\x1b[0m")
+    assert cli.is_tty() == term.is_tty_fd(1)
 
     // 4. COLUMNS-based term_width()
     assert sys.set_env("COLUMNS", "120")
-    assert cli_pure.term_width() == 120
+    assert cli.term_width() == 120
     assert sys.set_env("COLUMNS", "not-a-number")
-    assert cli_pure.term_width() == 80
+    assert cli.term_width() == 80
     let _ = sys.unset_env("COLUMNS")
-    assert cli_pure.term_width() == 80
+    assert cli.term_width() == 80
 
     // Restore original env state
     if had_nc { let _ = sys.set_env("NO_COLOR", old_nc) } else { let _ = sys.unset_env("NO_COLOR") }
@@ -1183,18 +1044,16 @@ test "web_pure adversarial edge cases: unterminated tokens, markdown boundaries,
     assert str.eq(web_pure.markdown_to_html("[unclosed](url"), "<p>[unclosed](url</p>\n")
 }
 
-test "PureCli stress & edge cases: 200 re-parses, multiple '=', negative values, missing val, private CSI" {
-    var cmd = PureCli.new("tool", "2.0.0", "")
+test "Cli stress & edge cases: 200 re-parses, multiple '=', negative values, missing val, private CSI" {
+    var cmd = Cli.new("tool", "2.0.0", "")
     cmd.opt("define", "D", "", "Define key=val")
     cmd.opt("offset", "o", "10", "Signed offset")
     cmd.opt("port", "p", "3000", "Port")
 
-    // Empty desc omits description line in help_text (exact match with legacy Cli)
-    var leg = Cli.new("tool", "2.0.0", "")
-    leg.opt("define", "D", "", "Define key=val")
-    leg.opt("offset", "o", "10", "Signed offset")
-    leg.opt("port", "p", "3000", "Port")
-    assert str.eq(cmd.help_text(), leg.help_text())
+    // Empty description omits the description line; subcommand is empty before parsing.
+    assert str.starts_with(cmd.help_text(), "tool 2.0.0\n\nUSAGE:")
+    assert str.eq(cmd.subcommand(), "")
+    assert str.starts_with(Cli.new("tmp", "0.1.0", "ephemeral").help_text(), "tmp 0.1.0\nephemeral\n\nUSAGE:")
 
     // Multiple '=' signs, negative values, trailing option without value
     var args = StrVec.new()
@@ -1224,11 +1083,12 @@ test "PureCli stress & edge cases: 200 re-parses, multiple '=', negative values,
         assert cmd.get_list("define").len() == 1
         assert cmd.pos_count() == 1
         assert str.eq(cmd.pos(0), "pos-" + str.from_i64(iter))
+        assert str.eq(cmd.subcommand(), "pos-" + str.from_i64(iter))
         iter += 1
     }
 
     // strip_ansi extra edge cases: private CSI cursor hide/show, empty, lone ESC
-    assert str.eq(cli_pure.strip_ansi(""), "")
-    assert str.eq(cli_pure.strip_ansi("\x1b[?25lhidden\x1b[?25h"), "hidden")
-    assert str.eq(cli_pure.strip_ansi("tail\x1b"), "tail\x1b")
+    assert str.eq(cli.strip_ansi(""), "")
+    assert str.eq(cli.strip_ansi("\x1b[?25lhidden\x1b[?25h"), "hidden")
+    assert str.eq(cli.strip_ansi("tail\x1b"), "tail\x1b")
 }

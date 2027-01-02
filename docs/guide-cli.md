@@ -119,6 +119,28 @@ when it begins with a dash, so `--offset -42` works. In strict mode,
 are recognized as help and version unless you register those options yourself.
 Use `--` before positional arguments that start with a dash.
 
+## Repeated options and floating-point values
+
+Register a repeatable option with `opt` just like any other option.
+For `-d src --dir=tests`, `cmd.get_list("dir")` returns `src` and `tests` in
+that order, while `cmd.get("dir")` returns only `tests`. If the option is
+absent, the list is empty even when the option has a default.
+
+```grace
+var cmd = Cli.new("scan", "1.0", "Scan directories")
+cmd.opt("dir", "d", ".", "Directory to scan (repeatable)")
+cmd.opt("scale", "s", "1.0", "Scale factor")
+if cmd.parse() {
+    let dirs = cmd.get_list("dir")
+    for dir in dirs { println(dir) }
+    let scale = cmd.get_f64("scale", 1.0)
+    println(scale)
+}
+```
+
+`get_f64` parses the last supplied value or the registered default. It returns
+the fallback argument if the option is unknown or the value cannot be parsed.
+
 ## Subcommands, Short Flag Bundling & `--`
 
 `Cli` handles POSIX/GNU conventions automatically:
@@ -135,7 +157,7 @@ All helpers in [std.cli](../std/cli.html) (`cli.bold`, `cli.dim`, `cli.red`, `cl
 - `term.is_tty_fd(0)` (with `use std.term`) checks whether stdin is a terminal. See [std.term](../std/term.html).
 - `cli.is_tty()` — `true` if stdout is an interactive terminal.
 - `cli.term_width()` — current terminal width in columns (defaults to `80`).
-- `cli.strip_ansi(s)` — strips ANSI CSI escape codes for clean width measurement or logging.
+- `cli.strip_ansi(s)` — strips ANSI CSI and OSC escape codes for clean width measurement or logging.
 - `cli.prompt("Name: ")` — prints label and reads a line from stdin.
 - `cli.confirm("Continue?", true)` — interactive yes/no confirmation with default.
 

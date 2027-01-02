@@ -59,7 +59,6 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "sqlite")      { return include_str("std/sqlite.grace") }
     if str.eq(name, "postgres")    { return include_str("std/postgres.grace") }
     if str.eq(name, "bigint")          { return include_str("std/bigint.grace") }
-    if str.eq(name, "cli_pure")        { return include_str("std/cli_pure.grace") }
     if str.eq(name, "collections_ext") { return include_str("std/collections_ext.grace") }
     if str.eq(name, "compress")        { return include_str("std/compress.grace") }
     if str.eq(name, "crypto_pure")     { return include_str("std/crypto_pure.grace") }

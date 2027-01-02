@@ -493,6 +493,34 @@ test "Darwin x64 reserves R15 across calls and spills while leaving GS untouched
     assert((elf.used_callee_mask & (1 << R15)) != 0)
 }
 
+test "Darwin x64 C-ABI callbacks keep RBP as their frame pointer" {
+    // Five values live across a call fill every Darwin callee-saved GPR, RBP included.
+    var m = mir_new()
+    var fns = Vec[i64].new()
+    for flags in [0, MF_C_ABI, MF_EXPORT] {
+        let f = mir_add_fn(mut m, "callback" + str.from_i64(flags), 1, MT_I64, flags)
+        let block = mir_add_bb(mut m, f)
+        let array = val(mut m, block, MOP_ARG, MT_PTR, 0, -1, 0)
+        var values = Vec[i64].new()
+        for i in 0..5 { values.push(val(mut m, block, MOP_LOAD, MT_I64, MW_I64, array, 8 * i)) }
+        let args = Vec[i64].new()
+        var sum = mir_new_vreg(mut m, MT_I64)
+        let _ = mir_emit_call(mut m, block, MOP_CALL_EXT, MT_I64, sum, -1, mir_add_ext_sym(mut m, "getpid"), args)
+        for i in 0..5 { sum = binary(mut m, block, MOP_ADD, sum, values[i]) }
+        let _ = mir_emit(mut m, block, MOP_RET, MT_VOID, 0, -1, sum, -1, -1, 0)
+        fns.push(f)
+    }
+    assert str.len(mir_verify(m)) == 0
+    var ra = x64_regalloc_new(m)
+    x64_regalloc_target_into(m, mir_build_local_cfg(m, fns[0]), true, mut ra)
+    assert ra.push_pop_frame && (ra.used_callee_mask & (1 << RBP)) != 0
+    for i in 1..3 {
+        x64_regalloc_target_into(m, mir_build_local_cfg(m, fns[i]), true, mut ra)
+        assert !ra.omit_fp && !ra.push_pop_frame
+        assert (ra.used_callee_mask & (1 << RBP)) == 0 && (ra.used_callee_mask & (1 << R15)) != 0
+    }
+}
+
 test "Darwin x64 traps locally and refuses raw Linux system calls" {
     var m = mir_new()
     let f = mir_add_fn(mut m, "trap", 0, MT_VOID, 0)

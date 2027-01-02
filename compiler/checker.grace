@@ -3244,7 +3244,7 @@ fn chk_is_droppable_builtin_sym(sym: i64) -> bool {
         str.eq(s, "HttpServer") || str.eq(s, "HttpResponse") || str.eq(s, "HttpClientResp") ||
         str.eq(s, "JsonDoc") || str.eq(s, "JsonBuilder") || str.eq(s, "Rng") ||
         str.eq(s, "Atomic") || str.eq(s, "Regex") ||
-        str.eq(s, "Cli") || str.eq(s, "EventLoop")
+        str.eq(s, "EventLoop")
 }
 
 fn chk_is_len_container_sym(sym: i64) -> bool {

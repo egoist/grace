@@ -27,7 +27,7 @@ use compiler.value_kinds.{
     LK_BYTES, LK_STACK_BYTES, LK_ARENA, LK_HASHMAP, LK_HASHSET,
     LK_STRMAP, LK_BITSET, LK_DEQUE, LK_HEAP, LK_SB, LK_STRVEC,
     LK_HTML, LK_UINODE, LK_HTTP, LK_JSON, LK_RNG, LK_ATOMIC, LK_FLOAT,
-    LK_JSON_BUILDER, LK_DICT, LK_REGEX, LK_CLI, LK_HTTP_REQ, LK_HTTP_RESP,
+    LK_JSON_BUILDER, LK_DICT, LK_REGEX, LK_HTTP_REQ, LK_HTTP_RESP,
     LK_HTTP_CLIENT_RESP, LK_FN, LK_TUPLE, LK_FLAT_VEC, LK_STACK_FLAT_VEC,
     LK_EVENT_LOOP, LK_STRUCT_DROP, LK_CFN, LK_ENUM_DROP, LK_TAKE_REST, LK_VIEW,
     LK_U8X16, LK_U8X32, LK_I32X4, LK_I32X8, LK_I32X16, LK_I64X2, LK_I64X4,
@@ -99,7 +99,6 @@ static mut ML_RT_ATOMIC_FREE: i64 = 0
 static mut ML_RT_JB_FREE: i64 = 0
 static mut ML_RT_DICT_FREE: i64 = 0
 static mut ML_RT_REGEX_FREE: i64 = 0
-static mut ML_RT_CLI_FREE: i64 = 0
 static mut ML_RT_HTTP_RESP_FREE: i64 = 0
 static mut ML_RT_HTTP_CRESP_FREE: i64 = 0
 static mut ML_RT_EVLOOP_FREE: i64 = 0
@@ -461,7 +460,6 @@ fn ml_init_syms() {
     ML_RT_JB_FREE = sym_intern_str("grace_jb_free")
     ML_RT_DICT_FREE = sym_intern_str("grace_dict_free")
     ML_RT_REGEX_FREE = sym_intern_str("grace_regex_free")
-    ML_RT_CLI_FREE = sym_intern_str("grace_cli_free")
     ML_RT_HTTP_RESP_FREE = sym_intern_str("grace_http_resp_free")
     ML_RT_HTTP_CRESP_FREE = sym_intern_str("grace_http_cresp_free")
     ML_RT_EVLOOP_FREE = sym_intern_str("grace_evloop_free")
@@ -640,7 +638,6 @@ fn ml_init_syms() {
     ml_reg_type_lk("JsonBuilder", LK_JSON_BUILDER)
     ml_reg_type_lk("Dict", LK_DICT)
     ml_reg_type_lk("Regex", LK_REGEX)
-    ml_reg_type_lk("Cli", LK_CLI)
     ml_reg_type_lk("Request", LK_HTTP_REQ)
     ml_reg_type_lk("Response", LK_HTTP_RESP)
     ml_reg_type_lk("HttpResp", LK_HTTP_CLIENT_RESP)
@@ -2075,7 +2072,7 @@ fn ml_lk_to_mty(lk: i64) -> i64 {
         lk == LK_BITSET || lk == LK_DEQUE || lk == LK_HEAP || lk == LK_SB ||
         lk == LK_STRVEC || lk == LK_HTML || lk == LK_UINODE || lk == LK_HTTP ||
         lk == LK_JSON || lk == LK_RNG || lk == LK_ATOMIC ||
-        lk == LK_JSON_BUILDER || lk == LK_DICT || lk == LK_REGEX || lk == LK_CLI ||
+        lk == LK_JSON_BUILDER || lk == LK_DICT || lk == LK_REGEX ||
         lk == LK_HTTP_REQ || lk == LK_HTTP_RESP || lk == LK_HTTP_CLIENT_RESP ||
         lk == LK_FN || lk == LK_CFN || lk == LK_TUPLE || lk == LK_EVENT_LOOP ||
         (lk >= LK_UI_APP && lk <= LK_UI_ROUTE_CTX)
@@ -2168,7 +2165,6 @@ fn ml_drop_sym_id(k: i64) -> i64 {
     if k == LK_JSON_BUILDER     { return ML_RT_JB_FREE }
     if k == LK_DICT             { return ML_RT_DICT_FREE }
     if k == LK_REGEX            { return ML_RT_REGEX_FREE }
-    if k == LK_CLI              { return ML_RT_CLI_FREE }
     if k == LK_HTTP_RESP        { return ML_RT_HTTP_RESP_FREE }
     if k == LK_HTTP_CLIENT_RESP { return ML_RT_HTTP_CRESP_FREE }
     if k == LK_EVENT_LOOP       { return ML_RT_EVLOOP_FREE }
@@ -6497,11 +6493,6 @@ fn ml_push_pat_kinds_temp(mut ml: MlCtx, pat: i64, lk: i64, tk: i64) {
     ml_push_pat_kinds_temp_ex(mut ml, pat, lk, tk, 0, 0)
 }
 
-fn ml_cli_metadata_method(msym: i64) -> bool {
-    msym == SYM_CLI_NAME || msym == SYM_CLI_VERSION ||
-        msym == SYM_CLI_DESCRIPTION || msym == SYM_CLI_VERSION_TEXT
-}
-
 pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
     ml.infer_owned = 0
     if e < 0 { return LK_SCALAR }
@@ -6862,10 +6853,6 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             return LK_STR
         }
         if rk == LK_HTTP_RESP { ml.infer_owned = 0; return LK_HTTP_RESP }
-        if rk == LK_CLI && (ml_cli_metadata_method(msym) || msym == SYM_HELP_TEXT || msym == SYM_ERRORS || msym == SYM_ERROR || msym == SYM_POS || msym == SYM_SUBCOMMAND) {
-            ml.infer_owned = 1
-            return LK_OWNED_STR
-        }
         if lk_is_simd(rk) {
             var a0k: i64 = LK_SCALAR
             if ast_clen(e) > 0 { a0k = ml_infer_expr_kind(mut ml, g_n_i0[ast_child(e, 0)]) }
@@ -6909,8 +6896,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             return LK_STRVEC
         }
         if (lk_is_str(rk) && (msym == SYM_PARSE_F64 || msym == SYM_PARSE_F64_OR)) ||
-            (rk == LK_JSON && (msym == SYM_GET_F64 || msym == SYM_AT_F64 || str.eq(ml_sym_str(ml, msym), "get_path_f64") || str.eq(ml_sym_str(ml, msym), "node_f64") || str.eq(ml_sym_str(ml, msym), "obj_get_f64"))) ||
-            (rk == LK_CLI && msym == SYM_GET_F64)
+            (rk == LK_JSON && (msym == SYM_GET_F64 || msym == SYM_AT_F64 || str.eq(ml_sym_str(ml, msym), "get_path_f64") || str.eq(ml_sym_str(ml, msym), "node_f64") || str.eq(ml_sym_str(ml, msym), "obj_get_f64")))
         {
             ml.infer_owned = 0
             return LK_FLOAT
@@ -6925,7 +6911,6 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         }
         if (rk == LK_STRVEC && (msym == SYM_GET || msym == SYM_POP)) ||
             (rk == LK_DICT && (msym == SYM_GET || msym == SYM_GET_OR)) ||
-            (rk == LK_CLI && msym == SYM_GET) ||
             (rk == LK_REGEX && (msym == SYM_FIND || msym == SYM_GROUP))
         {
             ml.infer_owned = 1
@@ -9581,29 +9566,6 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
         return ml_const_i64(mut ml, mut m, 0)
     }
 
-    // `__rt.cli_term_is_tty()` and `__rt.cli_term_color_enabled()` probe stdout
-    // (fd 1) with the platform's real isatty equivalent (matching `std.cli` docs).
-    // `TERM` alone must never make piped output look interactive.
-    if str.eq(mth, "cli_term_is_tty") || str.eq(mth, "cli_term_color_enabled") {
-        let tty_rty = ml_lk_to_mty(rt_return_kind(mth))
-        let tty_sym = if str.eq(mth, "cli_term_is_tty") { "grace_term_is_tty" } else { "grace_term_color_enabled" }
-        ml.tmp_args.clear()
-        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
-        return ml_emit_rt_call(mut ml, mut m, tty_sym, tty_rty, ml.tmp_args)
-    }
-    if str.eq(mth, "cli_ansi_wrap") && av.len() >= 2 {
-        ml.tmp_args.clear()
-        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
-        let enabled = ml_emit_rt_call(
-            mut ml, mut m, "grace_term_color_enabled", ml_lk_to_mty(LK_BOOL), ml.tmp_args,
-        )
-        ml.tmp_args.clear()
-        ml.tmp_args.push(av[0])
-        ml.tmp_args.push(av[1])
-        ml.tmp_args.push(enabled)
-        return ml_emit_rt_call(mut ml, mut m, "grace_ansi_wrap", ml_lk_to_mty(LK_STR), ml.tmp_args)
-    }
-
     // General `__rt.<name>(...)` -> resolves to `grace_<name>` in MirMod (or ext sym)!
     let rtk = rt_return_kind(mth)
     let rty = ml_lk_to_mty(rtk)
@@ -9615,8 +9577,6 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
     else if str.eq(mth, "net_unix_connect") { sym = "grace_net_unix_connect_raw" }
     else if str.eq(mth, "net_tcp_listen") { sym = "grace_net_tcp_listen_raw" }
     else if str.eq(mth, "net_tcp_accept") { sym = "grace_net_tcp_accept_raw" }
-    else if str.eq(mth, "cli_term_width") { sym = "grace_term_width" }
-    else if str.eq(mth, "cli_ansi_strip") { sym = "grace_ansi_strip" }
     else if str.eq(mth, "regex_is_match") { sym = "grace_re_is_match" }
     else if str.eq(mth, "regex_find") { sym = "grace_re_find" }
     else if str.eq(mth, "regex_replace_all") { sym = "grace_re_replace_all" }
@@ -10571,8 +10531,6 @@ fn ml_emit_static_stdlib_sym(mut ml: MlCtx, mut m: MirMod, typ_sym: i64, msym: i
         else if msym == SYM_WITH_CAPACITY { rsym = ml_intern_local(mut ml, "grace_dict_with_capacity") }
     } else if str.eq(typ, "Regex") {
         if str.eq(method, "compile") { rsym = ml_intern_local(mut ml, "grace_regex_compile") }
-    } else if str.eq(typ, "Cli") {
-        if msym == SYM_NEW { rsym = ml_intern_local(mut ml, "grace_cli_new") }
     } else if typ_sym == SYM_RESPONSE {
         let sym = ml_intern_local(mut ml, str.concat("grace_http_resp_", method))
         if av.len() == 1 && (str.eq(method, "html") || str.eq(method, "text") || str.eq(method, "json")) {
@@ -10816,11 +10774,6 @@ fn ml_emit_instance_stdlib_sym(mut ml: MlCtx, mut m: MirMod, rk: i64, rv: i64, m
             return ml_const_i64(mut ml, mut m, 0)
         }
         return ml_emit_rt_call_sym(mut ml, mut m, rsym, MT_I64, ml.tmp_args)
-    } else if rk == LK_CLI {
-        let is_str = msym == SYM_GET || msym == SYM_POS || msym == SYM_SUBCOMMAND ||
-            msym == SYM_HELP_TEXT || msym == SYM_ERRORS || msym == SYM_ERROR || ml_cli_metadata_method(msym)
-        let rty = if is_str { MT_PTR } else if msym == SYM_GET_F64 { MT_F64 } else { MT_I64 }
-        return ml_emit_rt_call_sym(mut ml, mut m, ml_inst_rt_sym(mut ml, rk, "grace_cli_", msym), rty, ml.tmp_args)
     } else if rk == LK_HTTP {
         let method = ml_sym_str(ml, msym)
         if av.len() == 2 && (str.eq(method, "get") || str.eq(method, "post") || str.eq(method, "put") ||

@@ -3,7 +3,7 @@
 use std.str
 use std.web
 
-pub const DOC_COUNT: i64 = 17
+pub const DOC_COUNT: i64 = 19
 
 pub fn doc_slug(idx: i64) -> str {
     if idx == 0  { return "index" }
@@ -22,6 +22,8 @@ pub fn doc_slug(idx: i64) -> str {
     if idx == 13 { return "guide-testing" }
     if idx == 14 { return "guide-build" }
     if idx == 15 { return "guide-databases" }
+    if idx == 16 { return "guide-ai" }
+    if idx == 17 { return "from-rust-zig" }
     "api-stability"
 }
 
@@ -42,6 +44,8 @@ pub fn doc_label(idx: i64) -> str {
     if idx == 13 { return "Testing, Tooling & Docs" }
     if idx == 14 { return "Builds, Cache & Cross-Compile" }
     if idx == 15 { return "SQLite & PostgreSQL" }
+    if idx == 16 { return "AI Coding Guide" }
+    if idx == 17 { return "Migrating from Rust & Zig" }
     "API Stability & Deprecation"
 }
 
@@ -62,6 +66,8 @@ pub fn doc_kicker(idx: i64) -> str {
     if idx == 13 { return "GUIDE · TOOLING & DOCS" }
     if idx == 14 { return "GUIDE · BUILD & CROSS" }
     if idx == 15 { return "GUIDE · DATABASES" }
+    if idx == 16 { return "GUIDE · AI CODING" }
+    if idx == 17 { return "GUIDE · MIGRATION" }
     "GOVERNANCE · STABILITY"
 }
 
@@ -82,6 +88,8 @@ pub fn doc_md(idx: i64) -> str {
     if idx == 13 { return include_str("docs/guide-testing.md") }
     if idx == 14 { return include_str("docs/guide-build.md") }
     if idx == 15 { return include_str("docs/guide-databases.md") }
+    if idx == 16 { return include_str("docs/guide-ai.md") }
+    if idx == 17 { return include_str("docs/from-rust-zig.md") }
     include_str("docs/api-stability.md")
 }
 

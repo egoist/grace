@@ -62,6 +62,8 @@ pub fn main() -> i64 with fs.Read + fs.Write {
         "The compiler, native runtime and standard library are written in Grace.\n\n" +
         "- [Getting started](https://grace.egoist.dev/docs)\n" +
         "- [Language tour](https://grace.egoist.dev/docs/tour)\n" +
+        "- [AI coding guide](https://grace.egoist.dev/docs/guide-ai)\n" +
+        "- [Migrating from Rust and Zig](https://grace.egoist.dev/docs/from-rust-zig)\n" +
         "- [Builds and cross-compilation](https://grace.egoist.dev/docs/guide-build)\n" +
         "- [SQLite and PostgreSQL](https://grace.egoist.dev/docs/guide-databases)\n" +
         "- [Desktop and browser UI](https://grace.egoist.dev/docs/guide-native-ui)\n" +
