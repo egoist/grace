@@ -962,7 +962,7 @@ fn own_bb_nulls_slot_after(
             if la >= 0 && lv_alloca[la] == slot_ai && lv_alloca_off[la] == 0 {
                 return false
             }
-        } else if is_exit_bb && (op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT) {
+        } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
             let st = m.in_aux_start[cur]
             let ln = m.in_aux_len[cur]
             var k: i64 = 0
@@ -1011,6 +1011,7 @@ fn own_check_uaf_double_free(
     lv_derived: Vec[i64],
     mut out_msgs: StrVec,
     emit_diags: bool,
+    force_cfg: bool,
 ) -> i64 {
     let n_rpo = cfg.n_rpo
 
@@ -1074,13 +1075,23 @@ fn own_check_uaf_double_free(
     if n_fv == 0 && n_fs == 0 { return 0 }
 
     // Fast path when all frees are nulled-slot or temporary vregs (`n_fs == 0`):
-    // if no freed vreg is ever freed twice, used in another BB, or used after its
-    // free call in the same BB, no UAF or double-free can exist on any CFG path.
-    if n_fs == 0 {
+    // Fall back on cycles when a freed value may persist across iterations, as
+    // well as for repeated frees or uses outside its free block or after a free.
+    if n_fs == 0 && !force_cfg {
         var fv_bb = Vec[i64].with_capacity(n_fv)
         var fv_seen_free = Vec[i64].zeroed(n_fv)
         i = 0
         while i < n_fv { fv_bb.push(-1); i += 1 }
+        var has_backedge = false
+        r = 0
+        while r < n_rpo {
+            var k: i64 = 0
+            while k < cfg.pred_len[r] {
+                if cfg.preds[cfg.pred_start[r] + k] >= r { has_backedge = true }
+                k += 1
+            }
+            r += 1
+        }
         var need_cfg = false
         r = 0
         while r < n_rpo && !need_cfg {
@@ -1095,6 +1106,10 @@ fn own_check_uaf_double_free(
                             let l0 = v2l[arg0_v]
                             if lv_is_zero[l0] == 0 {
                                 let fv = lv_to_fv[lv_root[l0]]
+                                let def = if arg0_v < m.vreg_def.len() { m.vreg_def[arg0_v] } else { -1 }
+                                if has_backedge && (lv_root[l0] != l0 || def < 0 || m.in_bb[def] != bb) {
+                                    need_cfg = true; break
+                                }
                                 if fv >= 0 {
                                     if fv_bb[fv] >= 0 { need_cfg = true; break }
                                     fv_bb[fv] = bb
@@ -1143,7 +1158,23 @@ fn own_check_uaf_double_free(
                                     need_cfg = true; break
                                 }
                             }
-                        } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT {
+                        } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
+                            var k: i64 = 0
+                            while k < 2 {
+                                if k == 1 && op == MOP_MEMSET { break }
+                                let av = if k == 0 { m.in_a[iid] } else { m.in_b[iid] }
+                                if av >= 0 {
+                                    let la = v2l[av]
+                                    let fv1 = lv_to_fv[lv_root[la]]
+                                    let fv2 = lv_to_fv[lv_root[lv_derived[la]]]
+                                    if (fv1 >= 0 && (fv_bb[fv1] != bb || fv_seen_free[fv1] != 0)) ||
+                                       (fv2 >= 0 && (fv_bb[fv2] != bb || fv_seen_free[fv2] != 0))
+                                    { need_cfg = true; break }
+                                }
+                                k += 1
+                            }
+                            if need_cfg { break }
+                        } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                             let st = m.in_aux_start[iid]
                             let ln = m.in_aux_len[iid]
                             var k: i64 = 0
@@ -1526,9 +1557,9 @@ fn own_check_uaf_double_free(
                         )
                     }
                 }
-            } else if op == MOP_CALL {
+            } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                 let callee = m.in_imm[iid]
-                let ck = if callee >= 0 && callee < fn_kind.len() { fn_kind[callee] } else { 0 }
+                let ck = if (op == MOP_CALL || op == MOP_TAILCALL) && callee >= 0 && callee < fn_kind.len() { fn_kind[callee] } else { 0 }
                 let st = m.in_aux_start[iid]
                 let ln = m.in_aux_len[iid]
                 if (ck & OFN_FREE_PTR) != 0 && ln >= 1 {
@@ -1749,6 +1780,7 @@ fn own_check_container_borrows(
     lv_is_zero: Vec[i64],
     mut out_msgs: StrVec,
     emit_diags: bool,
+    force_cfg: bool,
 ) -> i64 {
     let n_rpo = cfg.n_rpo
 
@@ -2134,7 +2166,7 @@ fn own_check_container_borrows(
     // when no buffer borrow is stored in a stack slot (`!any_bs`), if every
     // buffer-derived vreg is only used within its own defining BB and never
     // after a realloc call in that BB, no borrow can ever be invalidated!
-    if !any_bs {
+    if !any_bs && !force_cfg {
         var need_cfg = false
         r = 0
         while r < n_rpo && !need_cfg {
@@ -2166,7 +2198,31 @@ fn own_check_container_borrows(
                         let d = if va < m.vreg_def.len() { m.vreg_def[va] } else { -1 }
                         if d < 0 || m.in_bb[d] != bb || saw_realloc { need_cfg = true; break }
                     }
-                } else if op == MOP_CALL_IND || op == MOP_CALL_EXT {
+                } else if op == MOP_COPY || op == MOP_LEA || op == MOP_ADD || op == MOP_SUB || op == MOP_SELECT {
+                    var k: i64 = if op == MOP_SELECT { 1 } else { 0 }
+                    let count = if op == MOP_COPY { 1 } else if op == MOP_SELECT { 3 } else { 2 }
+                    while k < count {
+                        let av = if k == 0 { m.in_a[iid] } else if k == 1 { m.in_b[iid] } else { m.in_c[iid] }
+                        if av >= 0 && lv_bmask[v2l[av]] != 0 {
+                            let d = if av < m.vreg_def.len() { m.vreg_def[av] } else { -1 }
+                            if d < 0 || m.in_bb[d] != bb || saw_realloc { need_cfg = true; break }
+                        }
+                        k += 1
+                    }
+                    if need_cfg { break }
+                } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
+                    var k: i64 = 0
+                    while k < 2 {
+                        if k == 1 && op == MOP_MEMSET { break }
+                        let av = if k == 0 { m.in_a[iid] } else { m.in_b[iid] }
+                        if av >= 0 && lv_bmask[v2l[av]] != 0 {
+                            let d = if av < m.vreg_def.len() { m.vreg_def[av] } else { -1 }
+                            if d < 0 || m.in_bb[d] != bb || saw_realloc { need_cfg = true; break }
+                        }
+                        k += 1
+                    }
+                    if need_cfg { break }
+                } else if op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                     let st = m.in_aux_start[iid]
                     let ln = m.in_aux_len[iid]
                     var k: i64 = 0
@@ -2982,7 +3038,27 @@ fn own_check_arena_escape(
                         emit_diags
                     )
                 }
-            } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT {
+            } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
+                var k: i64 = 0
+                while k < 2 {
+                    if k == 1 && op == MOP_MEMSET { break }
+                    let av = if k == 0 { m.in_a[iid] } else { m.in_b[iid] }
+                    if av >= 0 {
+                        let aav = lv_to_av[v2l[av]]
+                        if aav >= 0 && bs_get(cur, 0, aav) != 0 {
+                            errs += 1
+                            own_emit_diag(
+                                "mir_arena_escape",
+                                str.concat("memory transfer using arena pointer after scope exited in function `", str.concat(fname, "`")),
+                                "keep arena-allocated pointers within their `with Arena.new()` block",
+                                mut out_msgs,
+                                emit_diags
+                            )
+                        }
+                    }
+                    k += 1
+                }
+            } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                 let st = m.in_aux_start[iid]
                 let ln = m.in_aux_len[iid]
                 var ak: i64 = 0
@@ -3135,6 +3211,7 @@ fn own_check_fn(
     mut lv_derived: Vec[i64],
     mut out_msgs: StrVec,
     emit_diags: bool,
+    force_cfg: bool,
 ) -> i64 {
     if m.fn_entry_bb[fid] < 0 { return 0 }
     if (fn_kind[fid] & OFN_IS_RT) != 0 { return 0 }
@@ -3538,14 +3615,14 @@ fn own_check_fn(
         errs += own_check_uaf_double_free(
             m, fname, fcfg, bb_epoch, bb_rpo, fn_kind, v2l, n_lv, n_allocas,
             lv_alloca, lv_alloca_off, lv_is_zero, lv_root, lv_from_slot, lv_derived,
-            mut out_msgs, emit_diags
+            mut out_msgs, emit_diags, force_cfg
         )
     }
     if has_vec_realloc {
         errs += own_check_container_borrows(
             m, fname, fcfg, bb_epoch, bb_rpo, fn_kind, fn_ret_param_mask, v2l, n_lv, n_allocas,
             lv_alloca, lv_alloca_off, lv_is_zero,
-            mut out_msgs, emit_diags
+            mut out_msgs, emit_diags, force_cfg
         )
     }
     if has_arena_pop {
@@ -3565,7 +3642,7 @@ fn own_check_fn(
     errs
 }
 
-fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool) -> i64 {
+fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool, force_cfg: bool) -> i64 {
     let nfns = m.fn_names.len()
     if nfns == 0 { return 0 }
     let prof = sys.has_env("GRACE_PROFILE")
@@ -3631,7 +3708,7 @@ fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool) -> i64 {
                 mut v2l, mut l2v, mut alloca_vregs,
                 mut lv_alloca, mut lv_alloca_off, mut lv_is_zero,
                 mut lv_root, mut lv_from_slot, mut lv_derived,
-                mut out_msgs, emit_diags
+                mut out_msgs, emit_diags, force_cfg
             )
             fid += 1
         }
@@ -3690,7 +3767,7 @@ fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool) -> i64 {
                         mut v2l, mut wl2v, mut walloca,
                         mut wla, mut wlao, mut wlz,
                         mut wlr, mut wlfs, mut wld,
-                        mut wmsgs, false
+                        mut wmsgs, false, force_cfg
                     )
                     if e > 0 {
                         fn_has_err[f] = 1
@@ -3723,7 +3800,7 @@ fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool) -> i64 {
                         mut v2l, mut l2v, mut alloca_vregs,
                         mut lv_alloca, mut lv_alloca_off, mut lv_is_zero,
                         mut lv_root, mut lv_from_slot, mut lv_derived,
-                        mut out_msgs, emit_diags
+                        mut out_msgs, emit_diags, force_cfg
                     )
                 }
                 fid += 1
@@ -3749,7 +3826,14 @@ fn own_run_module(m: MirMod, mut out_msgs: StrVec, emit_diags: bool) -> i64 {
 /// without mutating global compiler diagnostic state.
 pub fn mir_own_verify(m: MirMod) -> StrVec {
     var msgs = StrVec.new()
-    let _ = own_run_module(m, mut msgs, false)
+    let _ = own_run_module(m, mut msgs, false, false)
+    msgs
+}
+
+/// Runs ownership checks without their early-exit optimizations for verifier tests.
+pub fn mir_own_verify_full_cfg(m: MirMod) -> StrVec {
+    var msgs = StrVec.new()
+    let _ = own_run_module(m, mut msgs, false, true)
     msgs
 }
 
@@ -3757,7 +3841,7 @@ pub fn mir_own_verify(m: MirMod) -> StrVec {
 /// for every confirmed violation and returning the total error count.
 pub fn mir_check_ownership(m: MirMod) -> i64 {
     var msgs = StrVec.new()
-    own_run_module(m, mut msgs, true)
+    own_run_module(m, mut msgs, true, false)
 }
 
 struct OwnV2lBox {
@@ -3970,7 +4054,7 @@ pub fn mir_verify_and_check_ownership_sharded(
                         mut w_v2l[wid].v, mut wl2v, mut walloca,
                         mut wla, mut wlao, mut wlz,
                         mut wlr, mut wlfs, mut wld,
-                        mut wmsgs, false
+                        mut wmsgs, false, false
                     )
                     if e > 0 {
                         fn_has_err[f] = 1
@@ -4017,7 +4101,7 @@ pub fn mir_verify_and_check_ownership_sharded(
                     mut w_v2l[0].v, mut l2v, mut alloca_vregs,
                     mut lv_alloca, mut lv_alloca_off, mut lv_is_zero,
                     mut lv_root, mut lv_from_slot, mut lv_derived,
-                    mut out_msgs, true
+                    mut out_msgs, true, false
                 )
             }
             fid += 1

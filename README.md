@@ -94,7 +94,7 @@ Use `grace test` on the host. For a cross-build, run the generated test executab
 | Driver and modules | [CLI](compiler/main.grace), [target selection](compiler/native_target.grace), [package resolution](compiler/pkg.grace) and [embedded sources](compiler/embedded.grace) |
 | Front end | [Lexer](compiler/lexer.grace), [parser and module loading](compiler/parser.grace), [AST and source locations](compiler/ast.grace), [type, borrow, effect and bounds checks](compiler/checker.grace) |
 | Native compilation | [Pipeline](compiler/native.grace), [whole-program cache](compiler/native_cache.grace) and [definition-level BLAKE3 incremental cache](compiler/incr_cache.grace) |
-| Intermediate representation | [MIR](compiler/mir.grace), [lowering](compiler/mir_lower.grace), [optimization](compiler/mir_opt.grace) and [runtime symbol resolution](compiler/native_std.grace) |
+| Intermediate representation | [MIR](compiler/mir.grace), [lowering](compiler/mir_lower.grace), [ownership verification](compiler/mir_own.grace), [optimization](compiler/mir_opt.grace) and [runtime symbol resolution](compiler/native_std.grace) |
 | Machine code | [x86-64](compiler/x64_isel.grace) and [ARM64](compiler/arm64_isel.grace) instruction selection, register allocation and encoding |
 | Native executable formats | [x86-64 ELF](compiler/elf_linker.grace), [ARM64 ELF](compiler/arm64_elf.grace), [Mach-O](compiler/macho_linker.grace), [x86-64 PE](compiler/pe_linker.grace) and [ARM64 PE](compiler/arm64_pe.grace) |
 | WebAssembly | [Backend for standalone and browser modules](compiler/mir_wasm.grace), [island host functions](std/rt_island.grace), [web packaging](compiler/build_pipe.grace) and [browser host](runtime/ui_web_host.js) |
