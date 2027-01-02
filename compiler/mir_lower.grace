@@ -338,7 +338,6 @@ static mut g_ml_reads: HashMap          = 0 // name -> 1 when no function of tha
 static mut g_ml_text_use: HashMap       = 0 // name -> TEXT_* of the functions with that name, plus 1
 static mut g_ml_text_fn: HashMap        = 0 // function -> the same for that one alone
 static mut g_ml_text_rounds: i64        = 0
-static mut g_tu_on: i64 = 0
 static mut g_tu_ix: HashMap = 0
 static mut g_tu_base: Vec[i64] = 0
 static mut g_tu_lo: Vec[i64] = 0
@@ -13706,6 +13705,11 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
         if text_changed { ml_find_text_use(mut ml) }
     }
     ml.fn_sym = saved_fn_sym
+    // The recorded walks are only used by the rounds above
+    g_tu_ix = HashMap.with_capacity(1)
+    g_tu_base = Vec[i64].new()
+    g_tu_lo = Vec[i64].new()
+    g_tu_calls = Vec[i64].new()
     // `T of(x)` is a part of `x`, unless the function only ever returns what it made itself
     for sym in g_ml_of_fns {
         if g_fn_lends.contains(g_ml_defined_fns.get_or(sym, -1)) || g_chk_ret_view.contains(g_ml_defined_fns.get_or(sym, -1)) { g_ml_fn_ret_borrowed.insert(sym, 1) }
@@ -13765,12 +13769,10 @@ fn ml_find_text_use(mut ml: MlCtx) {
                 g_tu_ix.insert(f, ix)
                 let lo = g_tu_calls.len()
                 g_tu_lo.push(lo)
-                g_tu_on = 1
+                var n = names.len()
                 var s = ml_text_use(mut ml, f, g_n_i2[f], mut names)
-                var n = 0
                 while n != names.len() && s < TEXT_KEEP { n = names.len(); g_tu_calls.truncate(lo); s = ml_text_use(mut ml, f, g_n_i2[f], mut names) }
                 if ml_is_text_of(g_n_i2[f], names) { s = TEXT_KEEP }
-                g_tu_on = 0
                 g_tu_base.push(s)
             }
             var u: i64 = g_tu_base[ix]
@@ -13856,8 +13858,9 @@ fn ml_text_use(mut ml: MlCtx, f: i64, e: i64, mut names: Vec[i64]) -> i64 {
             if ml_is_text_of(v, names) { given = true }
             u = ml_max(u, ml_text_use(mut ml, f, v, mut names))
         }
-        if given && g_tu_on != 0 { g_tu_calls.push(e); return u }
-        return if given && u < TEXT_KEEP { ml_max(u, ml_call_text_use(mut ml, f, e)) } else { u }
+        // `ml_find_text_use` replays the calls that pass text each round, so the walk only records them
+        if given { g_tu_calls.push(e) }
+        return u
     }
     if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR || k == NK_BLOCK {
         for i in 0..ast_clen(e) {
