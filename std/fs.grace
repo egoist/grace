@@ -120,6 +120,7 @@ pub fn walk_dir(root: str) -> StrVec with fs.Read {
 }
 
 /// Resolves `path` to an absolute filesystem path.
+/// On Linux, returns `""` when resolving it needs more than 40 symbolic links.
 pub fn abs_path(path: str) -> str with fs.Read {
     __rt.fs_abs_path(path)
 }
@@ -351,6 +352,8 @@ pub fn link_count(path: str) -> i64 with fs.Read {
 }
 
 /// Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
+/// On Linux, returns `""` rather than a path that still holds a link when resolving
+/// needs more than 40 symbolic links, the kernel's own limit.
 pub fn realpath(path: str) -> str with fs.Read {
     abs_path(path)
 }

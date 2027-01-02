@@ -310,6 +310,19 @@ pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -
 pub fn grace_sys_self_exe() -> str { str.concat("", "") }
 pub fn grace_sys_env_entries() -> StrVec { StrVec.new() }
 pub fn grace_sys_setsid() -> i64 { -1 }
+
+// WebAssembly has no OS process or rlimit facility; the host controls linear
+// memory and CPU. Fail closed for any non-zero quota, never pretend success.
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    0
+}
+
 pub fn grace_sys_ignore_sigpipe() {}
 pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { let _ = pid; let _ = sig; false }
 pub fn grace_sys_suspend_self() {}

@@ -12,7 +12,7 @@ use std.sys
 use compiler.par.*
 use compiler.ast.*
 use compiler.lends.*
-use compiler.mono.{mono_origin_tmpl_ro, mono_plain_name}
+use compiler.mono.{mono_origin_tmpl_ro, mono_plain_name, mono_dyn_trait_node}
 use compiler.view_dsl.*
 use compiler.relprove.*
 
@@ -704,6 +704,7 @@ struct ChkCtx {
     cur_fn_ret_has_prov: i64,
     cur_fn_is_drop: i64,
     cur_fn_is_generic_tmpl: i64,
+    cur_dep_suppress: i64,
     cur_fn_ret_ty: i64,
     cur_fn_ret_ty_node: i64,
     cur_fn_ret_tnode: i64,
@@ -943,6 +944,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         cur_fn_ret_has_prov: 0,
         cur_fn_is_drop: 0,
         cur_fn_is_generic_tmpl: 0,
+        cur_dep_suppress: 0,
         cur_fn_ret_ty: TY_ANY,
         cur_fn_ret_ty_node: -1,
         cur_fn_ret_tnode: 0,
@@ -1245,6 +1247,53 @@ fn chk_warn_unused_value(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, tup: i64, i
         "bind with `let _ = ...` to explicitly discard this value, or remove it"
     }
     c_diag_warn(mut c, "unused_value", msg, g_n_start[e], g_n_end[e], help)
+}
+
+// Emit `warning[deprecated]` at a reference site for a declaration annotated
+// with `@deprecated`. Warnings are non-fatal (`unused_value` parity), only
+// reported for user project modules, and suppressed when the enclosing
+// function/item is itself `@deprecated` or compiler-synthesized `__dyn_*` glue.
+fn chk_warn_deprecated(mut c: ChkCtx, decl: i64, site: i64, fallback_name: str) {
+    if decl < 0 || site < 0 || g_ast_has_deprecated == 0 { return }
+    if c.cur_dep_suppress != 0 { return }
+    if c.cur_fn_node >= 0 && ast_is_deprecated(c.cur_fn_node) { return }
+    if !chk_is_user_project_mod(c.cur_mod) { return }
+    if !ast_is_deprecated(decl) { return }
+    let dname = ast_deprecated_name(decl)
+    let name = if str.len(dname) > 0 {
+        dname
+    } else if g_n_sym0[decl] > 0 {
+        c_sym_str(c, g_n_sym0[decl])
+    } else {
+        fallback_name
+    }
+    let reason = ast_deprecated_reason(decl)
+    let help = if str.len(reason) > 0 {
+        reason
+    } else {
+        str.concat("replace this use of deprecated `", str.concat(name, "`"))
+    }
+    c_diag_warn(mut c, "deprecated", str.concat(name, " is deprecated"), g_n_start[site], g_n_end[site], help)
+}
+
+fn chk_warn_deprecated_impl_trait(mut c: ChkCtx, impl_node: i64) {
+    if g_ast_has_deprecated == 0 { return }
+    let tty = g_impl_trait_ty.get_or(impl_node, -1)
+    if tty < 0 || g_n_kind[tty] != NK_TY_PATH { return }
+    let saved_mod = c.cur_mod
+    c.cur_mod = g_n_mod[impl_node]
+    let tsym: i64 = g_n_sym1[tty]
+    let full: str = c_sym_str(c, g_n_sym0[tty])
+    let dot = str.find(full, ".")
+    var tdecl: i64 = -1
+    if dot > 0 {
+        let tmod = mod_resolve_alias(c.cur_mod, str.slice(full, 0, dot))
+        if tmod >= 0 { tdecl = c_resolve_member_sym(mut c, tmod, tsym) }
+    } else {
+        tdecl = c_resolve_local_sym(mut c, c.cur_mod, tsym)
+    }
+    chk_warn_deprecated(mut c, tdecl, tty, c_sym_str(c, tsym))
+    c.cur_mod = saved_mod
 }
 
 fn chk_init() {
@@ -2144,6 +2193,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
         while i < cl { check_type_node(mut c, ast_child(ty, i)); i += 1 }
         let full_sym: i64 = g_n_sym0[ty]
         let last_sym: i64 = g_n_sym1[ty]
+        var dep_decl: i64 = -1
         if full_sym == last_sym {
             let tname = c_sym_str(c, last_sym)
             if str.eq(tname, "i128") || str.eq(tname, "u128") || str.eq(tname, "f16") {
@@ -2171,6 +2221,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
                     )
                 } else {
                     let sym = c_resolve_member_sym(mut c, tmod, last_sym)
+                    dep_decl = sym
                     if sym < 0 {
                         c_diag_error(mut c, 
                             "unknown_module_item",
@@ -2198,6 +2249,17 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
                     "import it from its `std.*` module with `use`"
                 )
             }
+        }
+        if dep_decl < 0 && full_sym == last_sym && last_sym > 0 {
+            let dyn_tr = mono_dyn_trait_node(last_sym)
+            if dyn_tr >= 0 {
+                dep_decl = dyn_tr
+            } else if (sym_flags(last_sym) & (SYMF_PRIM_ANY | SYMF_SIMD)) == 0 {
+                dep_decl = c_resolve_local_sym(mut c, c.cur_mod, last_sym)
+            }
+        }
+        if dep_decl >= 0 {
+            chk_warn_deprecated(mut c, dep_decl, ty, c_sym_str(c, last_sym))
         }
         return
     }
@@ -11348,6 +11410,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let sym = c_resolve_local_sym(mut c, c.cur_mod, nsym)
         if sym >= 0 {
             let sk: i64 = g_n_kind[sym]
+            chk_warn_deprecated(mut c, sym, e, c_sym_str(c, nsym))
             g_rp_a[e] = 0 - sym - 2
             if sk == NK_FN {
                 if (g_n_i0[sym] & FN_HAS_REQ) != 0 { c.out_req_unproved.push(sym) }
@@ -11378,6 +11441,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if mod_resolve_alias_sym(c.cur_mod, nsym) >= 0 { return TY_ANY }
         let var_en = mod_resolve_variant_sym(c.cur_mod, nsym)
         if var_en >= 0 {
+            chk_warn_deprecated(mut c, var_en, e, c_sym_str(c, nsym))
             if !chk_is_var_ambig(c.cur_mod, nsym) {
                 c.last_tn = g_n_sym0[var_en]
                 c.last_tnode = var_en + 1
@@ -12210,10 +12274,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if sym >= 0 {
                     is_known_callable = true
                     if g_n_kind[sym] == NK_FN { fn_node = sym }
+                    chk_warn_deprecated(mut c, sym, callee, c_sym_str(c, csym))
                 } else {
                     let ven = mod_resolve_variant_sym(c.cur_mod, csym)
                     if ven >= 0 {
                         is_known_callable = true
+                        chk_warn_deprecated(mut c, ven, callee, c_sym_str(c, csym))
                         if !chk_is_var_ambig(c.cur_mod, csym) { var_en_node = ven }
                     }
                 }
@@ -12773,6 +12839,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if recv_is_path && loc_find_sym(mut c, recv_sym) < 0 {
             let en = chk_resolve_enum_node(mut c, recv_sym)
             if en >= 0 {
+                if recv_sym != CS_SELF_UPPER && c_resolve_local_sym(mut c, c.cur_mod, recv_sym) != en {
+                    chk_warn_deprecated(mut c, en, e, c_sym_str(c, recv_sym))
+                }
                 let vnode = chk_find_enum_variant(en, msym)
                 if vnode >= 0 {
                     g_rp_a[e] = -1
@@ -13050,6 +13119,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if g_n_kind[p0] == NK_PARAM && g_n_i2[p0] != 0 { sig_skip_self = 1 }
             }
         }
+        // Method call deprecation check (module functions, impl methods, UI methods)
+        var method_decl: i64 = mod_fn_node
+        if method_decl < 0 { method_decl = static_impl_fn }
+        if method_decl < 0 { method_decl = impl_fn_node }
+        if method_decl < 0 { method_decl = ui_method }
+        chk_warn_deprecated(mut c, method_decl, e, c_sym_str(c, msym))
         var sfcl: i64 = if sig_fn_node >= 0 { ast_clen(sig_fn_node) } else { 0 }
         // `std.http.Response` has short overloads handled in mir_lower:
         //   html/text/json(body: str)  -> status defaults to 200 (shift param index by 1)
@@ -13845,6 +13920,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let tmod = mod_resolve_alias_sym(c.cur_mod, bsym)
                 if tmod >= 0 {
                     let sym = c_resolve_member_sym(mut c, tmod, fsym)
+                    chk_warn_deprecated(mut c, sym, e, c_sym_str(c, fsym))
                     if sym >= 0 && g_n_kind[sym] == NK_CONST { g_rp_a[e] = 0 - sym - 2 }
                     if sym < 0 {
                         c_diag_error(mut c, 
@@ -14996,6 +15072,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             }
         }
+        if enum_owner >= 0 {
+            chk_warn_deprecated(mut c, enum_owner, e, c_sym_str(c, ms))
+        } else {
+            chk_warn_deprecated(mut c, snode, e, c_sym_str(c, ssym))
+        }
         let n = ast_clen(e)
         var seen_syms = Vec.with_capacity(n)
         var lit_prov: i64 = 0
@@ -16007,6 +16088,30 @@ fn bind_match_pat_locals(mut c: ChkCtx, pat: i64, scrut_en: i64, scrut_tup: i64)
     }
     if k == NK_PAT_VARIANT {
         let vsym: i64 = g_n_sym0[pat]
+        let full_sym: i64 = g_n_sym1[pat]
+        if full_sym != vsym && full_sym > 0 {
+            let full = c_sym_str(c, full_sym)
+            let d1 = str.find(full, ".")
+            if d1 > 0 {
+                let seg0 = c_lookup_sym(str.slice(full, 0, d1))
+                let rest = str.slice(full, d1 + 1, str.len(full))
+                let d2 = str.find(rest, ".")
+                var pat_en: i64 = -1
+                if d2 > 0 {
+                    let tmod = mod_resolve_alias_sym(c.cur_mod, seg0)
+                    if tmod >= 0 {
+                        let m = c_resolve_member_sym(mut c, tmod, c_lookup_sym(str.slice(rest, 0, d2)))
+                        if m >= 0 && g_n_kind[m] == NK_ENUM { pat_en = m }
+                    }
+                } else {
+                    let m = c_resolve_local_sym(mut c, c.cur_mod, seg0)
+                    if m >= 0 && g_n_kind[m] == NK_ENUM { pat_en = m }
+                }
+                if pat_en >= 0 {
+                    chk_warn_deprecated(mut c, pat_en, pat, c_sym_str(c, g_n_sym0[pat_en]))
+                }
+            }
+        }
         var en = scrut_en
         if en < 0 {
             let ven = mod_resolve_variant_sym(c.cur_mod, vsym)
@@ -16105,6 +16210,9 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.cur_fn_is_drop = if g_n_sym0[f] == SYM_DROP { 1 } else { 0 }
     c.cur_self_split = 0
     c.cur_fn_is_generic_tmpl = if g_gp_map.contains(f) || (c.cur_owner_tnode >= 1 && g_gp_map.contains(c.cur_owner_tnode - 1)) { 1 } else { 0 }
+    let is_dyn_synth = (g_n_sym0[f] > 0 && str.starts_with(c_sym_str(c, g_n_sym0[f]), "__dyn_")) ||
+        (owner_sym > 0 && str.starts_with(c_sym_str(c, owner_sym), "__dyn_"))
+    c.cur_dep_suppress = if is_dyn_synth || ast_is_deprecated(f) || (c.cur_owner_tnode >= 1 && ast_is_deprecated(c.cur_owner_tnode - 1)) { 1 } else { 0 }
     c.cur_blk_depth = 0
     c.cur_arena_depth = 0
     c.arena_loc_marks.clear()
@@ -16406,6 +16514,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.cur_fn_ret_has_prov = 0
     c.cur_fn_is_drop = 0
     c.cur_fn_is_generic_tmpl = 0
+    c.cur_dep_suppress = 0
     c.cur_fn_ret_ty_node = -1
     c.cur_fn_ret_tnode = 0
     c.cur_fn_ret_tup = 0
@@ -16458,33 +16567,40 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
     c.gl_uid.clear()
     c.rb_task.push(task_idx)
     c.rb_task_s.push(c.rb_base)
+    c.cur_dep_suppress = 0
     if tk == CTASK_FN {
         check_fn_node(mut c, nid, owner)
         return
     }
     if tk == CTASK_SIGS {
         c.cur_mod = g_n_mod[nid]
+        let outer_dep = ast_is_deprecated(nid)
         var si: i64 = 0
         while si < ast_clen(nid) {
             let mf = ast_child(nid, si)
             if g_n_kind[mf] == NK_FN {
+                c.cur_dep_suppress = if outer_dep || ast_is_deprecated(mf) { 1 } else { 0 }
                 check_fn_sig_types(mut c, mf)
             }
             si += 1
         }
+        c.cur_dep_suppress = 0
         return
     }
     if tk == CTASK_STRUCT {
         c.cur_mod = g_n_mod[nid]
+        c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
         var fi: i64 = 0
         while fi < ast_clen(nid) {
             check_type_node(mut c, g_n_i0[ast_child(nid, fi)])
             fi += 1
         }
+        c.cur_dep_suppress = 0
         return
     }
     if tk == CTASK_ENUM {
         c.cur_mod = g_n_mod[nid]
+        c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
         var vi: i64 = 0
         while vi < ast_clen(nid) {
             let vn = ast_child(nid, vi)
@@ -16495,15 +16611,19 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
             }
             vi += 1
         }
+        c.cur_dep_suppress = 0
         return
     }
     if tk == CTASK_ALIAS {
         c.cur_mod = g_n_mod[nid]
+        c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
         check_type_node(mut c, g_n_i0[nid])
+        c.cur_dep_suppress = 0
         return
     }
     if tk == CTASK_GLOBAL {
         c.cur_mod = g_n_mod[nid]
+        c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
         c.cur_fn_node = -1
         c.cur_fn_has_ens = 0
         c.cur_fn_is_main_or_test = 0
@@ -17128,6 +17248,9 @@ pub fn check_module(mod_node: i64) -> i64 {
                     }
                 }
             }
+        }
+        else if k == NK_IMPL {
+            chk_warn_deprecated_impl_trait(mut c0, it)
         }
         else if k == NK_ENUM {
             let mid: i64 = g_n_mod[it]

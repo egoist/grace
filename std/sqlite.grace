@@ -10627,7 +10627,15 @@ fn sqlite_build_image_opts(db: Sqlite, page_size: i64, av_mode: i64, mut roots: 
 }
 
 fn sqlite_open_file(path: str, readonly: bool, auto_flush: bool) -> Sqlite {
-    var db = db_new_empty(pager_path(path), false, readonly, auto_flush)
+    let resolved = pager_path(path)
+    if str.len(resolved) == 0 {
+        var db = db_new_empty("", false, readonly, auto_flush)
+        db_set_err(mut db, SQLITE_CANTOPEN, "cannot open SQLite file: " + path)
+        db.valid = false
+        db.data_version = 1
+        return db
+    }
+    var db = db_new_empty(resolved, false, readonly, auto_flush)
     if !db_refresh(mut db) {
         if !readonly && db.last_code == SQLITE_BUSY {
             // Another connection holds a transient lock at open time; keep the
@@ -10666,7 +10674,16 @@ fn db_drop_image(mut db: Sqlite, next: Bytes) {
 }
 
 fn sqlite_open_snapshot(path: str) -> Sqlite {
-    var db = db_new_empty(pager_path(path), false, true, false)
+    let resolved = pager_path(path)
+    if str.len(resolved) == 0 {
+        var db = db_new_empty("", false, true, false)
+        db.pages.want = false
+        db_set_err(mut db, SQLITE_CANTOPEN, "cannot open SQLite file: " + path)
+        db.valid = false
+        db.data_version = 1
+        return db
+    }
+    var db = db_new_empty(resolved, false, true, false)
     db.pages.want = false
     db.valid = db_refresh(mut db) || db.last_code == SQLITE_BUSY
     db.data_version = 1

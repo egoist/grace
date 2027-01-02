@@ -497,6 +497,23 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 > **v0.5.7 Status (Pillar 8):**
 > - **Implemented:** **`@derive(Eq, Clone, Debug, Default, Json, Ord, Hash, Display, Pack, SoA, Abi.C)`** (`SoA` generates `<Name>SoA` columnar structs; `Clone` also works on generic types), **post-monomorphization generic `comptime for Type.fields(T)` reflection** (`val.(field)`, `comptime if`), **`@budget(max_steps: N, max_allocs: M)`** bounded execution, typed `const`/`comptime` evaluation, `include_str("path")` / `include_bytes("path")`, **user-defined `@tag_literal("tag")`** plus compile-time **`.rodata` regex bytecode NFA/DFA** (`re"...".is_match(s)`) and `sql"..."` static validation, unified `html { ... }` / `ui { ... }` View DSL, `--supercompile`, parallel self-hosted native compiler, **Wasm Component Model (`--emit component` with embedded WIT interface)**, **definition-level signature-firewalled BLAKE3 incremental cache (`compiler/incr_cache.grace` with reaching-test selection)** alongside whole-program caches (`.gfast`, `.gcheck`, `.gexe`), and built-in `grace bench` / `grace profile` / `grace lint --fix`.
 
+#### 8.3 Built-in Language Server (`grace lsp`, v0.4.0)
+`grace lsp` speaks JSON-RPC 2.0 over stdio with `Content-Length` framing. It maintains a per-URI open-document buffer (`textDocumentSync: 2` incremental UTF-16 edits mapped to UTF-8 byte offsets) and publishes package-policy-aware diagnostics on `didOpen` / `didChange`. Under Grace's *Zero Silent Cost, Zero Silent Danger* law, every capability is lexical + declaration-resolution based: comments, strings, char literals and shadowed local bindings are excluded, and unanswered requests return `null` or `[]` rather than fabricated symbols.
+
+| LSP capability | Advertised key | Method / semantics |
+| --- | --- | --- |
+| Incremental sync | `textDocumentSync: 2` | `didOpen` / `didChange` / `didClose`; UTF-16 `range` edits applied to the UTF-8 buffer, full-text edits also supported |
+| Diagnostics | (server push) | `textDocument/publishDiagnostics` with `package.grace` policy checks, bounded to active buffer offsets |
+| Completion | `completionProvider` (`[".", ":"]`) | `textDocument/completion`: keywords + top-level/package declarations filtered by identifier prefix |
+| Rename | `renameProvider: true` | `textDocument/rename`: whole-word edits in the active document, skipping strings/comments and rejecting invalid identifiers |
+| Definition / Hover | `definitionProvider`, `hoverProvider` | `textDocument/definition`, `textDocument/hover`: declaration header lookup through the open buffer and bounded package files |
+| Document symbols | `documentSymbolProvider: true` | `textDocument/documentSymbol`: top-level and `extern` block declarations with precise UTF-16 ranges |
+| Formatting | `documentFormattingProvider: true` | `textDocument/formatting`: canonical 4-space replacement over the full original buffer |
+| References | `referencesProvider: true` | `textDocument/references`: exact occurrences of the declaration resolved by definition/rename rules; honors `context.includeDeclaration` (including `extern` blocks); skips strings, comments, char literals, other declarations, unrelated open files that declare the same top-level name, and shadowed single/multi-line parameter/`let [mut]`/`var [mut]`/`for [take]` bindings (while scanning `let x = x()` RHS before binding); `[]` when unresolved |
+| Workspace symbols | `workspaceSymbolProvider: true` | `workspace/symbol`: case-insensitive substring filter over top-level and `impl`-method declarations (including next-line `{` `impl` blocks) in currently open session documents; deduplicated by `(uri, line, column, name)`, capped at 120 items |
+
+Cross-package semantic rename and stdlib navigation remain post-v0.5; `tools/lsp_smoke.py` is the end-to-end verification gate for all advertised capabilities.
+
 ---
 
 ## 4. Language Surface Reference (Concise Grammar & Idioms)

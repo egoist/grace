@@ -284,6 +284,14 @@ pub static mut g_derive_syms: Vec    = 0    // trait SymIds
 pub static mut g_derive_st: Vec      = 0    // span starts
 pub static mut g_derive_en: Vec      = 0    // span ends
 
+// `@deprecated` side table (zero cost when absent): item_node_id -> deprecation metadata
+pub static mut g_ast_has_deprecated: i64 = 0
+pub static mut g_deprecated_map: HashMap = 0    // item_node_id -> index in g_deprecated_*
+pub static mut g_deprecated_reason: StrVec = 0  // optional reason ("" when omitted)
+pub static mut g_deprecated_name: StrVec = 0    // optional display name override (unmangled generic name)
+pub static mut g_deprecated_st: Vec = 0         // attribute span start
+pub static mut g_deprecated_en: Vec = 0         // attribute span end
+
 // ---------------------------------------------------------------------------
 // Global Zero-Allocation String Interner (`SymId: i64`, 0 == "")
 // ---------------------------------------------------------------------------
@@ -352,6 +360,7 @@ pub static mut SYM_LINK: i64 = 0
 pub static mut SYM_VALUE: i64 = 0
 pub static mut SYM_REPR: i64 = 0
 pub static mut SYM_DERIVE: i64 = 0
+pub static mut SYM_DEPRECATED: i64 = 0
 pub static mut SYM_JSON_CAP: i64 = 0
 pub static mut SYM_C_UPPER: i64 = 0
 pub static mut SYM_C_LOWER: i64 = 0
@@ -1051,6 +1060,7 @@ pub fn sym_init() {
     SYM_VALUE = sym_intern_str("value")
     SYM_REPR = sym_intern_str("repr")
     SYM_DERIVE = sym_intern_str("derive")
+    SYM_DEPRECATED = sym_intern_str("deprecated")
     SYM_JSON_CAP = sym_intern_str("Json")
     SYM_C_UPPER = sym_intern_str("C")
     SYM_C_LOWER = sym_intern_str("c")
@@ -1735,6 +1745,12 @@ pub fn ast_init() {
         g_ast_has_checked_conv = 0
         g_ast_has_err_union = 0
         g_ast_has_tag_lit = 0
+        g_ast_has_deprecated = 0
+        g_deprecated_map.clear()
+        g_deprecated_reason.clear()
+        g_deprecated_name.clear()
+        g_deprecated_st.clear()
+        g_deprecated_en.clear()
         g_ast_eff_params.clear()
         g_ast_origin_params.clear()
         g_ast_for_take.clear()
@@ -1883,6 +1899,12 @@ pub fn ast_init() {
     g_ast_has_checked_conv = 0
     g_ast_has_err_union    = 0
     g_ast_has_tag_lit      = 0
+    g_ast_has_deprecated   = 0
+    g_deprecated_map       = HashMap.with_capacity(4)
+    g_deprecated_reason    = StrVec.with_capacity(4)
+    g_deprecated_name      = StrVec.with_capacity(4)
+    g_deprecated_st        = Vec.with_capacity(4)
+    g_deprecated_en        = Vec.with_capacity(4)
     g_ast_eff_params       = HashSet.with_capacity(8)
     g_ast_origin_params    = HashSet.with_capacity(8)
     g_ast_for_take         = HashSet.with_capacity(8)
@@ -1938,6 +1960,46 @@ pub fn ast_attach_derives(node_id: i64, start_idx: i64, count: i64) {
     g_derive_map.insert(node_id, start_idx)
     g_derive_len.insert(node_id, count)
     g_ast_has_derive = 1
+}
+
+pub fn ast_mark_deprecated(node_id: i64, reason: str, st: i64, en: i64) {
+    ast_mark_deprecated_named(node_id, reason, st, en, "")
+}
+
+pub fn ast_mark_deprecated_named(node_id: i64, reason: str, st: i64, en: i64, orig_name: str) {
+    if node_id < 0 || g_deprecated_map.contains(node_id) { return }
+    let idx = g_deprecated_st.len()
+    g_deprecated_map.insert(node_id, idx)
+    g_deprecated_reason.push(reason)
+    g_deprecated_name.push(orig_name)
+    g_deprecated_st.push(st)
+    g_deprecated_en.push(en)
+    g_ast_has_deprecated = 1
+}
+
+pub fn ast_propagate_deprecated(src_id: i64, dst_id: i64) {
+    if src_id < 0 || dst_id < 0 || !ast_is_deprecated(src_id) { return }
+    let idx = g_deprecated_map.get_or(src_id, -1)
+    if idx < 0 { return }
+    var orig = g_deprecated_name.get(idx)
+    if str.len(orig) == 0 && g_n_sym0[src_id] > 0 {
+        orig = sym_str(g_n_sym0[src_id])
+    }
+    ast_mark_deprecated_named(dst_id, g_deprecated_reason.get(idx), g_deprecated_st[idx], g_deprecated_en[idx], orig)
+}
+
+pub fn ast_is_deprecated(node_id: i64) -> bool {
+    node_id >= 0 && g_ast_has_deprecated != 0 && g_deprecated_map.contains(node_id)
+}
+
+pub fn ast_deprecated_reason(node_id: i64) -> str {
+    if !ast_is_deprecated(node_id) { return "" }
+    g_deprecated_reason.get(g_deprecated_map.get_or(node_id, 0))
+}
+
+pub fn ast_deprecated_name(node_id: i64) -> str {
+    if !ast_is_deprecated(node_id) { return "" }
+    g_deprecated_name.get(g_deprecated_map.get_or(node_id, 0))
 }
 
 pub fn ast_parallel_grow(total_nodes: i64, total_ch: i64) -> i64 {

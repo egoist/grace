@@ -1288,6 +1288,7 @@ fn mono_lower_nonstruct_impl(impl_node: i64, target_ty: i64, cur_mod: i64) {
                 let new_fn = ast_new_sym(NK_FN, st, en, g_n_i0[mf] | FN_PUB, new_rty, -1, new_tty, fn_sym, 0)
                 ast_set_children(new_fn, pkids)
                 if g_ast_tail_fns.contains(mf) { g_ast_tail_fns.insert(new_fn, 1) }
+                ast_propagate_deprecated(mf, new_fn)
                 g_cur_parse_mod = saved
 
                 g_m_ns_mth_sym.insert(mkey, fn_sym)
@@ -1598,6 +1599,11 @@ fn mono_ty_is_must(ty: i64, cur_mod: i64, depth: i64) -> bool {
 
 /// Read-only lookup from a monomorphized struct/enum `SymId` to its original
 /// generic template AST node ID (or `-1` if not monomorphized). Safe under `par_run`.
+pub fn mono_dyn_trait_node(dsym: i64) -> i64 {
+    if g_m_dyn_trait_of_sym == 0 || dsym <= 0 { return -1 }
+    g_m_dyn_trait_of_sym.get_or(dsym, -1)
+}
+
 pub fn mono_origin_tmpl_ro(csym: i64) -> i64 {
     if g_m_inited == 0 || csym <= 0 { return -1 }
     g_m_origin_tmpl.get_or(csym, -1)
@@ -1682,6 +1688,7 @@ fn mono_instantiate_struct(tmpl_id: i64, cargs: Vec, use_mod: i64, st: i64, en: 
 
     // Create concrete NK_STRUCT shell & register IMMEDIATELY (allows recursive structs!)
     let snode = ast_new_sym(NK_STRUCT, g_n_start[tmpl_id], g_n_end[tmpl_id], g_n_i0[tmpl_id] | STRUCT_PUB, 0, 0, 0, csym, 0)
+    ast_propagate_deprecated(tmpl_id, snode)
     g_m_struct_by_sym.insert(csym, snode)
     mono_register_generated_sym(tmod, csym, snode)
 
@@ -1758,6 +1765,7 @@ fn mono_instantiate_enum(tmpl_id: i64, cargs: Vec, use_mod: i64, st: i64, en: i6
 
     // Create concrete NK_ENUM & register IMMEDIATELY (allows recursive generic enums!)
     let enode = ast_new_sym(NK_ENUM, g_n_start[tmpl_id], g_n_end[tmpl_id], g_n_i0[tmpl_id] | 1, 0, 0, 0, csym, 0)
+    ast_propagate_deprecated(tmpl_id, enode)
     g_m_enum_by_sym.insert(csym, enode)
     mono_register_generated_sym(tmod, csym, enode)
 
@@ -1825,6 +1833,7 @@ fn mono_clone_fn_header(tmpl_fn: i64, new_name_sym: i64, new_owner_sym: i64, def
     let fn_node = ast_new_sym(NK_FN, g_n_start[tmpl_fn], g_n_end[tmpl_fn], g_n_i0[tmpl_fn] | FN_PUB, new_rty, -1, new_tty, new_name_sym, new_owner_sym)
     ast_set_children(fn_node, kids)
     if g_ast_tail_fns.contains(tmpl_fn) { g_ast_tail_fns.insert(fn_node, 1) }
+    ast_propagate_deprecated(tmpl_fn, fn_node)
     g_mono_inst.insert(fn_node)
     g_cur_parse_mod = saved
     fn_node
@@ -1952,6 +1961,7 @@ fn mono_instantiate_one_impl(imp: i64, conc_ty: i64, use_mod: i64, pnames: Vec, 
                     if has_self { mono_rewrite_prov_self(free_rty) }
                     let free_fn = ast_new_sym(NK_FN, g_n_start[mf], g_n_end[mf], g_n_i0[mf] | FN_PUB, free_rty, -1, g_n_i3[mf], fn_sym, 0)
                     ast_set_children(free_fn, pkids)
+                    ast_propagate_deprecated(mf, free_fn)
                     g_cur_parse_mod = saved2
 
                     g_m_ns_mth_sym.insert(mkey, fn_sym)
@@ -4856,6 +4866,7 @@ fn mono_emit_dyn_dispatch_impls() {
 
                     let dfn = ast_new_sym(NK_FN, st, en, FN_PUB, rty, body_blk, tty, msym, dsym)
                     ast_set_children(dfn, pkids)
+                    ast_propagate_deprecated(tm, dfn)
                     mkids.push(dfn)
                     g_m_conc_impl_mth.insert(mono_key(dsym, msym), dfn)
                 }
