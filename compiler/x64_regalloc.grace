@@ -3256,8 +3256,11 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
     reset_vec_val(mut res.lv_reg, n_lv, -1)
 
     let xmm_limit = if needs_xmm2_scratch { SCRATCH_XMM2 } else { SCRATCH_XMM0 }
+    // Darwin C-ABI callbacks always keep an RBP frame to reload Grace's thread
+    // pointer, so RBP must stay reserved as the frame pointer.
     let can_try_rbp =
         !preserve_fp &&
+        !darwin_cb_tls &&
         res.alloca_iids.len() == 0 &&
         !needs_frame_scratch &&
         p_int_idx <= 6 &&
@@ -3371,7 +3374,6 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
     let push_pop_frame =
         !omit_fp &&
-        !darwin_cb_tls &&
         can_try_rbp &&
         num_spills == 0
 

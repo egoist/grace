@@ -10,6 +10,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **API stability & deprecation policy (`CONTRIBUTING.md`, `docs/api-stability.md`):** defines pre-1.0 version commitments, Stable/Experimental/Internal API tiers, the deprecation workflow, breaking-change labels, production pinning (`bootstrap/SHA256SUMS`, `grace.lock`), and what each verification gate checks.
 
 ### Fixed
+- **macOS x86-64 `extern "C"` / `@export` function frames:** the x86-64 register allocator no longer hands out `RBP` as a general-purpose register in Darwin C-ABI functions, which always keep an `RBP` frame to reload Grace's thread pointer. Such functions with five or more values live across a call (for example one taking two 16-byte structs) previously clobbered their frame pointer and crashed with `SIGSEGV` on return. Covered by `tests/native_macho_tests.grace` and `tests/c_abi_struct_byval_tests.grace`.
 - **SIMD JSON string scan bounds:** `std.json_pure` `scan_str_raw` / `scan_str_bytes` now clamp `start` and `end` to `[0, len]` before `u8x32` loads, removing an out-of-bounds heap read that made `-O0` and `--release` differ under `grace opt-check` on oversized `end` inputs.
 
 ### Security
