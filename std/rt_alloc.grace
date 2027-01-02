@@ -417,14 +417,15 @@ const TC_STR_ACT_OFF:    i64 = 1928
 const TC_STR_EPOCH_OFF:  i64 = 1936
 
 // String cache epochs at `g_alloc_meta + META_STR_OFF`: 64 counters, one per cache line, for
-// lengths below STR_BIG_LEN, then 64 more for longer ones. An address picks its counter.
+// lengths below STR_BIG_LEN, then 512 packed ones for longer lengths, where a shared counter costs
+// a long rescan. An address picks its counter.
 //   odd:  a thread may hold a length stored under this value
 //   even: no slot can match it, so a free has nothing to do
 // Storing a length makes the counter odd. Freeing or reallocating a block advances an odd counter
 // before the address can be reused, so a length another thread stored for it stops matching.
 const META_STR_OFF:      i64 = 4096
-const META_STR_BIG:      i64 = 4096
-const META_MAP_SIZE:     i64 = OS_PAGE_SIZE + 8192
+const META_STR_BIG_OFF:  i64 = 8192
+const META_BYTES:        i64 = 12288
 const STR_BIG_LEN:       i64 = 4096
 
 // Lazily mapped metadata page: 19 cache-line-aligned (64B) class descriptors.
@@ -736,14 +737,15 @@ fn rt_alloc_med(bytes: i64, need_zero: bool) -> i64 {
 fn rt_alloc_ensure_meta() -> i64 {
     let m = __atomic.load(__mem.addr_of(g_alloc_meta))
     if m != 0 { return m }
-    let page = os_map(META_MAP_SIZE)
+    let size = (META_BYTES + OS_PAGE_SIZE - 1) & (~(OS_PAGE_SIZE - 1))
+    let page = os_map(size)
     if page == 0 {
         grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to map allocator metadata"))
     }
     if __atomic.cas(__mem.addr_of(g_alloc_meta), 0, page) != 0 {
         return page
     }
-    let _ = os_unmap(page, META_MAP_SIZE)
+    let _ = os_unmap(page, size)
     __atomic.load(__mem.addr_of(g_alloc_meta))
 }
 
@@ -1338,10 +1340,12 @@ fn rt_tcache_spill(tc: i64, cls: i64) {
     rt_alloc_unlock(desc)
 }
 
-/// The epoch counter for a length below `STR_BIG_LEN` at `ptr`; add `META_STR_BIG` for a longer one.
+/// The epoch counter for the length of a string at `ptr`; `big` is for lengths from `STR_BIG_LEN`.
 @inline
-fn rt_str_epoch_at(meta: i64, ptr: i64) -> i64 {
-    let h = (ptr >> 4) ^ (ptr >> 10) ^ (ptr >> 16) ^ (ptr >> 22)
+fn rt_str_epoch_at(meta: i64, ptr: i64, big: bool) -> i64 {
+    // Multiplying spreads blocks at a fixed distance. A 47-bit address keeps the product below 2^63.
+    let h = (((ptr >> 4) & 0x7FFFFFFFFFF) * 0x9E379) >> 20
+    if big { return meta + META_STR_BIG_OFF + ((h & 511) << 3) }
     meta + META_STR_OFF + ((h & 63) << 6)
 }
 
@@ -1359,9 +1363,8 @@ fn rt_str_epoch_retire(ptr: i64, big: bool) {
     // Without metadata no length was ever stored.
     let meta = __atomic.load(__mem.addr_of(g_alloc_meta))
     if meta == 0 { return }
-    let cell = rt_str_epoch_at(meta, ptr)
-    rt_str_epoch_advance(cell)
-    if big { rt_str_epoch_advance(cell + META_STR_BIG) }
+    rt_str_epoch_advance(rt_str_epoch_at(meta, ptr, false))
+    if big { rt_str_epoch_advance(rt_str_epoch_at(meta, ptr, true)) }
 }
 
 /// Returns an odd epoch to store a length under.
@@ -1410,8 +1413,7 @@ pub fn rt_str_cache_put(ptr: i64, len: i64) {
         __mem.store_i64(tc, TC_STR_IDX_OFF, (state & 2) | ((lo ^ 1) & 1))
         slot_idx = lo
     }
-    var cell = rt_str_epoch_at(rt_alloc_ensure_meta(), ptr)
-    if len >= STR_BIG_LEN { cell += META_STR_BIG }
+    let cell = rt_str_epoch_at(rt_alloc_ensure_meta(), ptr, len >= STR_BIG_LEN)
     let slot = base + (slot_idx << 4)
     __mem.store_i64(slot, 0, ptr)
     __mem.store_i64(slot, 8, len)
@@ -1440,8 +1442,7 @@ pub fn rt_str_len_long(s: i64) -> i64 {
         else if __mem.load_i64(base, 48) == s { idx = 3 }
         if idx >= 0 && s != 0 {
             let hit = __mem.load_i64(base + (idx << 4), 8)
-            var cell = rt_str_epoch_at(__atomic.load(__mem.addr_of(g_alloc_meta)), s)
-            if hit >= STR_BIG_LEN { cell += META_STR_BIG }
+            let cell = rt_str_epoch_at(__atomic.load(__mem.addr_of(g_alloc_meta)), s, hit >= STR_BIG_LEN)
             // Another thread may have freed the block since: the epoch check comes last.
             if __atomic.load(cell) == __mem.load_i64(tc + TC_STR_EPOCH_OFF + (idx << 3), 0) {
                 return hit

@@ -261,7 +261,28 @@ fn kept_after_frees(len: i64, bytes: i64) -> i64 {
     kept
 }
 
+// Blocks over 1 MiB are mapped one by one, often side by side at this distance. Counts, over 39
+// pairs, how often freeing one keeps the length cached for the next.
+fn kept_after_neighbor_free() -> i64 {
+    let len: i64 = 1064943
+    var held: Vec[i64] = []
+    var i: i64 = 0
+    while i < 40 { held.push(grace_alloc(len + 1)); i += 1 }
+    var kept: i64 = 0
+    i = 1
+    while i < 40 {
+        write_cstr(held[i], 35, 69)
+        rt_str_cache_put(held[i], len)
+        grace_free(held[i - 1])
+        if rt_str_len(held[i]) == len { kept += 1 }
+        i += 1
+    }
+    grace_free(held[39])
+    kept
+}
+
 test "freeing other blocks keeps most cached lengths" {
+    assert kept_after_neighbor_free() >= 36
     assert kept_after_frees(40, 64) > 150
     assert kept_after_frees(5000, 5000) > 150
     // Blocks too small for a long string never drop a long string's length.
