@@ -32,6 +32,7 @@ tests/pkg_grants_transitive_tests.grace
 tests/pkg_grant_lock_tests.grace
 tests/pkg_grant_perhop_tests.grace
 tests/pkg_grant_graph_tests.grace
+tests/pkg_dep_import_confine_tests.grace
 tests/post_v05_diagnostics_tests.grace
 tests/stdlib_signature_tests.grace
 "

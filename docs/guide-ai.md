@@ -76,7 +76,7 @@ Run the smallest command that answers the current question. Diagnostics go to st
 | Optimized build | `grace build file.grace --release -o out` | Native executable; bounds and other safety traps remain active |
 | Proof audit | `grace build file.grace --verify-proofs` | Keeps every check the prover removed and reports a wrong proof |
 
-A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. Fix the first error and re-run; later errors are often consequences of the first one.
+A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. When an unresolved name is close to one in scope (a local, top-level declaration, `use` alias, glob-imported item, field, enum variant, `impl` method or builtin), the `= help:` line names it directly: `= help: did you mean \`read_text\`?`. Fix the first error and re-run; later errors are often consequences of the first one.
 
 Tests are ordinary functions with `assert`:
 

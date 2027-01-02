@@ -1001,6 +1001,87 @@ pub fn pkg_ast_format_error(pkg_root: str, ast: PkgAst) -> str {
     pkg_ast_format_path_error(mpath, ast)
 }
 
+pub fn pkg_norm_slashes(p: str) -> str {
+    var s = str.replace_all(p, "\\", "/")
+    if str.len(s) >= 2 && str.byte_at(s, 1) == 58 {
+        let b0 = str.byte_at(s, 0)
+        if b0 >= 97 && b0 <= 122 {
+            var sb = StringBuilder.with_capacity(str.len(s))
+            sb.push_byte(b0 - 32)
+            sb.push_str(str.slice(s, 1, str.len(s)))
+            s = sb.finish()
+        }
+    }
+    while str.len(s) > 1 && str.ends_with(s, "/") {
+        s = str.slice(s, 0, str.len(s) - 1)
+    }
+    s
+}
+
+pub fn pkg_is_abs_path(p: str) -> bool {
+    if str.len(p) == 0 { return false }
+    let b0 = str.byte_at(p, 0)
+    if b0 == 47 || b0 == 92 { return true }
+    str.len(p) >= 2 && str.byte_at(p, 1) == 58
+}
+
+/// True when the real path of `path`, symlinks followed, is strictly inside directory `dir`.
+pub fn pkg_real_inside(path: str, dir: str) -> bool with fs.Read {
+    let rd = pkg_norm_slashes(fs.realpath(dir))
+    let rp = pkg_norm_slashes(fs.realpath(path))
+    if str.len(rd) == 0 || str.len(rp) == 0 || str.eq(rp, rd) { return false }
+    if str.eq(rd, "/") { return str.starts_with(rp, "/") }
+    str.starts_with(rp, str.concat(rd, "/"))
+}
+
+/// True when the real path of `path`, symlinks followed, equals or lies inside directory `dir`.
+pub fn pkg_real_eq_or_inside(path: str, dir: str) -> bool with fs.Read {
+    let rd = pkg_norm_slashes(fs.realpath(dir))
+    let rp = pkg_norm_slashes(fs.realpath(path))
+    if str.len(rd) == 0 || str.len(rp) == 0 { return false }
+    if str.eq(rp, rd) { return true }
+    if str.eq(rd, "/") { return str.starts_with(rp, "/") }
+    str.starts_with(rp, str.concat(rd, "/"))
+}
+
+fn pkg_dep_file_ok(cand: str, dep_dir: str) -> bool with fs.Read {
+    fs.is_file(cand) && pkg_real_inside(cand, dep_dir)
+}
+
+pub fn pkg_path_escapes_lexically(rel: str) -> bool {
+    if pkg_is_abs_path(rel) { return true }
+    let norm = str.replace_all(rel, "\\", "/")
+    let parts = str.split(norm, "/")
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < parts.len() {
+        let seg = parts.get(i)
+        if str.eq(seg, "..") {
+            depth -= 1
+            if depth < 0 { return true }
+        } else if str.len(seg) > 0 && !str.eq(seg, ".") {
+            depth += 1
+        }
+        i += 1
+    }
+    false
+}
+
+fn pkg_ast_fail_result(msg: str) -> PkgAst {
+    PkgAst {
+        ok: false,
+        err: str.concat("", msg),
+        err_line: 1,
+        root: -1,
+        kinds: Vec[i64].new(),
+        texts: StrVec.new(),
+        lines: Vec[i64].new(),
+        kstart: Vec[i64].new(),
+        kcount: Vec[i64].new(),
+        kids: Vec[i64].new(),
+    }
+}
+
 /// Loads and strictly parses `<pkg_root>/package.grace` with no mutable global state.
 /// Missing manifests return an empty valid `Package {}` AST; malformed manifests
 /// return `ast.ok == false` with `ast.err` and `ast.err_line` populated.
@@ -1010,6 +1091,39 @@ pub fn pkg_ast_load(pkg_root: str) -> PkgAst with fs.Read {
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return empty }
     pkg_ast_parse_kind(fs.read_text(mpath), "Package")
+}
+
+/// Loads `<pkg_root>/package.grace` for a dependency directory, rejecting any
+/// manifest whose resolved realpath escapes `pkg_root` (e.g. an outward symlink).
+pub fn pkg_ast_load_confined(pkg_root: str) -> PkgAst with fs.Read {
+    let empty = pkg_ast_parse_kind("Package {}", "Package")
+    if str.len(pkg_root) == 0 { return empty }
+    let mpath = fs.path_join(pkg_root, "package.grace")
+    if fs.is_symlink(mpath) || fs.exists(mpath) {
+        if !pkg_real_inside(mpath, pkg_root) {
+            return pkg_ast_fail_result("dependency `package.grace` resolves outside the dependency directory")
+        }
+        if !fs.is_file(mpath) {
+            return pkg_ast_fail_result("dependency `package.grace` is not a readable file")
+        }
+        return pkg_ast_parse_kind(fs.read_text(mpath), "Package")
+    }
+    empty
+}
+
+/// Computes the BLAKE3 manifest rev tag for a path dependency directory after
+/// verifying confinement (`pkg_real_inside`) before any `fs.read_text`.
+/// Returns `""` if `<dir>/package.grace` escapes `dir` or is unreadable,
+/// `"b3:local"` when no manifest exists, or `"b3:<16-hex>"` otherwise.
+fn pkg_confined_manifest_b3_rev(dir: str) -> str with fs.Read {
+    let pm = fs.path_join(dir, "package.grace")
+    if !fs.is_symlink(pm) && !fs.exists(pm) {
+        return "b3:local"
+    }
+    if !pkg_real_inside(pm, dir) || !fs.is_file(pm) {
+        return ""
+    }
+    str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
 }
 
 /// Validates `<pkg_root>/package.grace` (printing `error[manifest_parse]` to stderr
@@ -1171,6 +1285,28 @@ pub fn pkg_find_root(start_path: str) -> str with fs.Read {
     var steps: i64 = 0
     while str.len(dir) > 0 && steps < 16 {
         if fs.is_file(fs.path_join(dir, "package.grace")) {
+            return dir
+        }
+        let parent = fs.path_parent(dir)
+        if str.len(parent) == 0 || str.eq(parent, dir) { break }
+        dir = parent
+        steps += 1
+    }
+    ""
+}
+
+/// Discovers the nearest enclosing `package.grace` without climbing above `bound_dir`
+/// (checked by canonical realpath). When `bound_dir` is empty, behaves like `pkg_find_root`.
+pub fn pkg_find_root_bounded(start_path: str, bound_dir: str) -> str with fs.Read {
+    if str.len(bound_dir) == 0 { return pkg_find_root(start_path) }
+    var dir: str = if str.len(start_path) == 0 { sys.cwd() } else { fs.abs_path(start_path) }
+    if fs.is_file(dir) { dir = fs.path_parent(dir) }
+
+    var steps: i64 = 0
+    while str.len(dir) > 0 && steps < 16 {
+        if !pkg_real_eq_or_inside(dir, bound_dir) { break }
+        let mpath = fs.path_join(dir, "package.grace")
+        if fs.is_symlink(mpath) || fs.exists(mpath) {
             return dir
         }
         let parent = fs.path_parent(dir)
@@ -1537,9 +1673,7 @@ fn pkg_git_cache_dir_ro(alias: str, url: str, target_ref: str) -> str {
 
 fn pkg_dep_dir_ro(pkg_root: str, alias: str, kind: str, spec: str, gref: str, locked: Dict) -> str with fs.Read {
     if str.eq(kind, "path") {
-        let is_abs = str.starts_with(spec, "/") ||
-            (str.len(spec) >= 2 && str.byte_at(spec, 1) == 58)
-        if is_abs { return str.concat(spec, "") }
+        if pkg_is_abs_path(spec) { return str.concat(spec, "") }
         return fs.abs_path(fs.path_join(pkg_root, spec))
     }
     if str.eq(kind, "git") {
@@ -1567,9 +1701,7 @@ fn pkg_dep_dir_with_root_lock(
     in_dep: bool
 ) -> str with fs.Read {
     if str.eq(kind, "path") {
-        let is_abs = str.starts_with(spec, "/") ||
-            (str.len(spec) >= 2 && str.byte_at(spec, 1) == 58)
-        if is_abs { return str.concat(spec, "") }
+        if pkg_is_abs_path(spec) { return str.concat(spec, "") }
         return fs.abs_path(fs.path_join(pkg_root, spec))
     }
     if str.eq(kind, "git") {
@@ -1612,24 +1744,31 @@ pub struct PkgModRes {
     pub path: str,
     pub dep_alias: str,
     pub pkg_root: str,
+    // Directory of the declared dependency `path` was found in; empty when not found through `deps:`.
+    pub dep_dir: str,
     pub err: str,
 }
 
 // Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
-// using `root_pkg`'s `grace.lock` and `parent_chain` (e.g. `"foreign"`) so transitive git hops
-// resolve to the exact attested cache directory and ignore any intermediate `<dep>/grace.lock`.
-pub fn pkg_resolve_module_with_context(
+// bounded to `dep_bound` (when non-empty) so a manifest-less dependency never climbs to an
+// enclosing package's manifest. Enforces realpath confinement inside `dep_dir` for all `deps:`
+// entrypoints, submodules, and dependency manifests.
+pub fn pkg_resolve_module_with_context_bounded(
     use_path: str,
     from_dir: str,
     root_pkg: str,
-    parent_chain: str
+    parent_chain: str,
+    dep_bound: str
 ) -> PkgModRes with fs.Read {
-    let pkg_root = pkg_find_root(from_dir)
-    if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "", err: "" } }
+    let pkg_root = pkg_find_root_bounded(from_dir, dep_bound)
+    if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "", dep_dir: "", err: "" } }
+    if str.len(dep_bound) > 0 && !pkg_real_eq_or_inside(pkg_root, dep_bound) {
+        return PkgModRes { path: "", dep_alias: "", pkg_root: "", dep_dir: "", err: "" }
+    }
 
-    let ast = pkg_ast_load(pkg_root)
+    let ast = if str.len(dep_bound) > 0 { pkg_ast_load_confined(pkg_root) } else { pkg_ast_load(pkg_root) }
     if !ast.ok {
-        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: pkg_ast_format_error(pkg_root, ast) }
+        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: pkg_ast_format_error(pkg_root, ast) }
     }
 
     let dot = str.find(use_path, ".")
@@ -1647,13 +1786,13 @@ pub fn pkg_resolve_module_with_context(
     var refs = StrVec.with_capacity(8)
     pkg_ast_read_deps(ast, mut aliases, mut kinds, mut specs, mut refs)
 
-    let in_dep = str.len(parent_chain) > 0 ||
+    let in_dep = str.len(dep_bound) > 0 || str.len(parent_chain) > 0 ||
         (str.len(root_pkg) > 0 && !str.eq(fs.abs_path(root_pkg), fs.abs_path(pkg_root)))
     var i: i64 = 0
     while i < aliases.len() {
         if str.eq(aliases.get(i), head) {
             let kind = kinds.get(i)
-            if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" } }
+            if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
             let chain_alias = if str.len(parent_chain) > 0 {
                 str.concat(parent_chain, str.concat("/", head))
             } else {
@@ -1663,38 +1802,46 @@ pub fn pkg_resolve_module_with_context(
                 pkg_root, head, chain_alias, kind, specs.get(i), refs.get(i), root_pkg, in_dep
             )
             if str.len(dep_dir) == 0 || !fs.is_dir(dep_dir) {
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
             }
-            let dep_ast = pkg_ast_load(dep_dir)
+            let dep_ast = pkg_ast_load_confined(dep_dir)
             if !dep_ast.ok {
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: pkg_ast_format_error(dep_dir, dep_ast) }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: pkg_ast_format_error(dep_dir, dep_ast) }
             }
             if str.len(tail) == 0 {
                 let dep_entry = pkg_ast_read_entry(dep_ast)
                 if str.len(dep_entry) > 0 {
+                    if pkg_path_escapes_lexically(dep_entry) {
+                        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+                    }
                     let p0 = fs.path_join(dep_dir, dep_entry)
-                    if fs.is_file(p0) { return PkgModRes { path: p0, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                    if !pkg_real_inside(p0, dep_dir) {
+                        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+                    }
+                    if fs.is_file(p0) {
+                        return PkgModRes { path: p0, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" }
+                    }
                 }
                 let p1 = fs.path_join(dep_dir, "src/lib.grace")
-                if fs.is_file(p1) { return PkgModRes { path: p1, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if pkg_dep_file_ok(p1, dep_dir) { return PkgModRes { path: p1, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p2 = fs.path_join(dep_dir, "lib.grace")
-                if fs.is_file(p2) { return PkgModRes { path: p2, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if pkg_dep_file_ok(p2, dep_dir) { return PkgModRes { path: p2, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p3 = fs.path_join(dep_dir, str.concat("src/", str.concat(head, ".grace")))
-                if fs.is_file(p3) { return PkgModRes { path: p3, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if pkg_dep_file_ok(p3, dep_dir) { return PkgModRes { path: p3, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p4 = fs.path_join(dep_dir, str.concat(head, ".grace"))
-                if fs.is_file(p4) { return PkgModRes { path: p4, dep_alias: head, pkg_root: pkg_root, err: "" } }
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+                if pkg_dep_file_ok(p4, dep_dir) { return PkgModRes { path: p4, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
             }
             let rel_sl = str.replace_all(tail, ".", "/")
             let c1 = fs.path_join(dep_dir, str.concat("src/", str.concat(rel_sl, ".grace")))
-            if fs.is_file(c1) { return PkgModRes { path: c1, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if pkg_dep_file_ok(c1, dep_dir) { return PkgModRes { path: c1, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c2 = fs.path_join(dep_dir, str.concat("src/", fs.path_join(rel_sl, "mod.grace")))
-            if fs.is_file(c2) { return PkgModRes { path: c2, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if pkg_dep_file_ok(c2, dep_dir) { return PkgModRes { path: c2, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c3 = fs.path_join(dep_dir, str.concat(rel_sl, ".grace"))
-            if fs.is_file(c3) { return PkgModRes { path: c3, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if pkg_dep_file_ok(c3, dep_dir) { return PkgModRes { path: c3, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c4 = fs.path_join(dep_dir, fs.path_join(rel_sl, "mod.grace"))
-            if fs.is_file(c4) { return PkgModRes { path: c4, dep_alias: head, pkg_root: pkg_root, err: "" } }
-            return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+            if pkg_dep_file_ok(c4, dep_dir) { return PkgModRes { path: c4, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
+            return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
         }
         i += 1
     }
@@ -1702,14 +1849,34 @@ pub fn pkg_resolve_module_with_context(
     // 2. Fallback: project-root-relative modules (`<pkg_root>/src/<mod>.grace` or `<pkg_root>/<mod>.grace`)
     let rel = str.replace_all(use_path, ".", "/")
     let s1 = fs.path_join(pkg_root, str.concat("src/", str.concat(rel, ".grace")))
-    if fs.is_file(s1) { return PkgModRes { path: s1, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s1) && (str.len(dep_bound) == 0 || pkg_real_inside(s1, dep_bound)) {
+        return PkgModRes { path: s1, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+    }
     let s2 = fs.path_join(pkg_root, str.concat("src/", fs.path_join(rel, "mod.grace")))
-    if fs.is_file(s2) { return PkgModRes { path: s2, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s2) && (str.len(dep_bound) == 0 || pkg_real_inside(s2, dep_bound)) {
+        return PkgModRes { path: s2, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+    }
     let s3 = fs.path_join(pkg_root, str.concat(rel, ".grace"))
-    if fs.is_file(s3) { return PkgModRes { path: s3, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s3) && (str.len(dep_bound) == 0 || pkg_real_inside(s3, dep_bound)) {
+        return PkgModRes { path: s3, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+    }
     let s4 = fs.path_join(pkg_root, fs.path_join(rel, "mod.grace"))
-    if fs.is_file(s4) { return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root, err: "" } }
-    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+    if fs.is_file(s4) && (str.len(dep_bound) == 0 || pkg_real_inside(s4, dep_bound)) {
+        return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+    }
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
+}
+
+// Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
+// using `root_pkg`'s `grace.lock` and `parent_chain` (e.g. `"foreign"`) so transitive git hops
+// resolve to the exact attested cache directory and ignore any intermediate `<dep>/grace.lock`.
+pub fn pkg_resolve_module_with_context(
+    use_path: str,
+    from_dir: str,
+    root_pkg: str,
+    parent_chain: str
+) -> PkgModRes with fs.Read {
+    pkg_resolve_module_with_context_bounded(use_path, from_dir, root_pkg, parent_chain, "")
 }
 
 // Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
@@ -2055,6 +2222,11 @@ pub fn pkg_verify_lockfile_ex(pkg_root: str, strict_unused: bool) -> i64 with fs
             io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "`")))
             return 1
         }
+        let dep_ast = pkg_ast_load_confined(dir)
+        if !dep_ast.ok {
+            io.eprintln(pkg_ast_format_error(dir, dep_ast))
+            return 1
+        }
         dirs.set(al, dir)
         checked += 1
         i += 1
@@ -2256,10 +2428,10 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
                     " content digest differs from grace.lock; run `grace pkg lock`"))
                 break
             }
-            cur_ast = pkg_ast_load(dir)
+            cur_ast = pkg_ast_load_confined(dir)
             if !cur_ast.ok {
                 gaps.push(pkg_gap_msg("Grant.via `", via, "` ", who,
-                    " has a malformed package.grace; fix the dependency manifest"))
+                    str.concat(" has a malformed package.grace (", str.concat(cur_ast.err, "); fix the dependency manifest"))))
                 break
             }
             cur_root = dir
@@ -2741,8 +2913,12 @@ fn pkg_ast_grant_graph_gaps_with_rows(
         qhead += 1
         let chain = node_chains.get(qi)
         let dir = node_dirs.get(qi)
-        let cur_ast = if qi == 0 { ast } else { pkg_ast_load(dir) }
-        if qi > 0 && !cur_ast.ok { continue }
+        let cur_ast = if qi == 0 { ast } else { pkg_ast_load_confined(dir) }
+        if qi > 0 && !cur_ast.ok {
+            gaps.push(pkg_graph_msg("dependency `", chain,
+                str.concat("` has an invalid or unconfined package.grace: ", cur_ast.err)))
+            continue
+        }
 
         var dal = StrVec.with_capacity(8)
         var dkinds = StrVec.with_capacity(8)
@@ -2776,7 +2952,7 @@ fn pkg_ast_grant_graph_gaps_with_rows(
                         di += 1
                         continue
                     }
-                    let c_ast = pkg_ast_load(child_dir)
+                    let c_ast = pkg_ast_load_confined(child_dir)
                     if c_ast.ok {
                         if node_chains.len() >= max_nodes {
                             truncated = true
@@ -2788,6 +2964,10 @@ fn pkg_ast_grant_graph_gaps_with_rows(
                         node_cdirs.push(child_cdir)
                         node_parents.push(qi)
                         queue.push(node_chains.len() - 1)
+                    } else {
+                        visited.set(child_chain, "1")
+                        gaps.push(pkg_graph_msg("dependency `", child_chain,
+                            str.concat("` has an invalid or unconfined package.grace: ", c_ast.err)))
                     }
                 }
             }
@@ -2808,7 +2988,13 @@ fn pkg_ast_grant_graph_gaps_with_rows(
     while ni < node_chains.len() {
         let chain = node_chains.get(ni)
         let dir = node_dirs.get(ni)
-        let cur_ast = if ni == 0 { ast } else { pkg_ast_load(dir) }
+        let cur_ast = if ni == 0 { ast } else { pkg_ast_load_confined(dir) }
+        if ni > 0 && !cur_ast.ok {
+            gaps.push(pkg_graph_msg("dependency `", chain,
+                str.concat("` has an invalid or unconfined package.grace: ", cur_ast.err)))
+            ni += 1
+            continue
+        }
         var dal = StrVec.with_capacity(8)
         var dkinds = StrVec.with_capacity(8)
         var dspecs = StrVec.with_capacity(8)
@@ -2891,7 +3077,7 @@ fn pkg_ast_grant_graph_gaps_with_rows(
                     alive = false
                     break
                 }
-                let past = pkg_ast_load(node_dirs.get(pidx))
+                let past = pkg_ast_load_confined(node_dirs.get(pidx))
                 if !past.ok {
                     let key = str.concat("bad_parent:", chain)
                     if !emitted.contains(key) {
@@ -3040,9 +3226,9 @@ fn pkg_perhop_lock_rows(
             chain = if si == 0 { seg } else { str.concat(chain, str.concat("/", seg)) }
             if emitted_dirs.contains(chain) {
                 let prev_dir = emitted_dirs.get(chain)
-                cur_ast = pkg_ast_load(prev_dir)
+                cur_ast = pkg_ast_load_confined(prev_dir)
                 if !cur_ast.ok {
-                    io.eprintln(str.concat("error: malformed package.grace for hop `", str.concat(chain, "`")))
+                    io.eprintln(pkg_ast_format_error(prev_dir, cur_ast))
                     return false
                 }
                 cur_root = prev_dir
@@ -3078,10 +3264,6 @@ fn pkg_perhop_lock_rows(
             var dir = ""
             if str.eq(kind, "path") {
                 dir = pkg_lock_dir(cur_root, chain, kind, spec, "")
-                let pm = fs.path_join(dir, "package.grace")
-                rev = if fs.is_file(pm) {
-                    str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
-                } else { "b3:local" }
             } else {
                 if pkg_is_hex40(ref) {
                     rev = ref
@@ -3109,15 +3291,24 @@ fn pkg_perhop_lock_rows(
                     str.concat("` is not installed at `", str.concat(dir, "`")))))
                 return false
             }
+            cur_ast = pkg_ast_load_confined(dir)
+            if !cur_ast.ok {
+                io.eprintln(pkg_ast_format_error(dir, cur_ast))
+                return false
+            }
+            if str.eq(kind, "path") {
+                rev = pkg_confined_manifest_b3_rev(dir)
+                if str.len(rev) == 0 {
+                    io.eprintln(str.concat("error[manifest_parse]: ", str.concat(
+                        fs.path_join(dir, "package.grace"),
+                        ":1: dependency `package.grace` resolves outside the dependency directory")))
+                    return false
+                }
+            }
             emitted_dirs.set(chain, dir)
             // Root-hop rows are already emitted by `cmd_pkg_lock` / `cmd_pkg_install`.
             if si > 0 {
                 out.push(pkg_lock_format_row(chain, kind, spec, ref, rev, pkg_dir_digest(dir)))
-            }
-            cur_ast = pkg_ast_load(dir)
-            if !cur_ast.ok {
-                io.eprintln(str.concat("error: malformed package.grace for hop `", str.concat(chain, "`")))
-                return false
             }
             cur_root = dir
             si += 1
@@ -3383,6 +3574,11 @@ pub fn cmd_pkg_install(cwd: str) -> i64 with fs.Read + fs.Write {
                 io.eprintln(str.concat("error: path dependency `", str.concat(al, str.concat("` not found at `", str.concat(pdir, "`")))))
                 return 1
             }
+            let dep_ast = pkg_ast_load_confined(pdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(pdir, dep_ast))
+                return 1
+            }
             revs.push("")
             integrities.push(pkg_dir_digest(pdir))
             count += 1
@@ -3391,8 +3587,14 @@ pub fn cmd_pkg_install(cwd: str) -> i64 with fs.Read + fs.Write {
             let pinned = locked.get(al)
             let sha = pkg_fetch_git(al, sp, rf, pinned)
             if str.len(sha) == 0 { return 1 }
+            let gdir = pkg_git_cache_dir_ro(al, sp, sha)
+            let dep_ast = pkg_ast_load_confined(gdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(gdir, dep_ast))
+                return 1
+            }
             revs.push(sha)
-            integrities.push(pkg_dir_digest(pkg_git_cache_dir_ro(al, sp, sha)))
+            integrities.push(pkg_dir_digest(gdir))
             count += 1
             println(str.concat("  git   ", str.concat(al, str.concat(" @ ", str.slice(sha, 0, 10)))))
         } else {
@@ -3589,8 +3791,18 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
                 io.eprintln(str.concat("error: path dependency `", str.concat(al, str.concat("` not found at `", str.concat(pdir, "`")))))
                 return 1
             }
-            let pm = fs.path_join(pdir, "package.grace")
-            rev = if fs.is_file(pm) { str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16)) } else { "b3:local" }
+            let dep_ast = pkg_ast_load_confined(pdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(pdir, dep_ast))
+                return 1
+            }
+            rev = pkg_confined_manifest_b3_rev(pdir)
+            if str.len(rev) == 0 {
+                io.eprintln(str.concat("error[manifest_parse]: ", str.concat(
+                    fs.path_join(pdir, "package.grace"),
+                    ":1: dependency `package.grace` resolves outside the dependency directory")))
+                return 1
+            }
             digest = pkg_dir_digest(pdir)
         } else if str.eq(k, "git") {
             if pkg_is_hex40(rf) {
@@ -3603,6 +3815,11 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
             }
             let gdir = if str.len(rev) > 0 { pkg_git_cache_dir_ro(al, sp, rev) } else { pkg_git_cache_dir_ro(al, sp, rf) }
             if fs.is_dir(gdir) {
+                let dep_ast = pkg_ast_load_confined(gdir)
+                if !dep_ast.ok {
+                    io.eprintln(pkg_ast_format_error(gdir, dep_ast))
+                    return 1
+                }
                 digest = pkg_dir_digest(gdir)
             }
         } else if str.eq(k, "std") {

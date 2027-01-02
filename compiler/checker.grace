@@ -2226,7 +2226,8 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
                         c_diag_error(mut c, 
                             "unknown_module_item",
                             str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no type `", str.concat(c_sym_str(c, last_sym), "`")))),
-                            st, en, ""
+                            st, en,
+                            chk_suggest_mod_type(c, tmod, c_sym_str(c, last_sym))
                         )
                     } else if tmod != c.cur_mod && c.res_pub == 0 {
                         c_diag_error(mut c, 
@@ -11310,6 +11311,376 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     ty
 }
 
+// ---------------------------------------------------------------------------
+// "Did you mean" suggestions for unresolved names (undefined_name,
+// undefined_function, undefined_method, unknown_field, unknown_module_item,
+// unknown_variant)
+// ---------------------------------------------------------------------------
+
+const MEM_KIND_FIELDS: i64   = 1
+const MEM_KIND_METHODS: i64  = 2
+const MEM_KIND_VARIANTS: i64 = 3
+
+fn chk_push_cand(mut out: StrVec, nm: str) {
+    if str.len(nm) > 0 && !str.starts_with(nm, "__") {
+        out.push(nm)
+    }
+}
+
+fn chk_item_decl_kind(k: i64) -> bool {
+    k == NK_FN || k == NK_STRUCT || k == NK_ENUM || k == NK_TYPE_ALIAS ||
+    k == NK_CONST || k == NK_STATIC || k == NK_EFFECT || k == NK_TRAIT || k == NK_HANDLER
+}
+
+fn chk_push_enum_variants(c: ChkCtx, en: i64, payload_only: bool, mut out: StrVec) {
+    if en < 0 || g_n_kind[en] != NK_ENUM { return }
+    let n = ast_clen(en)
+    var i: i64 = 0
+    while i < n {
+        let v = ast_child(en, i)
+        i += 1
+        if g_n_kind[v] == NK_VARIANT {
+            if payload_only && g_n_i0[v] <= 0 { continue }
+            let s: i64 = g_n_sym0[v]
+            if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+        }
+    }
+}
+
+fn chk_push_mod_callables(c: ChkCtx, tmod: i64, pub_only: bool, mut out: StrVec) {
+    if tmod < 0 || tmod >= g_mod_count { return }
+    let root: i64 = g_mod_root[tmod]
+    if root < 0 { return }
+    let cnt = ast_clen(root)
+    var i: i64 = 0
+    while i < cnt {
+        let it = ast_child(root, i)
+        i += 1
+        let k: i64 = g_n_kind[it]
+        if k == NK_FN && (!pub_only || mod_item_is_pub(it) != 0) {
+            let s: i64 = g_n_sym0[it]
+            if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+        } else if (k == NK_CONST || k == NK_STATIC) && (!pub_only || mod_item_is_pub(it) != 0) {
+            let s: i64 = g_n_sym0[it]
+            if s > 0 {
+                let gk = (tmod << 32) | (s & 0xFFFFFFFF)
+                if g_global_ty.get_or(gk, TY_ANY) == TY_FN {
+                    chk_push_cand(mut out, c_sym_str(c, s))
+                }
+            }
+        } else if k == NK_ENUM && (!pub_only || mod_item_is_pub(it) != 0) {
+            chk_push_enum_variants(c, it, true, mut out)
+        } else if k == NK_EXTERN {
+            let fn_cnt = ast_clen(it)
+            var fi: i64 = 0
+            while fi < fn_cnt {
+                let ef = ast_child(it, fi)
+                fi += 1
+                if g_n_kind[ef] == NK_FN && (!pub_only || mod_item_is_pub(ef) != 0) {
+                    let s: i64 = g_n_sym0[ef]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                }
+            }
+        }
+    }
+}
+
+fn chk_use_sym_cand(c: ChkCtx, cur_mod: i64, tmod: i64, orig_name: str, local_name: str, callables_only: bool, mut out: StrVec) {
+    if str.len(orig_name) == 0 || str.len(local_name) == 0 { return }
+    let res = mod_resolve_member_str_pure(tmod, orig_name)
+    if res.nid < 0 { return }
+    if tmod != cur_mod && res.rpub == 0 { return }
+    if callables_only {
+        let rk: i64 = g_n_kind[res.nid]
+        if rk == NK_FN {
+            chk_push_cand(mut out, local_name)
+        } else if rk == NK_CONST || rk == NK_STATIC {
+            let gk = (tmod << 32) | (res.rsym & 0xFFFFFFFF)
+            if g_global_ty.get_or(gk, TY_ANY) == TY_FN {
+                chk_push_cand(mut out, local_name)
+            }
+        } else if rk == NK_ENUM {
+            chk_push_enum_variants(c, res.nid, true, mut out)
+        }
+    } else {
+        chk_push_cand(mut out, local_name)
+        if g_n_kind[res.nid] == NK_ENUM {
+            chk_push_enum_variants(c, res.nid, false, mut out)
+        }
+    }
+}
+
+/// Names a resolved `use` item makes visible without a qualifier.
+/// Unresolved modules, missing items and inaccessible private items are skipped.
+fn chk_use_names(c: ChkCtx, cur_mod: i64, it: i64, callables_only: bool, mut out: StrVec) {
+    let tmod: i64 = g_n_i1[it]
+    if tmod < 0 || tmod >= g_mod_count { return }
+    let uk: i64 = g_n_i0[it]
+    if uk == USE_MODULE {
+        if callables_only { return }
+        let al: i64 = g_n_sym1[it]
+        if al > 0 {
+            if mod_resolve_alias_sym(cur_mod, al) >= 0 {
+                chk_push_cand(mut out, c_sym_str(c, al))
+            }
+            return
+        }
+        let p = ast_str0(it)
+        let dot = str.rfind(p, ".")
+        if dot >= 0 && dot + 1 < str.len(p) {
+            let seg = str.slice(p, dot + 1, str.len(p))
+            if mod_resolve_alias(cur_mod, seg) >= 0 { chk_push_cand(mut out, seg) }
+        } else if str.len(p) > 0 && mod_resolve_alias(cur_mod, p) >= 0 {
+            chk_push_cand(mut out, p)
+        }
+    } else if uk == USE_SYMBOL {
+        let spec = c_sym_str(c, g_n_sym1[it])
+        let eq = str.find(spec, "=")
+        if eq >= 0 {
+            if eq == 0 || eq + 1 >= str.len(spec) { return }
+            let orig_name = str.slice(spec, 0, eq)
+            let local_name = str.slice(spec, eq + 1, str.len(spec))
+            chk_use_sym_cand(c, cur_mod, tmod, orig_name, local_name, callables_only, mut out)
+        } else if str.len(spec) > 0 {
+            chk_use_sym_cand(c, cur_mod, tmod, spec, spec, callables_only, mut out)
+        }
+    } else if uk == USE_GLOB {
+        if callables_only {
+            chk_push_mod_callables(c, tmod, tmod != cur_mod, mut out)
+        } else {
+            ast_mod_item_names(tmod, tmod != cur_mod, mut out)
+            let troot: i64 = g_mod_root[tmod]
+            if troot >= 0 {
+                let tn = ast_clen(troot)
+                var j: i64 = 0
+                while j < tn {
+                    let tit = ast_child(troot, j)
+                    j += 1
+                    if g_n_kind[tit] == NK_ENUM && (tmod == cur_mod || mod_item_is_pub(tit) != 0) {
+                        chk_push_enum_variants(c, tit, false, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Names visible without a qualifier at the current point of `cur_mod`:
+/// locals in scope, module-level declarations, names brought in by resolved
+/// `use` imports, and the ambient prelude names. When `callables_only` is true,
+/// only callable locals, functions, payload enum variants and callable builtins
+/// are collected. Internal `__*` names are always skipped.
+fn chk_scope_names(c: ChkCtx, cur_mod: i64, callables_only: bool, mut out: StrVec) {
+    var i: i64 = 0
+    while i < c.loc_sym.len() {
+        let s: i64 = c.loc_sym[i]
+        if s > 0 && (!callables_only || c.loc_ty[i] == TY_FN) {
+            chk_push_cand(mut out, c_sym_str(c, s))
+        }
+        i += 1
+    }
+    let root: i64 = g_mod_root[cur_mod]
+    if root >= 0 {
+        let cnt = ast_clen(root)
+        i = 0
+        while i < cnt {
+            let it = ast_child(root, i)
+            i += 1
+            let k: i64 = g_n_kind[it]
+            if callables_only {
+                if k == NK_FN {
+                    let s: i64 = g_n_sym0[it]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                } else if k == NK_CONST || k == NK_STATIC {
+                    let s: i64 = g_n_sym0[it]
+                    if s > 0 {
+                        let gk = (cur_mod << 32) | (s & 0xFFFFFFFF)
+                        if g_global_ty.get_or(gk, TY_ANY) == TY_FN {
+                            chk_push_cand(mut out, c_sym_str(c, s))
+                        }
+                    }
+                } else if k == NK_ENUM {
+                    chk_push_enum_variants(c, it, true, mut out)
+                } else if k == NK_EXTERN {
+                    let fn_cnt = ast_clen(it)
+                    var fi: i64 = 0
+                    while fi < fn_cnt {
+                        let ef = ast_child(it, fi)
+                        fi += 1
+                        if g_n_kind[ef] == NK_FN {
+                            let s: i64 = g_n_sym0[ef]
+                            if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                        }
+                    }
+                } else if k == NK_USE {
+                    chk_use_names(c, cur_mod, it, true, mut out)
+                }
+            } else {
+                if chk_item_decl_kind(k) {
+                    let s: i64 = g_n_sym0[it]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                    if k == NK_ENUM { chk_push_enum_variants(c, it, false, mut out) }
+                } else if k == NK_EXTERN {
+                    let fn_cnt = ast_clen(it)
+                    var fi: i64 = 0
+                    while fi < fn_cnt {
+                        let ef = ast_child(it, fi)
+                        fi += 1
+                        if g_n_kind[ef] == NK_FN {
+                            let s: i64 = g_n_sym0[ef]
+                            if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                        }
+                    }
+                } else if k == NK_USE {
+                    chk_use_names(c, cur_mod, it, false, mut out)
+                }
+            }
+        }
+    }
+    if callables_only {
+        out.push("println"); out.push("print"); out.push("eprintln"); out.push("eprint")
+        out.push("sizeof"); out.push("alignof")
+    } else {
+        out.push("Vec"); out.push("Bytes"); out.push("StrVec"); out.push("StringBuilder"); out.push("Arena")
+        out.push("println"); out.push("print"); out.push("eprintln"); out.push("eprint")
+        out.push("Clock"); out.push("task"); out.push("sim")
+    }
+}
+
+fn chk_field_is_fn_type(def_mod: i64, fnode: i64) -> bool {
+    var fty: i64 = g_n_i0[fnode]
+    var depth: i64 = 0
+    while fty >= 0 && depth < 8 {
+        let fk: i64 = g_n_kind[fty]
+        if fk == NK_TY_FN { return true }
+        if fk == NK_TY_REF {
+            fty = g_n_i1[fty]
+            depth += 1
+            continue
+        }
+        if fk == NK_TY_PATH && g_n_sym0[fty] == g_n_sym1[fty] && def_mod >= 0 && def_mod < g_mod_count {
+            let res = mod_resolve_local_pure(def_mod, g_n_sym1[fty])
+            if res.nid >= 0 && g_n_kind[res.nid] == NK_TYPE_ALIAS {
+                fty = g_n_i0[res.nid]
+                depth += 1
+                continue
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Member names of type/variant node `def` filtered strictly by `mem_kind`
+/// (`MEM_KIND_FIELDS`, `MEM_KIND_METHODS`, or `MEM_KIND_VARIANTS`), honoring
+/// cross-module visibility and excluding internal `__*` names.
+fn chk_type_member_names(c: ChkCtx, def: i64, mem_kind: i64, mut out: StrVec) {
+    if def < 0 { return }
+    let dk: i64 = g_n_kind[def]
+    let mid: i64 = g_n_mod[def]
+    let cross_mod = mid != c.cur_mod
+    if mem_kind == MEM_KIND_FIELDS {
+        if dk == NK_STRUCT || dk == NK_VARIANT {
+            let n = ast_clen(def)
+            var i: i64 = 0
+            while i < n {
+                let f = ast_child(def, i)
+                i += 1
+                if g_n_kind[f] == NK_FIELD {
+                    if dk == NK_STRUCT && cross_mod && g_n_i1[f] != FIELD_PUB { continue }
+                    let s: i64 = g_n_sym0[f]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                }
+            }
+        }
+        return
+    }
+    if mem_kind == MEM_KIND_VARIANTS {
+        chk_push_enum_variants(c, def, false, mut out)
+        return
+    }
+    if mem_kind == MEM_KIND_METHODS {
+        if dk == NK_STRUCT {
+            let n = ast_clen(def)
+            var i: i64 = 0
+            while i < n {
+                let f = ast_child(def, i)
+                i += 1
+                if g_n_kind[f] == NK_FIELD {
+                    if cross_mod && g_n_i1[f] == FIELD_PRIV { continue }
+                    if !chk_field_is_fn_type(mid, f) { continue }
+                    let s: i64 = g_n_sym0[f]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                }
+            }
+        }
+        if mid < 0 || mid >= g_mod_count { return }
+        let root: i64 = g_mod_root[mid]
+        if root < 0 { return }
+        let tsym: i64 = g_n_sym0[def]
+        let is_gmeta = g_mod_from_gmeta[mid] != 0
+        let kern = ast_clen(root)
+        var i: i64 = 0
+        while i < kern {
+            let it = ast_child(root, i)
+            i += 1
+            if g_n_kind[it] == NK_IMPL && g_n_sym0[it] == tsym {
+                let is_trait_impl = !is_gmeta && g_n_sym1[it] > 0
+                let mn = ast_clen(it)
+                var j: i64 = 0
+                while j < mn {
+                    let mf = ast_child(it, j)
+                    j += 1
+                    if g_n_kind[mf] != NK_FN { continue }
+                    if cross_mod && !is_trait_impl && mod_item_is_pub(mf) == 0 { continue }
+                    let s: i64 = g_n_sym0[mf]
+                    if s > 0 { chk_push_cand(mut out, c_sym_str(c, s)) }
+                }
+            }
+        }
+    }
+}
+
+fn chk_suggest_scope(c: ChkCtx, name: str, fallback: str) -> str {
+    let n = str.len(name)
+    if n < 3 || n > 64 { return str.slice(fallback, 0, str.len(fallback)) }
+    var cands = StrVec.with_capacity(64)
+    chk_scope_names(c, c.cur_mod, false, mut cands)
+    name_suggest_help(name, cands, fallback)
+}
+
+fn chk_suggest_callable(c: ChkCtx, name: str, fallback: str) -> str {
+    let n = str.len(name)
+    if n < 3 || n > 64 { return str.slice(fallback, 0, str.len(fallback)) }
+    var cands = StrVec.with_capacity(64)
+    chk_scope_names(c, c.cur_mod, true, mut cands)
+    name_suggest_help(name, cands, fallback)
+}
+
+fn chk_suggest_mod_member(c: ChkCtx, tmod: i64, name: str) -> str {
+    let n = str.len(name)
+    if n < 3 || n > 64 { return "" }
+    var cands = StrVec.with_capacity(64)
+    ast_mod_item_names(tmod, tmod != c.cur_mod, mut cands)
+    name_suggest_help(name, cands, "")
+}
+
+fn chk_suggest_mod_type(c: ChkCtx, tmod: i64, name: str) -> str {
+    let n = str.len(name)
+    if n < 3 || n > 64 { return "" }
+    var cands = StrVec.with_capacity(32)
+    ast_mod_type_names(tmod, tmod != c.cur_mod, mut cands)
+    name_suggest_help(name, cands, "")
+}
+
+fn chk_suggest_type_member(c: ChkCtx, def: i64, name: str, mem_kind: i64) -> str {
+    let n = str.len(name)
+    if n < 3 || n > 64 { return "" }
+    var cands = StrVec.with_capacity(32)
+    chk_type_member_names(c, def, mem_kind, mut cands)
+    name_suggest_help(name, cands, "")
+}
+
 fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     c.last_tn = 0
     c.last_tnode = 0
@@ -11464,9 +11835,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         if (nfl & SYMF_BUILTIN_NS) != 0 { return TY_ANY }
-        var hint: str = "declare it locally or import it with `use`"
-        if (nfl & SYMF_MOD_OWNED_RT) != 0 {
-            hint = "import it from its `std.*` module with `use`"
+        var hint: str = "import it from its `std.*` module with `use`"
+        if (nfl & SYMF_MOD_OWNED_RT) == 0 {
+            hint = chk_suggest_scope(c, c_sym_str(c, nsym), "declare it locally or import it with `use`")
         }
         c_diag_error(mut c, 
             "undefined_name",
@@ -12297,7 +12668,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         "undefined_function",
                         str.concat("undefined function `", str.concat(c_sym_str(c, csym), "`")),
                         g_n_start[e], g_n_end[e],
-                        "define it or import it with `use`"
+                        chk_suggest_callable(c, c_sym_str(c, csym), "define it or import it with `use`")
                     )
                 }
             }
@@ -12856,7 +13227,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c_diag_error(mut c, 
                         "unknown_variant",
                         str.concat("enum `", str.concat(c_sym_str(c, recv_sym), str.concat("` has no variant `", str.concat(c_sym_str(c, msym), "`")))),
-                        g_n_start[e], g_n_end[e], ""
+                        g_n_start[e], g_n_end[e],
+                        chk_suggest_type_member(c, en, c_sym_str(c, msym), MEM_KIND_VARIANTS)
                     )
                     c.last_tn = g_n_sym0[en]
                     c.last_tnode = en + 1
@@ -12886,7 +13258,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             c_diag_error(mut c, 
                                 "unknown_variant",
                                 str.concat("enum `", str.concat(c_sym_str(c, g_n_sym0[mem]), str.concat("` has no variant `", str.concat(c_sym_str(c, msym), "`")))),
-                                g_n_start[e], g_n_end[e], ""
+                                g_n_start[e], g_n_end[e],
+                                chk_suggest_type_member(c, mem, c_sym_str(c, msym), MEM_KIND_VARIANTS)
                             )
                             c.last_tn = g_n_sym0[mem]
                             c.last_tnode = mem + 1
@@ -12911,7 +13284,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c_diag_error(mut c, 
                         "unknown_module_item",
                         str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no item `", str.concat(c_sym_str(c, msym), "`")))),
-                        g_n_start[e], g_n_end[e], ""
+                        g_n_start[e], g_n_end[e],
+                        chk_suggest_mod_member(c, tmod, c_sym_str(c, msym))
                     )
                 } else if tmod != c.cur_mod && c.res_pub == 0 {
                     c_diag_error(mut c, 
@@ -13692,7 +14066,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if c.cur_fn_is_generic_tmpl == 0 && g_mod_is_rt[c.cur_mod] == 0 && msym != SYM_CLONE && msym != SYM_FREE &&
                     (g_n_kind[def] == NK_STRUCT || g_n_kind[def] == NK_ENUM) && ast_item(def, msym) < 0 && (ast_clen(def) > 0 || g_mod_is_std[g_n_mod[def]] == 0)
                 {
-                    c_diag_error(mut c, "undefined_method", str.concat("`", str.concat(mono_plain_name(g_n_sym0[def]), str.concat("` has no method `", str.concat(c_sym_str(c, msym), "`")))), g_n_start[e], g_n_end[e], "")
+                    c_diag_error(mut c, "undefined_method", str.concat("`", str.concat(mono_plain_name(g_n_sym0[def]), str.concat("` has no method `", str.concat(c_sym_str(c, msym), "`")))), g_n_start[e], g_n_end[e], chk_suggest_type_member(c, def, c_sym_str(c, msym), MEM_KIND_METHODS))
                 }
             }
         }
@@ -13926,7 +14300,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         c_diag_error(mut c, 
                             "unknown_module_item",
                             str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no item `", str.concat(c_sym_str(c, fsym), "`")))),
-                            g_n_start[e], g_n_end[e], ""
+                            g_n_start[e], g_n_end[e],
+                            chk_suggest_mod_member(c, tmod, c_sym_str(c, fsym))
                         )
                     } else if tmod != c.cur_mod && c.res_pub == 0 {
                         c_diag_error(mut c, 
@@ -13979,7 +14354,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c_diag_error(mut c, 
                         "unknown_variant",
                         str.concat("enum `", str.concat(c_sym_str(c, bsym), str.concat("` has no variant `", str.concat(c_sym_str(c, fsym), "`")))),
-                        g_n_start[e], g_n_end[e], ""
+                        g_n_start[e], g_n_end[e],
+                        chk_suggest_type_member(c, en, c_sym_str(c, fsym), MEM_KIND_VARIANTS)
                     )
                     c.last_tn = g_n_sym0[en]
                     c.last_tnode = en + 1
@@ -15128,7 +15504,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         c_diag_error(mut c, 
                             "unknown_field",
                             str.concat("struct `", str.concat(c_sym_str(c, ssym), str.concat("` has no field `", str.concat(c_sym_str(c, fsym), "`")))),
-                            g_n_start[ch], g_n_end[ch], ""
+                            g_n_start[ch], g_n_end[ch],
+                            chk_suggest_type_member(c, snode, c_sym_str(c, fsym), MEM_KIND_FIELDS)
                         )
                     } else {
                         if g_n_mod[snode] != c.cur_mod && g_n_i1[fnode] != FIELD_PUB {
@@ -16317,7 +16694,8 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
                                     c_diag_error(mut c,
                                         "unknown_field",
                                         str.concat("struct `", str.concat(c_sym_str(c, owner_sym), str.concat("` has no field `", str.concat(fnm, "` in `mut self.{...}`")))),
-                                        g_n_start[ch], g_n_end[ch], ""
+                                        g_n_start[ch], g_n_end[ch],
+                                        chk_suggest_type_member(c, sdecl, fnm, MEM_KIND_FIELDS)
                                     )
                                 }
                             }
