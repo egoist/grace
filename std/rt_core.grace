@@ -3193,7 +3193,7 @@ fn rt_thread_reap() {
 // 10. Deterministic fibers with a guarded 64 KiB stack
 // ===========================================================================
 //
-// GraceFiber (128B):
+// GraceFiber (144B):
 //   [0]   sp           (saved stack pointer for `__cpu.fiber_swap`)
 //   [8]   sched_sp_ptr (pointer to scheduler's saved stack pointer)
 //   [16]  fn_ptr       (zero-argument closure entry point)
@@ -3207,8 +3207,11 @@ fn rt_thread_reap() {
 //   [104] wait_addr    (address of parked synchronization primitive, or 0)
 //   [112] sched_fibers (base pointer of active scheduler fiber array)
 //   [120] sched_count  (number of fibers in active scheduler array)
+//   [128] cap_state    (saved RT_CAP_STATE pointer owned by this fiber, or 0)
+//   [136] reserved
 
-const FIBER_STRUCT_SZ:   i64 = 128
+const FIBER_CAP_STATE:   i64 = 128
+const FIBER_STRUCT_SZ:   i64 = 144
 const FIBER_STACK_BYTES: i64 = 65536 // 64 KiB
 const FIBER_INIT_ZERO:   i64 = 160   // Covers x64 (64B) and ARM64 (160B) os_fiber_init frames
 
@@ -3369,6 +3372,8 @@ fn rt_fiber_init(f: i64, sched_sp_ptr: i64, closure: i64, now_ns: i64, sched_fib
     __mem.store_i64(f, 104, 0)
     __mem.store_i64(f, 112, sched_fibers)
     __mem.store_i64(f, 120, sched_count)
+    __mem.store_i64(f, FIBER_CAP_STATE, rt_cap_snapshot_current())
+    __mem.store_i64(f, 136, 0)
 }
 
 /// Deterministically races two closures `fn0` and `fn1` in virtual time,
@@ -3380,6 +3385,7 @@ pub fn grace_sim_race2(fn0: i64, fn1: i64) -> i64 {
     let fibers = __mem.stack_alloc(2 * FIBER_STRUCT_SZ + 32)
     let caller = fibers + 2 * FIBER_STRUCT_SZ
     rt_copy32(caller, tls + RT_ARENA_CUR)
+    let caller_cap = __mem.load_i64(tls, RT_CAP_STATE)
     let now_ns = __mem.load_i64(tls, RT_SIM_NOW)
     let f0 = fibers
     let f1 = fibers + FIBER_STRUCT_SZ
@@ -3398,7 +3404,12 @@ pub fn grace_sim_race2(fn0: i64, fn1: i64) -> i64 {
             if __mem.load_i64(fi, 48) == 0 && __mem.load_i64(fi, 56) == 0 {
                 __mem.store_i64(tls, RT_CUR_FIBER, fi)
                 rt_copy32(tls + RT_ARENA_CUR, fi + 72)
+                let fi_cap = __mem.load_i64(fi, FIBER_CAP_STATE)
+                __mem.store_i64(fi, FIBER_CAP_STATE, 0)
+                __mem.store_i64(tls, RT_CAP_STATE, fi_cap)
                 __cpu.fiber_swap(sched_sp_ptr, __mem.load_i64(fi, 0))
+                __mem.store_i64(fi, FIBER_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+                __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
                 rt_copy32(fi + 72, tls + RT_ARENA_CUR)
                 stepped = 1
                 if __mem.load_i64(fi, 48) != 0 {
@@ -3428,6 +3439,7 @@ pub fn grace_sim_race2(fn0: i64, fn1: i64) -> i64 {
             }
             if best == 0 {
                 __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+                __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
                 rt_copy32(tls + RT_ARENA_CUR, caller)
                 rt_fiber_drop(f0)
                 rt_fiber_drop(f1)
@@ -3441,6 +3453,7 @@ pub fn grace_sim_race2(fn0: i64, fn1: i64) -> i64 {
     }
 
     __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+    __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
     rt_copy32(tls + RT_ARENA_CUR, caller)
     rt_fiber_drop(f0)
     rt_fiber_drop(f1)
@@ -3473,6 +3486,7 @@ pub fn grace_sim_all2(fn0: i64, fn1: i64, out_pair: i64) {
     let fibers = __mem.stack_alloc(2 * FIBER_STRUCT_SZ + 32)
     let caller = fibers + 2 * FIBER_STRUCT_SZ
     rt_copy32(caller, tls + RT_ARENA_CUR)
+    let caller_cap = __mem.load_i64(tls, RT_CAP_STATE)
     let sim_active = __mem.load_i64(tls, RT_SIM_ACTIVE)
     let now_ns = if sim_active != 0 { __mem.load_i64(tls, RT_SIM_NOW) } else { os_monotonic_ns() }
     if sim_active == 0 { __mem.store_i64(tls, RT_SIM_NOW, now_ns) }
@@ -3492,7 +3506,12 @@ pub fn grace_sim_all2(fn0: i64, fn1: i64, out_pair: i64) {
             if __mem.load_i64(fi, 48) == 0 && __mem.load_i64(fi, 56) == 0 {
                 __mem.store_i64(tls, RT_CUR_FIBER, fi)
                 rt_copy32(tls + RT_ARENA_CUR, fi + 72)
+                let fi_cap = __mem.load_i64(fi, FIBER_CAP_STATE)
+                __mem.store_i64(fi, FIBER_CAP_STATE, 0)
+                __mem.store_i64(tls, RT_CAP_STATE, fi_cap)
                 __cpu.fiber_swap(sched_sp_ptr, __mem.load_i64(fi, 0))
+                __mem.store_i64(fi, FIBER_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+                __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
                 rt_copy32(fi + 72, tls + RT_ARENA_CUR)
                 stepped = 1
                 if __mem.load_i64(fi, 48) != 0 {
@@ -3520,6 +3539,7 @@ pub fn grace_sim_all2(fn0: i64, fn1: i64, out_pair: i64) {
             }
             if best == 0 {
                 __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+                __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
                 rt_copy32(tls + RT_ARENA_CUR, caller)
                 rt_fiber_drop(f0)
                 rt_fiber_drop(f1)
@@ -3537,6 +3557,7 @@ pub fn grace_sim_all2(fn0: i64, fn1: i64, out_pair: i64) {
     __mem.store_i64(out_pair, 0, __mem.load_i64(f0, 40))
     __mem.store_i64(out_pair, 8, __mem.load_i64(f1, 40))
     __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+    __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
     rt_copy32(tls + RT_ARENA_CUR, caller)
     rt_fiber_drop(f0)
     rt_fiber_drop(f1)
@@ -3552,6 +3573,7 @@ pub fn grace_sim_timeout(dur_ns: i64, fn0: i64, out_pair: i64) {
     let fibers = __mem.stack_alloc(FIBER_STRUCT_SZ + 32)
     let caller = fibers + FIBER_STRUCT_SZ
     rt_copy32(caller, tls + RT_ARENA_CUR)
+    let caller_cap = __mem.load_i64(tls, RT_CAP_STATE)
     let sim_active = __mem.load_i64(tls, RT_SIM_ACTIVE)
     let start_ns = if sim_active != 0 { __mem.load_i64(tls, RT_SIM_NOW) } else { os_monotonic_ns() }
     if sim_active == 0 { __mem.store_i64(tls, RT_SIM_NOW, start_ns) }
@@ -3568,7 +3590,12 @@ pub fn grace_sim_timeout(dur_ns: i64, fn0: i64, out_pair: i64) {
         if __mem.load_i64(f0, 48) == 0 && __mem.load_i64(f0, 56) == 0 {
             __mem.store_i64(tls, RT_CUR_FIBER, f0)
             rt_copy32(tls + RT_ARENA_CUR, f0 + 72)
+            let f0_cap = __mem.load_i64(f0, FIBER_CAP_STATE)
+            __mem.store_i64(f0, FIBER_CAP_STATE, 0)
+            __mem.store_i64(tls, RT_CAP_STATE, f0_cap)
             __cpu.fiber_swap(sched_sp_ptr, __mem.load_i64(f0, 0))
+            __mem.store_i64(f0, FIBER_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+            __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
             rt_copy32(f0 + 72, tls + RT_ARENA_CUR)
         }
         if __mem.load_i64(f0, 48) != 0 {
@@ -3609,11 +3636,17 @@ pub fn grace_sim_timeout(dur_ns: i64, fn0: i64, out_pair: i64) {
     __mem.store_i64(out_pair, 0, ok)
     __mem.store_i64(out_pair, 8, res_val)
     __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+    __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
     rt_copy32(tls + RT_ARENA_CUR, caller)
     rt_fiber_drop(f0)
 }
 
 fn rt_fiber_drop(f: i64) {
+    let cap_st = __mem.load_i64(f, FIBER_CAP_STATE)
+    if cap_st != 0 {
+        __mem.store_i64(f, FIBER_CAP_STATE, 0)
+        rt_cap_free_state(cap_st)
+    }
     // The losing branch can be suspended in a nested `with Arena.new()`.
     var a = __mem.load_i64(f, 72 + RT_ARENA_TOP - RT_ARENA_CUR)
     while a != 0 {
@@ -3646,8 +3679,9 @@ fn rt_fiber_drop(f: i64) {
 //   [112] eff_id
 //   [120] owner_tls
 //   [128] prev_fiber   (saved RT_CUR_FIBER)
-//   [136] reserved
+//   [136] cap_state    (saved RT_CAP_STATE pointer owned by this ctl fiber, or 0)
 
+const CTL_CAP_STATE: i64 = 136
 const CTL_FRAME_SZ: i64 = 144
 
 // Per-thread active CtlFrame head table (lock-free fast path for thread 0)
@@ -3791,7 +3825,13 @@ pub fn grace_ctl_start(eff_id: i64, body_closure: i64) -> i64 {
     __mem.store_i64(fr, 120, tls)
     rt_ctl_head_set(tls, fr)
 
+    let host_cap = __mem.load_i64(tls, RT_CAP_STATE)
+    let body_cap = rt_cap_snapshot_current()
+    __mem.store_i64(fr, CTL_CAP_STATE, 0)
+    __mem.store_i64(tls, RT_CAP_STATE, body_cap)
     __cpu.fiber_swap(fr + 8, __mem.load_i64(fr, 0))
+    __mem.store_i64(fr, CTL_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+    __mem.store_i64(tls, RT_CAP_STATE, host_cap)
     fr
 }
 
@@ -3828,7 +3868,14 @@ pub fn grace_ctl_resume(fr: i64, val: i64) -> i64 {
     __mem.store_i64(fr, 96, 1)
     __mem.store_i64(fr, 88, val)
     __mem.store_i64(fr, 40, 0)
+    let tls = __cpu.thread_ptr()
+    let host_cap = __mem.load_i64(tls, RT_CAP_STATE)
+    let body_cap = __mem.load_i64(fr, CTL_CAP_STATE)
+    __mem.store_i64(fr, CTL_CAP_STATE, 0)
+    __mem.store_i64(tls, RT_CAP_STATE, body_cap)
     __cpu.fiber_swap(fr + 8, __mem.load_i64(fr, 0))
+    __mem.store_i64(fr, CTL_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+    __mem.store_i64(tls, RT_CAP_STATE, host_cap)
     __mem.load_i64(fr, 40)
 }
 
@@ -3836,6 +3883,11 @@ pub fn grace_ctl_resume(fr: i64, val: i64) -> i64 {
 /// and returning its fiber stack to the global pool.
 pub fn grace_ctl_finish(fr: i64) {
     if fr == 0 { return }
+    let cap_st = __mem.load_i64(fr, CTL_CAP_STATE)
+    if cap_st != 0 {
+        __mem.store_i64(fr, CTL_CAP_STATE, 0)
+        rt_cap_free_state(cap_st)
+    }
     let tls = __mem.load_i64(fr, 120)
     let prev = __mem.load_i64(fr, 104)
     let head = rt_ctl_head_get(tls)
@@ -3873,6 +3925,7 @@ pub fn grace_sim_race_ok2(fn0: i64, fn1: i64, out_pair: i64) {
     let fibers = __mem.stack_alloc(2 * FIBER_STRUCT_SZ + 32)
     let caller = fibers + 2 * FIBER_STRUCT_SZ
     rt_copy32(caller, tls + RT_ARENA_CUR)
+    let caller_cap = __mem.load_i64(tls, RT_CAP_STATE)
     let sim_active = __mem.load_i64(tls, RT_SIM_ACTIVE)
     let now_ns = if sim_active != 0 { __mem.load_i64(tls, RT_SIM_NOW) } else { os_monotonic_ns() }
     if sim_active == 0 { __mem.store_i64(tls, RT_SIM_NOW, now_ns) }
@@ -3894,7 +3947,12 @@ pub fn grace_sim_race_ok2(fn0: i64, fn1: i64, out_pair: i64) {
             if __mem.load_i64(fi, 48) == 0 && __mem.load_i64(fi, 56) == 0 {
                 __mem.store_i64(tls, RT_CUR_FIBER, fi)
                 rt_copy32(tls + RT_ARENA_CUR, fi + 72)
+                let fi_cap = __mem.load_i64(fi, FIBER_CAP_STATE)
+                __mem.store_i64(fi, FIBER_CAP_STATE, 0)
+                __mem.store_i64(tls, RT_CAP_STATE, fi_cap)
                 __cpu.fiber_swap(sched_sp_ptr, __mem.load_i64(fi, 0))
+                __mem.store_i64(fi, FIBER_CAP_STATE, __mem.load_i64(tls, RT_CAP_STATE))
+                __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
                 rt_copy32(fi + 72, tls + RT_ARENA_CUR)
                 stepped = 1
                 if __mem.load_i64(fi, 48) != 0 {
@@ -3938,6 +3996,7 @@ pub fn grace_sim_race_ok2(fn0: i64, fn1: i64, out_pair: i64) {
     __mem.store_i64(out_pair, 0, got_ok)
     __mem.store_i64(out_pair, 8, res_val)
     __mem.store_i64(tls, RT_CUR_FIBER, prev_fiber)
+    __mem.store_i64(tls, RT_CAP_STATE, caller_cap)
     rt_copy32(tls + RT_ARENA_CUR, caller)
     rt_fiber_drop(f0)
     rt_fiber_drop(f1)
@@ -4203,10 +4262,14 @@ fn rt_cap_new_state() -> i64 {
 }
 
 fn rt_cap_ensure() -> i64 {
-    let have = rt_cap_current()
+    let slot = rt_cap_slot()
+    if slot == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("capability stack requires initialized thread-local storage"))
+    }
+    let have = __mem.load_i64(slot, 0)
     if have != 0 { return have }
     let st = rt_cap_new_state()
-    rt_cap_store(st)
+    __mem.store_i64(slot, 0, st)
     st
 }
 
@@ -4262,8 +4325,13 @@ fn rt_cap_snapshot_current() -> i64 {
 
 fn rt_cap_adopt(snap: i64) {
     if snap == 0 { return }
-    let old = rt_cap_current()
-    rt_cap_store(snap)
+    let slot = rt_cap_slot()
+    if slot == 0 {
+        rt_cap_free_state(snap)
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("capability stack requires initialized thread-local storage"))
+    }
+    let old = __mem.load_i64(slot, 0)
+    __mem.store_i64(slot, 0, snap)
     if old != 0 && old != snap { rt_cap_free_state(old) }
 }
 
@@ -4323,3 +4391,20 @@ pub fn grace_cap_proc_check(bin_ptr: i64) -> i64 { rt_cap_check(CAP_PROC_STK, bi
 pub fn grace_cap_net_push(hosts_csv: i64) { rt_cap_push(CAP_NET_STK, hosts_csv) }
 pub fn grace_cap_net_pop() { rt_cap_pop(CAP_NET_STK) }
 pub fn grace_cap_net_check(host_ptr: i64) -> i64 { rt_cap_check(CAP_NET_STK, host_ptr) }
+
+pub fn grace_cap_snapshot() -> i64 { rt_cap_snapshot_current() }
+pub fn grace_cap_free(st: i64) { rt_cap_free_state(st) }
+
+pub fn grace_cap_swap(next: i64) -> i64 {
+    let slot = rt_cap_slot()
+    if slot == 0 {
+        if next != 0 {
+            rt_cap_free_state(next)
+            grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("capability stack requires initialized thread-local storage"))
+        }
+        return 0
+    }
+    let prev = __mem.load_i64(slot, 0)
+    __mem.store_i64(slot, 0, next)
+    prev
+}

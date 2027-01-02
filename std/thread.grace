@@ -170,15 +170,38 @@ fn job_finished(pending: i64) {
     }
 }
 
+// Queued worker job: [0]=callback pointer, [8]=caller capability snapshot (or 0).
+fn alloc_pool_job(cb: i64, cap_snap: i64) -> i64 {
+    let rec = rt_alloc.grace_alloc(16)
+    __mem.store_i64(rec, 0, cb)
+    __mem.store_i64(rec, 8, cap_snap)
+    rec
+}
+
+fn release_pool_job(rec: i64) {
+    if rec == 0 { return }
+    let cb = __mem.load_i64(rec, 0)
+    let cap_snap = __mem.load_i64(rec, 8)
+    rt_core.grace_cap_free(cap_snap)
+    release_callback(cb)
+    rt_alloc.grace_free(rec)
+}
+
 fn worker_loop(pool: ThreadPool) -> i64 {
     let queue = pool.queue
     let pending = pool.pending
     while true {
-        // Only non-null closure pointers are queued. Zero means closed and drained.
-        let job = rt_core.grace_channel_recv(queue)
-        if job == 0 { break }
-        let _ = __mem.call_closure0(job)
-        release_callback(job)
+        // Only non-null job records are queued. Zero means closed and drained.
+        let rec = rt_core.grace_channel_recv(queue)
+        if rec == 0 { break }
+        let cb = __mem.load_i64(rec, 0)
+        let cap_snap = __mem.load_i64(rec, 8)
+        rt_alloc.grace_free(rec)
+        let prev_cap = rt_core.grace_cap_swap(cap_snap)
+        let _ = __mem.call_closure0(cb)
+        let job_cap = rt_core.grace_cap_swap(prev_cap)
+        rt_core.grace_cap_free(job_cap)
+        release_callback(cb)
         job_finished(pending)
     }
     0
@@ -230,16 +253,18 @@ impl ThreadPool {
     }
 
     fn enqueue(self, job: fn(), block: bool) -> bool {
-        let ptr = snapshot_callback(__mem.ptr_of(job))
-        if ptr == 0 { return false }
+        let cb = snapshot_callback(__mem.ptr_of(job))
+        if cb == 0 { return false }
+        let cap_snap = rt_core.grace_cap_snapshot()
+        let rec = alloc_pool_job(cb, cap_snap)
         let _ = rt_core.grace_atomic_fetch_add(self.pending, 1)
         let sent = if block {
-            rt_core.grace_channel_send(self.queue, ptr)
+            rt_core.grace_channel_send(self.queue, rec)
         } else {
-            rt_core.grace_channel_try_send(self.queue, ptr)
+            rt_core.grace_channel_try_send(self.queue, rec)
         }
         if sent == 0 {
-            release_callback(ptr)
+            release_pool_job(rec)
             job_finished(self.pending)
         }
         sent != 0
@@ -275,10 +300,14 @@ impl ThreadPool {
     /// Stops accepting jobs, drains the queue and joins every worker.
     /// Calling shutdown again is harmless.
     pub fn shutdown(mut self) {
-        if self.workers.len() == 0 { return }
         rt_core.grace_channel_close(self.queue)
         while self.workers.len() > 0 {
             let _ = rt_core.grace_thread_join(self.workers.pop())
+        }
+        var rem: i64 = 0
+        while rt_core.grace_channel_try_recv(self.queue, __mem.addr_of(rem)) != 0 {
+            release_pool_job(rem)
+            job_finished(self.pending)
         }
     }
 

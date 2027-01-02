@@ -9,21 +9,25 @@
 //   - Definition-level signature-firewalled incremental BLAKE3 cache & reaching-test selection
 //   - CLI tooling (`grace new --workspace`, `test -k/--seed`, `lint --fix`, `bench`, `profile`)
 
+use std.prelude.{Result}
 use std.str
 use std.fs
 use std.sys
+use std.task.{race_ok}
 use std.crypto
 use std.ffi.{NonNullPtr, NonNullMut, CStr, PinnedBuf}
 use std.wasm_sandbox.{WasmSandbox}
 use std.collections.{Dict}
 use std.thread
-use std.sync.{AtomicI64}
+use std.thread.{ThreadPool}
+use std.sync.{AtomicI64, Semaphore}
 use std.net.{TcpListener}
 use std.rt_net_http.{UdpSocket}
 use __mem
 use std.rt_core.{
     grace_cap_env_push, grace_cap_env_pop, grace_cap_env_check,
     grace_cap_proc_push, grace_cap_proc_pop, grace_cap_proc_check,
+    grace_cap_net_push, grace_cap_net_pop, grace_cap_net_check,
 }
 use compiler.parser.{parse_program}
 use compiler.incr_cache.{incr_compute_def_digests, incr_compute_invalidated, incr_cache_store, incr_cache_load}
@@ -523,6 +527,9 @@ test "wave4: proc and net capability checks before resolution" {
 
     let saved_filter = sys.env("GRACE_TEST_FILTER")
     let _ = sys.unset_env("GRACE_TEST_FILTER")
+    defer {
+        if str.len(saved_filter) > 0 { let _ = sys.set_env("GRACE_TEST_FILTER", saved_filter) }
+    }
     let proc_head = "use std.sys\nfn main() with Process {\n    with proc.allow_bins([\"true\"]) {\n"
     let proc_tail = "        println(\"SHOULD_DENY\")\n    }\n}\n"
     let p_argv = fs.path_join(dir, "proc_argv.grace")
@@ -557,7 +564,6 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = sys.exec_capture(av)\n" +
         proc_tail)
     assert_capability_denied(run_grace2("run", p_cap_miss))
-    if str.len(saved_filter) > 0 { let _ = sys.set_env("GRACE_TEST_FILTER", saved_filter) }
     let p_par = fs.path_join(dir, "proc_parallel.grace")
     let _ = fs.write_text(p_par,
         proc_head +
@@ -572,6 +578,72 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = sys.exec_parallel(cmds, 1)\n" +
         proc_tail)
     assert_capability_denied(run_grace2("run", p_par_miss))
+
+    // Atomic pre-check in exec_parallel: when command 1 is denied, command 0 must NOT execute!
+    let marker = fs.path_join(dir, "par_atomic_marker.txt")
+    let p_par_atomic = fs.path_join(dir, "proc_parallel_atomic.grace")
+    let p_par_atomic_ok = fs.path_join(dir, "proc_parallel_atomic_ok.grace")
+    if str.eq(sys.os(), "windows") {
+        let _ = fs.write_text(p_par_atomic,
+            "use std.sys\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"cmd.exe\"]) {\n" +
+            "        var cmds = StrVec.new()\n" +
+            "        cmds.push(\"cmd.exe\\n/c\\necho leaked > " + marker + "\")\n" +
+            "        cmds.push(\"grace-no-such-bin\")\n" +
+            "        let _ = sys.exec_parallel(cmds, 2)\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_par_atomic))
+        assert !fs.exists(marker)
+    } else {
+        let _ = fs.write_text(p_par_atomic,
+            "use std.sys\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"/bin/sh\"]) {\n" +
+            "        var cmds = StrVec.new()\n" +
+            "        cmds.push(\"/bin/sh\\n-c\\nprintf x > \\\"$1\\\"\\n_\\n" + marker + "\")\n" +
+            "        cmds.push(\"echo\\nnope\")\n" +
+            "        let _ = sys.exec_parallel(cmds, 2)\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_par_atomic))
+        assert !fs.exists(marker)
+
+        // Positive control: command 0 alone succeeds and creates the marker file.
+        let _ = fs.write_text(p_par_atomic_ok,
+            "use std.sys\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"/bin/sh\"]) {\n" +
+            "        var cmds = StrVec.new()\n" +
+            "        cmds.push(\"/bin/sh\\n-c\\nprintf x > \\\"$1\\\"\\n_\\n" + marker + "\")\n" +
+            "        assert sys.exec_parallel(cmds, 1) == 0\n" +
+            "    }\n}\n")
+        let r_par_ok = run_grace2("run", p_par_atomic_ok)
+        assert r_par_ok.exit_code == 0
+        assert fs.exists(marker)
+    }
+
+    // Test std.sys.Command on all platforms (including Linux).
+    let p_sys_cmd = fs.path_join(dir, "proc_sys_cmd.grace")
+    let _ = fs.write_text(p_sys_cmd,
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"true\"]) {\n" +
+        "        var c = sys.Command.new(\"echo\")\n" +
+        "        c.arg(\"nope\")\n" +
+        "        let child = c.spawn()\n" +
+        "        let _ = child\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_sys_cmd))
+    let p_sys_cmd_miss = fs.path_join(dir, "proc_sys_cmd_missing.grace")
+    let _ = fs.write_text(p_sys_cmd_miss,
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"true\"]) {\n" +
+        "        var c = sys.Command.new(\"grace-no-such-bin\")\n" +
+        "        let child = c.spawn()\n" +
+        "        let _ = child\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_sys_cmd_miss))
+
     let p_spawn = fs.path_join(dir, "proc_spawn.grace")
     let linux_rt = str.eq(sys.os(), "linux") || str.eq(sys.os(), "android")
     if linux_rt {
@@ -616,17 +688,6 @@ test "wave4: proc and net capability checks before resolution" {
             "        println(\"SHOULD_DENY\")\n" +
             "    }\n}\n")
         assert_capability_denied(run_grace2("run", p_out_miss))
-    } else {
-        let _ = fs.write_text(p_spawn,
-            "use std.sys\nfn main() with Process {\n" +
-            "    with proc.allow_bins([\"true\"]) {\n" +
-            "        var c = sys.Command.new(\"echo\")\n" +
-            "        c.arg(\"nope\")\n" +
-            "        let child = c.spawn()\n" +
-            "        let _ = child\n" +
-            "        println(\"SHOULD_DENY\")\n" +
-            "    }\n}\n")
-        assert_capability_denied(run_grace2("run", p_spawn))
     }
 
     let allowed = if str.eq(sys.os(), "windows") {
@@ -969,4 +1030,229 @@ test "wave4: capability stacks isolate siblings and inherit parent frames" {
     assert rc == 0
     println("CAP_STACK_OK")
     println("CAP_INHERIT_OK")
+}
+
+effect CapAbortCtl {
+    ctl fn suspend_here() -> i64
+}
+
+test "wave4: cooperative fiber capability isolation (task.all, race, race_ok, timeout, ctl)" {
+    // 1. task.all: sibling fibers stay 100% isolated across yields, and caller is unaffected.
+    with task.deterministic(seed: 1) {
+        let f0_seen_a = AtomicI64.new(-1)
+        let f0_seen_b = AtomicI64.new(-1)
+        let f1_seen_a = AtomicI64.new(-1)
+        let f1_seen_b = AtomicI64.new(-1)
+        let (ra, rb) = task.all(
+            {
+                with net.allow_hosts(["only-a"]) {
+                    task.sleep(20.ms)
+                    f0_seen_a.store(grace_cap_net_check(__mem.ptr_of("only-a")))
+                    f0_seen_b.store(grace_cap_net_check(__mem.ptr_of("only-b")))
+                    11
+                }
+            },
+            {
+                with net.allow_hosts(["only-b"]) {
+                    task.sleep(40.ms)
+                    f1_seen_a.store(grace_cap_net_check(__mem.ptr_of("only-a")))
+                    f1_seen_b.store(grace_cap_net_check(__mem.ptr_of("only-b")))
+                    22
+                }
+            },
+        )
+        assert ra == 11 && rb == 22
+        assert f0_seen_a.load() == 1
+        assert f0_seen_b.load() == 0
+        assert f1_seen_a.load() == 0
+        assert f1_seen_b.load() == 1
+        assert grace_cap_net_check(__mem.ptr_of("other")) == 1
+
+        // Caller frames are inherited by both fibers and preserved when one fiber narrows further.
+        with net.allow_hosts(["only-a", "only-b"]) {
+            let inh_f0_b = AtomicI64.new(-1)
+            let inh_f1_b = AtomicI64.new(-1)
+            let inh_f1_other = AtomicI64.new(-1)
+            let (ia, ib) = task.all(
+                {
+                    with net.allow_hosts(["only-a"]) {
+                        task.sleep(10.ms)
+                        inh_f0_b.store(grace_cap_net_check(__mem.ptr_of("only-b")))
+                        1
+                    }
+                },
+                {
+                    task.sleep(20.ms)
+                    inh_f1_b.store(grace_cap_net_check(__mem.ptr_of("only-b")))
+                    inh_f1_other.store(grace_cap_net_check(__mem.ptr_of("other")))
+                    2
+                },
+            )
+            assert ia == 1 && ib == 2
+            assert inh_f0_b.load() == 0
+            assert inh_f1_b.load() == 1
+            assert inh_f1_other.load() == 0
+            assert grace_cap_net_check(__mem.ptr_of("only-b")) == 1
+            assert grace_cap_net_check(__mem.ptr_of("other")) == 0
+        }
+        assert grace_cap_net_check(__mem.ptr_of("other")) == 1
+
+        // 2. task.race: dropping a suspended fiber inside `with net.allow_hosts(...)`
+        //    must never poison caller TLS or double-free across repeated rounds.
+        var r: i64 = 0
+        while r < 8 {
+            let winner = task.race(
+                {
+                    with net.allow_hosts(["race-only"]) {
+                        task.sleep(50.ms)
+                        99
+                    }
+                },
+                {
+                    task.sleep(10.ms)
+                    7
+                },
+            )
+            assert winner == 7
+            assert grace_cap_net_check(__mem.ptr_of("other")) == 1
+            r += 1
+        }
+
+        // 3. task.timeout: dropping a timed-out fiber inside `with proc.allow_bins(...)`
+        //    must never poison caller TLS.
+        var t: i64 = 0
+        while t < 8 {
+            let (ok, val) = task.timeout(10.ms, {
+                with proc.allow_bins(["timeout-only"]) {
+                    task.sleep(50.ms)
+                    123
+                }
+            })
+            assert !ok && val == 0
+            assert grace_cap_proc_check(__mem.ptr_of("other")) == 1
+            t += 1
+        }
+
+        // 4. task.race_ok: dropping a losing fiber inside `with env.allow_keys(...)`
+        //    must never poison caller TLS.
+        let r_ok = race_ok[i64, i64](
+            || -> Result[i64, i64] {
+                with env.allow_keys(["race-ok-only"]) {
+                    task.sleep(50.ms)
+                    Result[i64, i64].Ok(99)
+                }
+            },
+            || -> Result[i64, i64] {
+                task.sleep(5.ms)
+                Result[i64, i64].Ok(42)
+            },
+        )
+        assert r_ok.is_ok()
+        assert grace_cap_env_check(__mem.ptr_of("other")) == 1
+    }
+
+    // 5. ctl/resume early cancel: aborting a suspended `ctl` body inside
+    //    `with net.allow_hosts(["ctl-only"])` must neither leak into the handler arm
+    //    nor poison the caller after `handle` exits.
+    var handler_saw_other: i64 = -1
+    let aborted = handle {
+        with net.allow_hosts(["ctl-only"]) {
+            let _ = CapAbortCtl.suspend_here()
+            0
+        }
+    } with CapAbortCtl {
+        ctl fn suspend_here() -> i64 {
+            handler_saw_other = grace_cap_net_check(__mem.ptr_of("other"))
+            77
+        }
+    }
+    assert aborted == 77
+    assert handler_saw_other == 1
+    assert grace_cap_net_check(__mem.ptr_of("other")) == 1
+}
+
+test "wave4: ThreadPool inherits caller capability snapshots and restores workers" {
+    // Pool created OUTSIDE any `with net.allow_hosts(...)` scope.
+    var pool = ThreadPool.with_capacity(1, 8)
+    assert pool.size() == 1
+
+    let gate = Semaphore.new(0)
+    let job_allowed = AtomicI64.new(-1)
+    let job_evil = AtomicI64.new(-1)
+
+    // Submit inside `with net.allow_hosts(["127.0.0.1"])`, then exit the `with`
+    // block before releasing the worker to verify snapshot lifetime outlives the caller scope.
+    with net.allow_hosts(["127.0.0.1"]) {
+        assert pool.submit(|| {
+            gate.acquire()
+            job_allowed.store(grace_cap_net_check(__mem.ptr_of("127.0.0.1")))
+            job_evil.store(grace_cap_net_check(__mem.ptr_of("evil.example")))
+        })
+    }
+    // Caller outside the scope is unrestricted.
+    assert grace_cap_net_check(__mem.ptr_of("evil.example")) == 1
+    gate.release()
+    pool.wait()
+    assert job_allowed.load() == 1
+    assert job_evil.load() == 0
+
+    // Subsequent job submitted outside the scope on the SAME worker is unaffected.
+    let after_evil = AtomicI64.new(-1)
+    assert pool.submit(|| {
+        after_evil.store(grace_cap_net_check(__mem.ptr_of("evil.example")))
+    })
+    pool.wait()
+    assert after_evil.load() == 1
+
+    // A job that leaves an unpopped capability frame must not poison the worker for later jobs.
+    assert pool.submit(|| {
+        grace_cap_env_push(__mem.ptr_of("leaked-only"))
+    })
+    pool.wait()
+    let after_leak = AtomicI64.new(-1)
+    assert pool.submit(|| {
+        after_leak.store(grace_cap_env_check(__mem.ptr_of("other")))
+    })
+    pool.wait()
+    assert after_leak.load() == 1
+
+    // Rejected try_submit inside an active capability scope must free its snapshot cleanly.
+    let hold_start = Semaphore.new(0)
+    let hold_done = Semaphore.new(0)
+    var small = ThreadPool.with_capacity(1, 1)
+    assert small.size() == 1
+    assert small.submit(|| {
+        hold_start.release()
+        hold_done.acquire()
+    })
+    hold_start.acquire()
+    with net.allow_hosts(["127.0.0.1"]) {
+        assert small.try_submit(|| {})
+        assert !small.try_submit(|| {})
+    }
+    hold_done.release()
+    small.shutdown()
+    pool.shutdown()
+
+    // End-to-end subprocess check: real DNS lookup inside a ThreadPool job submitted
+    // under `with net.allow_hosts(["127.0.0.1"])` traps with `capability_denied`.
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_pool_cap_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(dir)
+    defer { let _ = fs.remove_all(dir) }
+    let p_pool_deny = fs.path_join(dir, "pool_net_deny.grace")
+    let _ = fs.write_text(p_pool_deny,
+        "use std.thread.{ThreadPool}\n" +
+        "use std.rt_net_http.{net_dns_resolve_v4}\n" +
+        "fn main() with Net {\n" +
+        "    var pool = ThreadPool.new(1)\n" +
+        "    with net.allow_hosts([\"127.0.0.1\"]) {\n" +
+        "        assert pool.submit(|| {\n" +
+        "            let _ = net_dns_resolve_v4(\"example.com\")\n" +
+        "            println(\"SHOULD_DENY\")\n" +
+        "        })\n" +
+        "        pool.wait()\n" +
+        "    }\n" +
+        "    pool.shutdown()\n" +
+        "}\n")
+    assert_capability_denied(run_grace2("run", p_pool_deny))
 }

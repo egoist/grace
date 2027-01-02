@@ -855,7 +855,6 @@ fn dns_query_udp(host: str, qtype: i64, mut out_records: StrVec) -> i64 {
 }
 
 fn net_cap_require(host: str) {
-    if str.len(host) == 0 { return }
     if grace_cap_net_check(host as i64) == 0 {
         grace_trap("capability_denied" as i64, "network host blocked by net.allow_hosts" as i64)
     }
@@ -916,9 +915,9 @@ pub fn net_dns_lookup_type(host: str, qtype: i64) -> StrVec {
     if qtype == DNS_QTYPE_A {
         return net_dns_lookup(host)
     }
-    net_cap_require(host)
     var out = StrVec.new()
     if str.len(host) == 0 { return out }
+    net_cap_require(host)
     if qtype == DNS_QTYPE_AAAA {
         if net_is_ipv6_literal(host) { out.push(host); return out }
         let _ = dns_lookup_hosts_type(host, DNS_QTYPE_AAAA, mut out)
