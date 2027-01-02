@@ -30,6 +30,12 @@ grace test tests/my_tests.grace
 grace test tests/my_tests.grace --filter clamp
 ```
 
+List the tests in a file without compiling or running them with `--list` (combine with `-k` / `--filter` to narrow the listing; each matching test name is printed on its own stdout line):
+
+```bash
+grace test tests/my_tests.grace --list
+```
+
 Platform-specific test files can place a `// @platform(os)` or `// @platform(os-arch)` (or comma-separated `// @platform(macos, linux)`) directive in the file header; `grace test` skips incompatible hosts cleanly with exit code 0.
 
 ## Generating API Documentation (`grace doc`)

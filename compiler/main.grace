@@ -47,6 +47,7 @@ fn print_help() {
     println("  bench [path] [-k STR]    Run benchmarks with warmup & median timing")
     println("  profile <file> [--alloc] Profile compilation and execution phases")
     println("  test <file> [-k STR] [--seed N] [--replay N]  Run tests with filter/replay")
+    println("  test <file> --list       List matching test names without running them")
     println("  build <file> [--emit exe|shared|wasm|component|mir]  Build native or Wasm")
     println("  lint [--fix] <file>      Static lints with optional auto-fix")
     println("  install                  Install & lock all dependencies from `package.grace`")
@@ -249,6 +250,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
     var checked = false
     var filter_k: str = ""
     var seed_str: str = ""
+    var list_only = false
     var i = 2
     while i < argc {
         let a = sys.arg(i)
@@ -264,6 +266,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         else if str.eq(a, "-O2") { level = 2 }
         else if str.eq(a, "--checked-arith") { checked = true }
         else if str.eq(a, "--verify-proofs") { g_verify_proofs = 1 }
+        else if str.eq(a, "--list") { list_only = true }
         else if str.eq(a, "-k") || str.eq(a, "--filter") {
             i += 1
             if i >= argc { io.eprintln("error: missing test filter substring"); return 1 }
@@ -288,7 +291,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         i += 1
     }
     if !valid_backend(backend) { return 1 }
-    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--seed N] [--replay TOKEN] [--release] [--checked-arith] [--verify-proofs]"); return 1 }
+    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--list] [--seed N] [--replay TOKEN] [--release] [--checked-arith] [--verify-proofs]"); return 1 }
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
@@ -301,6 +304,26 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
     }
     if pkg_ast_read_arith_policy(pkg_ast) == PKG_ARITH_TRAP {
         checked = true
+    }
+    if list_only {
+        // Print matching `test "..."` names without compiling or running them.
+        let src = fs.read_text(path)
+        let root = parse_single_file(path, src)
+        let rendered = diag_render_all(src, path)
+        if str.len(rendered) > 0 { io.eprint(rendered) }
+        if diag_error_count() > 0 { return 1 }
+        var li = 0
+        while li < ast_clen(root) {
+            let it = ast_child(root, li)
+            if g_n_kind[it] == NK_TEST {
+                let tname = ast_str0(it)
+                if str.len(filter_k) == 0 || str.contains(tname, filter_k) {
+                    println(tname)
+                }
+            }
+            li += 1
+        }
+        return 0
     }
     let skip_reason = test_platform_skip_reason(path)
     if str.len(skip_reason) > 0 {
@@ -1468,7 +1491,7 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         return cmd_check(cpath, target)
     }
     if str.eq(cmd, "test") {
-        if argc < 3 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--seed N] [--replay N]"); return 1 }
+        if argc < 3 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--list] [--seed N] [--replay N]"); return 1 }
         return cmd_test(argc)
     }
     if str.eq(cmd, "bench") { return cmd_bench(argc) }

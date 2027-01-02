@@ -1034,7 +1034,7 @@ grace install [--help]
 grace remove <ALIAS>
 grace pkg <add|install|remove|list|lock|verify|update|why> [--help]
 grace check [FILE] [--target TARGET]
-grace test <FILE> [-k|--filter SUBSTR] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [--verify-proofs] [-l LIB]
+grace test <FILE> [-k|--filter SUBSTR] [--list] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [--verify-proofs] [-l LIB]
 grace run [FILE] [--target web] [--port N] [--server] [--release|--dev] [--checked-arith] [--verify-proofs] [-l LIB] [-- ARGS...]
 grace build [FILE] [--dev|--release|-O0..-O3] [--target TARGET] [--emit exe|shared|cdylib|wasm|component|mir|staticlib]
                    [--emit-mir] [--test-runner] [--supercompile] [--checked-arith] [--verify-proofs] [-l LIB] [--no-ssr] [--server] [-o PATH]

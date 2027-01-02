@@ -69,6 +69,7 @@ Run the smallest command that answers the current question. Diagnostics go to st
 | Type, borrow, effect, DBM check | `grace check file.grace` | `ok: file.grace checked in ...ms (N checked \| DBM proved: ...)` or `error[kind]` with span and `= help:` |
 | Tests | `grace test file.grace` | Runs every `test "..."` block natively; stops at the first failure with `grace trap [assertion_failed]` and exit code 101 |
 | One test | `grace test file.grace -k SUBSTR` | Filters test blocks by substring |
+| List tests | `grace test file.grace --list` | Prints each matching `test "..."` name on stdout without compiling or running them; combine with `-k SUBSTR` |
 | Deterministic replay | `grace test file.grace --seed N` / `--replay N` | Seeds and reproduces `with task.deterministic` scheduling; a failing seeded run prints the replay command |
 | Lints | `grace lint file.grace` | Style and semantic lints, `--fix` where available |
 | Capabilities and FFI | `grace audit file.grace --strict-ffi` (add `--strict-prod` for production manifests) | Inventories effects, extern blocks and manifest policy violations |

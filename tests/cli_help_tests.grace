@@ -83,3 +83,40 @@ test "grace web help or bad arguments do not build the site" {
         assert !fs.exists(dist)
     }
 }
+
+test "grace test --list prints matching test names without compiling" {
+    let base = fs.make_temp_dir("grace_cli_list_")
+    assert str.len(base) > 0
+    defer { let _ = fs.remove_all(base) }
+    let f = fs.path_join(base, "sample.grace")
+    assert fs.write_text(f, "fn add(a: i64, b: i64) -> i64 { a + b }\n\n" +
+        "test \"adds numbers\" {\n    assert add(1, 2) == 3\n}\n\n" +
+        "test \"rejects strings\" {\n    assert add(2, 3) == 5\n}\n\n" +
+        "test \"would fail at runtime\" {\n    assert false\n}\n")
+
+    // A failing test is still listed: --list never compiles or runs the file.
+    let all = run_in(base, "test sample.grace --list")
+    assert all.code == 0, all.err
+    assert all.out == "adds numbers\nrejects strings\nwould fail at runtime\n", all.out
+    assert !all.out.contains("ok:"), all.out
+    assert !all.out.contains("test result"), all.out
+
+    let one = run_in(base, "test sample.grace -k numbers --list")
+    assert one.code == 0, one.err
+    assert one.out == "adds numbers\n", one.out
+
+    let none = run_in(base, "test sample.grace --list -k zzz")
+    assert none.code == 0, none.err
+    assert none.out == "", none.out
+
+    let usage = run_in(base, "test --list")
+    assert usage.code == 1
+    assert usage.err.contains("[--list]"), usage.err
+
+    let broken = fs.path_join(base, "broken.grace")
+    assert fs.write_text(broken, "test \"broken\" {\n    let x =\n}\n")
+    let rb = run_in(base, "test broken.grace --list")
+    assert rb.code == 1, rb.err
+    assert rb.err.contains("error["), rb.err
+    assert rb.out == "", rb.out
+}
