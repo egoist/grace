@@ -409,10 +409,16 @@ const TC_MED_CUR_OFF:    i64 = 1536
 const TC_MED_END_OFF:    i64 = 1544
 const TC_MED_CNT_OFF:    i64 = 1552
 const TC_MED_TBL_OFF:    i64 = 1600
-// 4-slot per-thread immutable string length cache (inside tc's zeroed 0..2048 region)
+// 4-slot per-thread immutable string length cache (inside tc's zeroed 0..2048 region).
+// TC_STR_EPOCH_OFF stores the global epoch last observed by this thread.
 const TC_STR_CACHE_OFF:  i64 = 1856
 const TC_STR_IDX_OFF:    i64 = 1920
 const TC_STR_ACT_OFF:    i64 = 1928
+const TC_STR_EPOCH_OFF:  i64 = 1936
+
+// Advanced on every grace_free of a block larger than 32 bytes and on every
+// grace_realloc, so another thread cannot keep a length for a reused address.
+static mut g_str_cache_epoch: i64 = 0
 
 // Lazily mapped metadata page: 19 cache-line-aligned (64B) class descriptors.
 // Class `c` descriptor at `g_alloc_meta + c * 64`:
@@ -1035,7 +1041,8 @@ pub fn grace_sys_release_memory() {
 // Direct-mapped 128-slot directory (1 page: 128 * 16B = 2048B) mapping each
 // live thread's unique `__cpu.thread_ptr()` to a private 4 KiB per-thread
 // cache of 19 size-class free-lists (`cls * 16`: `[0]=head, [8]=count`).
-// Fast path (`grace_alloc`/`grace_free`): zero locks, zero atomics.
+// Fast path (`grace_alloc`/`grace_free`): zero locks. Frees of blocks larger
+// than 32 bytes also advance `g_str_cache_epoch`.
 
 static mut g_tcache_dir:  i64 = 0
 static mut g_tcache_lock: i64 = 0
@@ -1325,6 +1332,36 @@ fn rt_tcache_spill(tc: i64, cls: i64) {
 }
 
 @inline
+fn rt_str_epoch_bump() {
+    let _ = __atomic.xadd(__mem.addr_of(g_str_cache_epoch), 1)
+}
+
+@inline
+fn rt_str_epoch_load() -> i64 {
+    __atomic.load(__mem.addr_of(g_str_cache_epoch))
+}
+
+fn rt_str_cache_clear(tc: i64) {
+    let base = tc + TC_STR_CACHE_OFF
+    __mem.store_i64(base, 0, 0)
+    __mem.store_i64(base, 16, 0)
+    __mem.store_i64(base, 32, 0)
+    __mem.store_i64(base, 48, 0)
+    __mem.store_i64(tc, TC_STR_ACT_OFF, 0)
+}
+
+/// Drops this thread's slots when `g_str_cache_epoch` has moved since they were stored.
+/// Returns the epoch observed by that check.
+fn rt_str_cache_sync(tc: i64) -> i64 {
+    let global = rt_str_epoch_load()
+    if __mem.load_i64(tc, TC_STR_EPOCH_OFF) != global {
+        rt_str_cache_clear(tc)
+        __mem.store_i64(tc, TC_STR_EPOCH_OFF, global)
+    }
+    global
+}
+
+@inline
 fn rt_str_cache_invalidate_tc(tc: i64, ptr: i64) {
     if tc != 0 && __mem.load_i64(tc, TC_STR_ACT_OFF) != 0 {
         let base = tc + TC_STR_CACHE_OFF
@@ -1344,6 +1381,7 @@ pub fn rt_str_cache_put(ptr: i64, len: i64) {
     var tc = rt_tcache_lookup(tls)
     if tc == 0 && tls != 0 { tc = rt_tcache_register(tls) }
     if tc == 0 { return }
+    let _ = rt_str_cache_sync(tc)
     let base = tc + TC_STR_CACHE_OFF
     if __mem.load_i64(base, 0) == ptr { __mem.store_i64(base, 8, len); return }
     if __mem.load_i64(base, 16) == ptr { __mem.store_i64(base, 24, len); return }
@@ -1378,12 +1416,25 @@ pub fn rt_str_cache_put_checked(ptr: i64, len: i64) {
 pub fn rt_str_len_long(s: i64) -> i64 {
     let tls = __cpu.thread_ptr()
     let tc = rt_tcache_lookup(tls)
-    if tc != 0 && __mem.load_i64(tc, TC_STR_ACT_OFF) != 0 {
-        let base = tc + TC_STR_CACHE_OFF
-        if __mem.load_i64(base, 0) == s { return __mem.load_i64(base, 8) }
-        if __mem.load_i64(base, 16) == s { return __mem.load_i64(base, 24) }
-        if __mem.load_i64(base, 32) == s { return __mem.load_i64(base, 40) }
-        if __mem.load_i64(base, 48) == s { return __mem.load_i64(base, 56) }
+    if tc != 0 {
+        let seen = rt_str_cache_sync(tc)
+        if __mem.load_i64(tc, TC_STR_ACT_OFF) != 0 {
+            let base = tc + TC_STR_CACHE_OFF
+            var hit: i64 = -1
+            if __mem.load_i64(base, 0) == s { hit = __mem.load_i64(base, 8) }
+            else if __mem.load_i64(base, 16) == s { hit = __mem.load_i64(base, 24) }
+            else if __mem.load_i64(base, 32) == s { hit = __mem.load_i64(base, 40) }
+            else if __mem.load_i64(base, 48) == s { hit = __mem.load_i64(base, 56) }
+            // A free on another thread can reuse `s` after `seen` was loaded.
+            // Trust the slot only when the epoch is still `seen`.
+            if hit >= 0 && rt_str_epoch_load() == seen {
+                return hit
+            }
+            if hit >= 0 {
+                rt_str_cache_clear(tc)
+                __mem.store_i64(tc, TC_STR_EPOCH_OFF, rt_str_epoch_load())
+            }
+        }
     }
     rt_cstr_len(s)
 }
@@ -1557,7 +1608,10 @@ pub fn grace_free(ptr: i64) {
         let tls = __cpu.thread_ptr()
         let tc = rt_tcache_lookup(tls)
         if tc != 0 {
-            if tag >= 2 { rt_str_cache_invalidate_tc(tc, ptr) }
+            if tag >= 2 {
+                rt_str_epoch_bump()
+                rt_str_cache_invalidate_tc(tc, ptr)
+            }
             __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
             let cell = tc + (tag << 4)
             let head = __mem.load_i64(cell, 0)
@@ -1570,6 +1624,7 @@ pub fn grace_free(ptr: i64) {
             }
             return
         }
+        if tag >= 2 { rt_str_epoch_bump() }
         let meta = rt_alloc_ensure_meta()
         let desc = meta + (tag << 6)
         rt_alloc_lock(desc)
@@ -1583,6 +1638,7 @@ pub fn grace_free(ptr: i64) {
     if magic == ALLOC_MAGIC_MED && tag >= 0 && tag < ALLOC_MED_CLASSES {
         let tls = __cpu.thread_ptr()
         let tc = rt_tcache_lookup(tls)
+        rt_str_epoch_bump()
         if tc != 0 {
             rt_str_cache_invalidate_tc(tc, ptr)
             __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
@@ -1608,6 +1664,7 @@ pub fn grace_free(ptr: i64) {
         return
     }
     if magic == ALLOC_MAGIC_MMAP && tag >= OS_PAGE_SIZE {
+        rt_str_epoch_bump()
         __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
         let base = ptr - ALLOC_HDR_SIZE
         let tls = __cpu.thread_ptr()
@@ -1636,6 +1693,7 @@ pub fn grace_realloc(ptr: i64, new_bytes: i64) -> i64 {
     if ptr == 0 {
         return grace_alloc(new_bytes)
     }
+    rt_str_epoch_bump()
     if new_bytes <= 0 {
         grace_free(ptr)
         return 0
