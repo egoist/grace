@@ -118,3 +118,11 @@ grace web --help                    # List every option
 ```
 
 Grace's pure-Grace Wasm32 binary emitter compiles each island directly into a `.wasm` module of ~1.5–3.5 KiB (about 10 KiB more if it uses `Vec` or builds strings) and ships `web.islands_runtime_js()` (`< 3 KiB`) for hydration — with zero JavaScript build tools. For full-app routing, SSR, and automatic static site generation with progressive WASM hydration (which now powers [grace.egoist.dev](https://grace.egoist.dev/) itself), see the [Native & Web UI (`std.ui`) Guide](./guide-native-ui.html).
+
+## Browser WebView bridge
+
+A browser `<WebView>` is a sandboxed iframe. On served pages with a concrete `http://` or `https://` origin, inline HTML (`webview_load_html`) wraps its bridge script in a private scope, creates a `MessageChannel`, and transfers one port to the parent's concrete origin with a per-load nonce. Startup `window.grace.postMessage` calls are queued on that channel until the parent validates `e.origin === "null"`, `e.source`, nonce, and mounted view state. `window.grace.postMessage` and host commands (`webview_eval_js`, back, forward) travel only on that port; they are never posted to `*` or `"null"`.
+
+The `srcdoc` attribute is not a credential. It remains after the iframe navigates, so the host does not trust it. Leaving the inline document (non-persisted `pagehide`), loading an external URL with `webview_load_url`, or removing/replacing the view during reconciliation permanently closes the channel and discards queued messages. A page kept in the back-forward cache (`persisted: true`) keeps its bridge. Reloading a bound inline view or moving a live keyed inline view during reconciliation creates a fresh generation with a new nonce and a new channel. External URLs do not receive the injected script. When a web build is opened directly as a `file://` page (opaque origin `"null"`), the view still renders, logs a console warning, and disables two-way WebView messaging to avoid wildcard `postMessage` targets.
+
+Guest strings crossing this host fail closed. If allocation returns null or a span without room for the trailing NUL, the host throws and leaves guest memory unchanged. A read whose pointer is outside the Wasm buffer, or whose bytes have no trailing NUL, throws instead of decoding a slice through the last byte.

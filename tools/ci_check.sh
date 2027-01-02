@@ -114,4 +114,6 @@ sh "$ROOT/tools/security_baseline.sh"
 
 echo "==> release_attest selftest"
 python3 "$ROOT/tools/release_attest.py" selftest
+echo "==> web_host_bridge_tests"
+node "$ROOT/tests/web_host_bridge_tests.js"
 echo "==> All quality checks passed"
