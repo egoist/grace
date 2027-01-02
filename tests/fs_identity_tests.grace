@@ -58,6 +58,20 @@ test "abs_path resolves directory links, also for files that do not exist yet" {
     }
 }
 
+test "abs_path keeps the directory of a missing one-letter name with a stream suffix" {
+    let dir = fs.abs_path(fs.make_temp_dir("grace_ident_"))
+    defer { let _ = fs.remove_all(dir) }
+    let slash = if win() { "\\" } else { "/" }
+    // Not `path_join`, which reads `a:` as a drive on Windows
+    let stream = dir + slash + "a:s"
+    assert(str.eq(fs.abs_path(stream), stream))
+    let below = dir + slash + "new" + slash + "a:s"
+    assert(str.eq(fs.abs_path(below), below))
+    // The file exists, its stream does not
+    assert(fs.write_text(fs.path_join(dir, "a"), "x"))
+    assert(str.eq(fs.abs_path(stream), stream))
+}
+
 fn make_link(target: str, at: str, directory: bool) -> bool with fs.Write {
     if !win() { return fs.symlink(target, at) }
     win_mklink(if directory { "/J" } else { "" }, at, target)
