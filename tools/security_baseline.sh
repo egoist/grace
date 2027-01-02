@@ -28,6 +28,7 @@ tests/trap_location_tests.grace
 tests/trap_backtrace_tests.grace
 tests/http_limits_tests.grace
 tests/pkg_dep_grants_tests.grace
+tests/pkg_fetch_safety_tests.grace
 tests/pkg_grants_transitive_tests.grace
 tests/pkg_grant_lock_tests.grace
 tests/pkg_grant_perhop_tests.grace
