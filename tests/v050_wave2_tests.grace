@@ -96,7 +96,7 @@ effect AuditEff {
     sync fn record(n: i64)
 }
 
-handler AuditViaTrace for AuditEff {
+handler AuditViaTrace for AuditEff with TraceEff {
     sync fn record(n: i64) {
         TraceEff.log(n * 10)
     }

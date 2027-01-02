@@ -15,6 +15,7 @@ use compiler.lends.*
 use compiler.mono.{mono_origin_tmpl_ro, mono_plain_name, mono_dyn_trait_node}
 use compiler.view_dsl.*
 use compiler.relprove.*
+use compiler.effects_lower.*
 
 // ---------------------------------------------------------------------------
 // Global Checker Symbol Tables (Integer-Keyed, Zero String Allocations!)
@@ -2754,26 +2755,27 @@ fn chk_types_compat(expected: i64, actual: i64) -> bool {
     expected == TY_ANY || actual == TY_ANY || expected == actual
 }
 
+fn chk_eff_matches(need: i64, have: i64) -> bool {
+    have == need || have == SYM_IO || have == SYM_ALL
+}
+
 fn has_with_effect(c: ChkCtx, eff_sym: i64) -> bool {
     var i: i64 = 0
     let m = c.active_with_effs.len()
     while i < m {
         let e: i64 = c.active_with_effs[i]
-        if e == eff_sym || e == SYM_IO || e == SYM_ALL { return true }
+        if chk_eff_matches(eff_sym, e) { return true }
         i += 1
     }
     false
 }
 
-fn has_effect_in_scope(mut c: ChkCtx, eff_sym: i64) -> bool {
-    if has_with_effect(c, eff_sym) { return true }
-    if g_ast_eff_params.contains(eff_sym) { return true }
-    if c.cur_fn_is_main_or_test != 0 { return true }
+fn chk_row_has_eff(c: ChkCtx, eff_sym: i64) -> bool {
     var i: i64 = 0
     let n = c.cur_fn_effs.len()
     while i < n {
         let e: i64 = c.cur_fn_effs[i]
-        if e == eff_sym || e == SYM_IO || e == SYM_ALL { return true }
+        if chk_eff_matches(eff_sym, e) { return true }
         i += 1
     }
     false
@@ -10743,8 +10745,18 @@ fn check_view_node(mut c: ChkCtx, vn: i64, is_html: bool) {
     }
 }
 
-fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: i64) {
-    if has_with_effect(c, eff_sym) { return }
+fn chk_host_grant_section(mut c: ChkCtx) -> str {
+    let g = chk_resolve_grant_for_module(c.cur_mod)
+    if g.is_dep { return "`Dep.caps` or `Grant.caps`" }
+    if c.cur_fn_is_main_or_test == 2 { return "`caps` or `test_caps`" }
+    "`caps`"
+}
+
+// One authorization predicate for a concrete host capability: an enclosing
+// with, the function effect row, or (for main and test) the applicable
+// package.grace grant. A parser-wide `effect` parameter is not authority.
+fn chk_host_cap_held(mut c: ChkCtx, eff_sym: i64) -> bool {
+    if has_with_effect(c, eff_sym) { return true }
     if c.cur_fn_is_main_or_test != 0 {
         if c.cur_mod >= 0 && (c.cur_mod == 0 || g_mod_is_std[c.cur_mod] == 0) {
             let eff = c_sym_str(c, eff_sym)
@@ -10752,29 +10764,67 @@ fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: 
             let root_ok = if g_chk_pkg_caps_enforced != 0 { chk_pkg_allows_cap(eff, is_test) } else { true }
             let g = chk_resolve_grant_for_module(c.cur_mod)
             let dep_ok = chk_cap_in_csv(g.caps, eff)
-            if !root_ok || (g.constrained && !dep_ok) {
-                let sec = if g.is_dep {
-                    "`Dep.caps` / `Grant { via: [...] }`"
-                } else if is_test { "`caps` or `test_caps`" } else { "`caps`" }
-                c_diag_error(mut c,
-                    "undeclared_capability",
-                    str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` required by `", str.concat(who, "`")))),
-                    st, en,
-                    str.concat("add `\"", str.concat(eff, str.concat("\"` to ", str.concat(sec, " in package.grace, or handle it in a `with ... { ... }` block"))))
-                )
-            }
+            if !root_ok || (g.constrained && !dep_ok) { return false }
         }
+        return true
+    }
+    chk_row_has_eff(c, eff_sym)
+}
+
+fn chk_atten_missing(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: i64) {
+    if chk_host_cap_held(mut c, eff_sym) { return }
+    let eff = c_sym_str(c, eff_sym)
+    if c.cur_fn_is_main_or_test != 0 {
+        c_diag_error(mut c,
+            "undeclared_capability",
+            str.concat("`", str.concat(who, str.concat("` does not grant `", str.concat(eff, "`, and package.grace does not grant it")))),
+            st, en,
+            str.concat("add ", str.concat(eff, str.concat(" to ", str.concat(chk_host_grant_section(mut c), "; a with attenuation is not a grant"))))
+        )
         return
     }
-    if !has_effect_in_scope(mut c, eff_sym) {
-        let eff = c_sym_str(c, eff_sym)
-        c_diag_error(mut c, 
+    c_diag_error(mut c,
+        "unhandled_effect",
+        str.concat("`", str.concat(who, str.concat("` requires `", str.concat(eff, "` on the enclosing function and does not grant it")))),
+        st, en,
+        str.concat("add with ", str.concat(eff, " to this function; a with attenuation is not a grant"))
+    )
+}
+
+fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: i64) {
+    let raw = c_sym_str(c, eff_sym)
+    let eff = c_sym_str(c, el_effect_display_sym(eff_sym))
+    if chk_is_builtin_host_cap(raw) {
+        if chk_host_cap_held(mut c, eff_sym) { return }
+        if c.cur_fn_is_main_or_test != 0 {
+            c_diag_error(mut c,
+                "undeclared_capability",
+                str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` required by `", str.concat(who, "`")))),
+                st, en,
+                str.concat("add ", str.concat(eff, str.concat(" to ", str.concat(chk_host_grant_section(mut c), " in package.grace"))))
+            )
+            return
+        }
+        c_diag_error(mut c,
             "unhandled_effect",
             str.concat("calling `", str.concat(who, str.concat("` requires effect `", str.concat(eff, "`, which is not in scope")))),
             st, en,
-            str.concat("add `with ", str.concat(eff, "` to this function or handle it in a `with ... { ... }` block"))
+            str.concat("add with ", str.concat(eff, " to this function"))
         )
+        return
     }
+    if has_with_effect(c, eff_sym) { return }
+    // Generated constructors are checked where they are installed, including main and test.
+    // Other non-host requirements in main and test are not manifest capabilities.
+    let install = str.starts_with(who, "__eff_mk_") && el_is_user_effect_auth(eff_sym)
+    if c.cur_fn_is_main_or_test != 0 && !install { return }
+    if g_ast_eff_params.contains(eff_sym) || chk_row_has_eff(c, eff_sym) { return }
+    c_diag_error(mut c,
+        "unhandled_effect",
+        str.concat("calling `", str.concat(who, str.concat("` requires effect `", str.concat(eff, "`, which is not in scope")))),
+        st, en,
+        str.concat("add `with ", str.concat(eff, "` to this function or handle it in a `with ... { ... }` block"))
+    )
 }
 
 fn check_builtin_effect_call_sym(mut c: ChkCtx, rsym: i64, msym: i64, st: i64, en: i64) {
@@ -10789,6 +10839,27 @@ fn check_builtin_effect_call_sym(mut c: ChkCtx, rsym: i64, msym: i64, st: i64, e
     } else if (msym == CS_NET_GET || msym == CS_NET_POST) && str.eq(c_sym_str(c, rsym), "net") {
         check_effect_requirement(mut c, CS_NET_HTTP, str.concat("net.", c_sym_str(c, msym)), st, en)
     }
+}
+
+// net.allow_hosts narrows hosts for a net capability the caller already holds.
+// It must not push net.Http or net.Tcp: that skipped enclosing rows and grants,
+// and pushing both turned one net capability into the other.
+fn chk_require_net_attenuation(mut c: ChkCtx, st: i64, en: i64) {
+    let tcp = sym_intern_str("net.Tcp")
+    if chk_host_cap_held(mut c, CS_NET_HTTP) || chk_host_cap_held(mut c, tcp) { return }
+    if c.cur_fn_is_main_or_test != 0 {
+        c_diag_error(mut c,
+            "undeclared_capability",
+            "`net.allow_hosts` does not grant `net.Http` or `net.Tcp`, and package.grace does not grant either",
+            st, en,
+            str.concat("add `net.Http` or `net.Tcp` to ", str.concat(chk_host_grant_section(mut c), "; `net.allow_hosts` does not turn one into the other")))
+        return
+    }
+    c_diag_error(mut c,
+        "unhandled_effect",
+        "`net.allow_hosts` requires `net.Http` or `net.Tcp` on the enclosing function and does not grant either",
+        st, en,
+        "add `with net.Http` or `with net.Tcp` to this function; `net.allow_hosts` does not turn one into the other")
 }
 
 // Whether closure `cl` reads the local with id `uid`
@@ -12872,7 +12943,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let ch = ast_child(fn_node, ci)
                 let ck: i64 = g_n_kind[ch]
                 if ck == NK_CLAUSE_EFF {
-                    check_effect_requirement(mut c, g_n_sym0[ch], c_sym_str(c, csym), g_n_start[e], g_n_end[e])
+                    let decl_mod = if g_n_mod[fn_node] >= 0 { g_n_mod[fn_node] } else { c.cur_mod }
+                    check_effect_requirement(mut c, el_resolved_clause_sym(decl_mod, g_n_sym0[ch]), c_sym_str(c, csym), g_n_start[e], g_n_end[e])
                 }
                 ci += 1
             }
@@ -13900,7 +13972,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let ck: i64 = g_n_kind[ch]
                 if ck == NK_CLAUSE_EFF {
                     let lbl = if recv_is_path { str.concat(c_sym_str(c, recv_sym), str.concat(".", c_sym_str(c, msym))) } else { c_sym_str(c, msym) }
-                    check_effect_requirement(mut c, g_n_sym0[ch], lbl, g_n_start[e], g_n_end[e])
+                    let decl_mod = if g_n_mod[mod_fn_node] >= 0 { g_n_mod[mod_fn_node] } else { c.cur_mod }
+                    check_effect_requirement(mut c, el_resolved_clause_sym(decl_mod, g_n_sym0[ch]), lbl, g_n_start[e], g_n_end[e])
                 }
                 ci += 1
             }
@@ -16144,11 +16217,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             if c.last_diverges != 0 { h_div = true }
                             ai_h += 1
                         }
-                        if str.eq(hrn, "env") { c.active_with_effs.push(sym_intern_str("Env")) }
-                        else if str.eq(hrn, "proc") { c.active_with_effs.push(sym_intern_str("Process")) }
-                        else {
-                            c.active_with_effs.push(CS_NET_HTTP)
-                            c.active_with_effs.push(sym_intern_str("net.Tcp"))
+                        // Attenuation restricts a capability already in scope. Pushing
+                        // it here skipped the enclosing effect row and manifest grants.
+                        if str.eq(hrn, "env") {
+                            chk_atten_missing(mut c, sym_intern_str("Env"), "env.allow_keys", g_n_start[h], g_n_end[h])
+                        } else if str.eq(hrn, "proc") {
+                            chk_atten_missing(mut c, sym_intern_str("Process"), "proc.allow_bins", g_n_start[h], g_n_end[h])
+                        } else {
+                            chk_require_net_attenuation(mut c, g_n_start[h], g_n_end[h])
                         }
                     }
                 }
@@ -16189,8 +16265,17 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 } else if smode == 2 {
                     c.active_with_effs.push(CS_FS_READ)
                     c.active_with_effs.push(CS_FS_WRITE)
-                } else {
-                    c.active_with_effs.push(SYM_ALL)
+                } else if g_n_sym0[h] == sym_intern_str("eff_rt_scope_marker") ||
+                    (g_n_kind[h] == NK_CALL && g_n_i0[h] >= 0 && g_n_kind[g_n_i0[h]] == NK_PATH &&
+                        g_n_sym0[g_n_i0[h]] == sym_intern_str("eff_rt_scope_marker"))
+                {
+                    // The symbol is the handled effect's identity. A user effect
+                    // that shares a host-capability spelling uses a distinct identity,
+                    // so this push does not grant that host capability.
+                    let esym: i64 = g_n_sym0[e]
+                    if esym != 0 {
+                        c.active_with_effs.push(esym)
+                    }
                 }
             }
             i += 1
@@ -16740,7 +16825,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         let ch = ast_child(f, i)
         let ck: i64 = g_n_kind[ch]
         if ck == NK_CLAUSE_EFF {
-            let eff_sym = g_n_sym0[ch]
+            let eff_sym = el_resolved_clause_sym(c.cur_mod, g_n_sym0[ch])
             let eff = c_sym_str(c, eff_sym)
             if c.cur_mod > 0 && g_mod_is_std[c.cur_mod] == 0 && chk_is_builtin_host_cap(eff) {
                 let g = chk_resolve_grant_for_module(c.cur_mod)

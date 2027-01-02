@@ -497,3 +497,439 @@ test "wave4: CLI tooling (new --workspace, test -k/--seed, lint --fix, bench, pr
     assert rw.exit_code == 0
     assert fs.is_file(fs.path_join(ws_dir, "workspace.grace"))
 }
+
+fn cap_slug(i: i64) -> str {
+    if i == 0 { return "fs_read" }
+    if i == 1 { return "fs_write" }
+    if i == 2 { return "net_listen" }
+    if i == 3 { return "net_http" }
+    if i == 4 { return "net_tcp" }
+    if i == 5 { return "clock" }
+    if i == 6 { return "env" }
+    "process"
+}
+
+fn cap_effect_name(i: i64) -> str {
+    if i == 0 { return "fs.Read" }
+    if i == 1 { return "fs.Write" }
+    if i == 2 { return "net.Listen" }
+    if i == 3 { return "net.Http" }
+    if i == 4 { return "net.Tcp" }
+    if i == 5 { return "Clock" }
+    if i == 6 { return "Env" }
+    "Process"
+}
+
+fn form_slug(f: i64) -> str {
+    if f == 0 { return "keys" }
+    if f == 1 { return "bins" }
+    if f == 2 { return "hosts_http" }
+    if f == 3 { return "hosts_tcp" }
+    "quiet"
+}
+
+// Oracle for the rule, not for the checker: an attenuation form holds only the
+// capability it is allowed to narrow. An unmapped handler holds none.
+// 0 allow_keys -> Env, 1 allow_bins -> Process,
+// 2 allow_hosts with only net.Http, 3 allow_hosts with only net.Tcp, 4 unmapped.
+fn form_holds(f: i64) -> i64 {
+    if f == 0 { return 6 }
+    if f == 1 { return 7 }
+    if f == 2 { return 3 }
+    if f == 3 { return 4 }
+    -1
+}
+
+fn form_wrap(f: i64, call: str) -> str {
+    if f == 0 { return "with env.allow_keys([\"X\"]) { " + call + " }" }
+    if f == 1 { return "with proc.allow_bins([\"true\"]) { " + call + " }" }
+    if f == 2 || f == 3 { return "with net.allow_hosts([\"127.0.0.1\"]) { " + call + " }" }
+    "with Quiet { " + call + " }"
+}
+
+fn write_pkg(dir: str, caps: str, test_caps: str) with fs.Write {
+    var body = "Package {\n    name: \"cap_matrix\"\n    version: \"0.1.0\"\n    entry: \"probe.grace\"\n"
+    if str.len(caps) > 0 { body = body + "    caps: " + caps + "\n" }
+    if str.len(test_caps) > 0 { body = body + "    test_caps: " + test_caps + "\n" }
+    body = body + "}\n"
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), body)
+}
+
+fn check_named(dir: str, name: str, src: str) -> CmdRes with fs.Write {
+    let p = fs.path_join(dir, name)
+    let _ = fs.write_text(p, src)
+    run_grace2("check", p)
+}
+
+fn quiet_header() -> str {
+    "effect Note {\n    fn ping(n: i64)\n}\nhandler Quiet for Note {\n    fn ping(n: i64) {}\n}\n"
+}
+
+fn count_code(hay: str, code: str) -> i64 {
+    let needle = "error[" + code + "]"
+    var n: i64 = 0
+    var i: i64 = 0
+    let hl = str.len(hay)
+    let nl = str.len(needle)
+    while i + nl <= hl {
+        if str.eq(str.slice(hay, i, i + nl), needle) {
+            n += 1
+            i += nl
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+test "wave4: attenuation and unmapped with handlers do not grant host capabilities" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cap_enf_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(dir)
+    defer { let _ = fs.remove_all(dir) }
+    write_pkg(dir, "", "")
+
+    // Bounded matrix: 5 forms x 8 host caps. A cell passes only when the probed
+    // cap is the one that form is allowed to narrow. Expected answers come from
+    // form_holds, not from the checker.
+    var pass_src = quiet_header()
+    var fail_src = quiet_header()
+    var fail_names = StrVec.new()
+    var f: i64 = 0
+    while f < 5 {
+        let held = form_holds(f)
+        var c: i64 = 0
+        while c < 8 {
+            let slug = form_slug(f) + "_" + cap_slug(c)
+            let callee = "need_" + slug
+            let row = if held >= 0 { " with " + cap_effect_name(held) } else { "" }
+            let fn_src = "fn " + callee + "() -> i64 with " + cap_effect_name(c) + " { 0 }\n" +
+                "fn cell_" + slug + "() -> i64" + row + " {\n    " + form_wrap(f, callee + "()") + "\n}\n"
+            if held == c {
+                pass_src = pass_src + fn_src
+            } else {
+                fail_src = fail_src + fn_src
+                fail_names.push(callee)
+            }
+            c += 1
+        }
+        f += 1
+    }
+    pass_src = pass_src + "fn ok_note() { with Quiet { Note.ping(1) } }\nfn main() {}\n"
+    fail_src = fail_src +
+        "fn bare_keys() { with env.allow_keys([\"X\"]) { let _ = 0 } }\n" +
+        "fn bare_bins() { with proc.allow_bins([\"true\"]) { let _ = 0 } }\n" +
+        "fn bare_hosts() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = 0 } }\n" +
+        "fn main() {}\n"
+
+    let r_pass = check_named(dir, "matrix_pass.grace", pass_src)
+    assert r_pass.exit_code == 0, r_pass.stderr
+
+    let r_fail = check_named(dir, "matrix_fail.grace", fail_src)
+    assert r_fail.exit_code != 0, "absent-cap matrix must fail"
+    assert count_code(r_fail.stderr, "unhandled_effect") >= fail_names.len(), r_fail.stderr
+    var ni: i64 = 0
+    while ni < fail_names.len() {
+        assert str.contains(r_fail.stderr, fail_names.get(ni)), fail_names.get(ni) + " missing from\n" + r_fail.stderr
+        ni += 1
+    }
+    assert str.contains(r_fail.stderr, "env.allow_keys"), r_fail.stderr
+    assert str.contains(r_fail.stderr, "proc.allow_bins"), r_fail.stderr
+    assert str.contains(r_fail.stderr, "net.allow_hosts"), r_fail.stderr
+
+    // Each probe is clean if that form grants the capability it must not grant.
+    let keys_bypass = check_named(dir, "keys_bypass.grace",
+        "fn need_only_env() -> i64 with Env { 0 }\n" +
+        "fn sneak() { with env.allow_keys([\"X\"]) { let _ = need_only_env() } }\nfn main() {}\n")
+    assert keys_bypass.exit_code != 0, keys_bypass.stderr
+    assert str.contains(keys_bypass.stderr, "unhandled_effect"), keys_bypass.stderr
+    assert str.contains(keys_bypass.stderr, "need_only_env"), keys_bypass.stderr
+    let bins_bypass = check_named(dir, "bins_bypass.grace",
+        "fn need_only_proc() -> i64 with Process { 0 }\n" +
+        "fn sneak() { with proc.allow_bins([\"true\"]) { let _ = need_only_proc() } }\nfn main() {}\n")
+    assert bins_bypass.exit_code != 0, bins_bypass.stderr
+    assert str.contains(bins_bypass.stderr, "need_only_proc"), bins_bypass.stderr
+    let hosts_bypass = check_named(dir, "hosts_bypass.grace",
+        "fn need_only_tcp() -> i64 with net.Tcp { 0 }\n" +
+        "fn sneak() -> i64 with net.Http { with net.allow_hosts([\"127.0.0.1\"]) { need_only_tcp() } }\nfn main() {}\n")
+    assert hosts_bypass.exit_code != 0, hosts_bypass.stderr
+    assert str.contains(hosts_bypass.stderr, "need_only_tcp"), hosts_bypass.stderr
+    let quiet_bypass = check_named(dir, "quiet_bypass.grace",
+        quiet_header() +
+        "fn need_only_read() -> i64 with fs.Read { 0 }\n" +
+        "fn sneak() { with Quiet { let _ = need_only_read() } }\nfn main() {}\n")
+    assert quiet_bypass.exit_code != 0, quiet_bypass.stderr
+    assert str.contains(quiet_bypass.stderr, "need_only_read"), quiet_bypass.stderr
+
+    // A parser-wide effect parameter is not enclosing authority for a host capability.
+    let param_bypass = check_named(dir, "param_bypass.grace",
+        "fn sneaky[effect e]() { with env.allow_keys([\"X\"]) { let _ = 0 } }\nfn main() {}\n")
+    assert param_bypass.exit_code != 0, param_bypass.stderr
+    assert str.contains(param_bypass.stderr, "unhandled_effect"), param_bypass.stderr
+    assert str.contains(param_bypass.stderr, "env.allow_keys"), param_bypass.stderr
+
+    // Each root grant cell is its own check. The attenuation is the requirement,
+    // so a passing row check cannot hide a missing grant.
+    write_pkg(dir, "[]", "")
+    let deny_keys = check_named(dir, "root_deny_keys.grace",
+        "fn main() { with env.allow_keys([\"X\"]) { let _ = 0 } }\n")
+    assert deny_keys.exit_code != 0, deny_keys.stderr
+    assert str.contains(deny_keys.stderr, "undeclared_capability"), deny_keys.stderr
+    assert str.contains(deny_keys.stderr, "env.allow_keys"), deny_keys.stderr
+    let deny_bins = check_named(dir, "root_deny_bins.grace",
+        "fn main() { with proc.allow_bins([\"true\"]) { let _ = 0 } }\n")
+    assert deny_bins.exit_code != 0, deny_bins.stderr
+    assert str.contains(deny_bins.stderr, "undeclared_capability"), deny_bins.stderr
+    assert str.contains(deny_bins.stderr, "proc.allow_bins"), deny_bins.stderr
+    let deny_hosts = check_named(dir, "root_deny_hosts.grace",
+        "fn main() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = 0 } }\n")
+    assert deny_hosts.exit_code != 0, deny_hosts.stderr
+    assert str.contains(deny_hosts.stderr, "undeclared_capability"), deny_hosts.stderr
+    assert str.contains(deny_hosts.stderr, "net.allow_hosts"), deny_hosts.stderr
+    let deny_quiet = check_named(dir, "root_deny_quiet.grace",
+        quiet_header() +
+        "fn main() { with Quiet { with env.allow_keys([\"X\"]) { let _ = 0 } } }\n")
+    assert deny_quiet.exit_code != 0, deny_quiet.stderr
+    assert str.contains(deny_quiet.stderr, "undeclared_capability"), deny_quiet.stderr
+    assert str.contains(deny_quiet.stderr, "env.allow_keys"), deny_quiet.stderr
+
+    write_pkg(dir, "[.Env, .NetHttp]", "")
+    let allow_keys = check_named(dir, "root_allow_keys.grace",
+        "fn main() { with env.allow_keys([\"X\"]) { let _ = 0 } }\n")
+    assert allow_keys.exit_code == 0, allow_keys.stderr
+    let allow_http = check_named(dir, "root_allow_http.grace",
+        "fn need_http() -> i64 with net.Http { 0 }\n" +
+        "fn main() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = need_http() } }\n")
+    assert allow_http.exit_code == 0, allow_http.stderr
+    let deny_tcp = check_named(dir, "root_deny_tcp.grace",
+        "fn need_tcp() -> i64 with net.Tcp { 0 }\n" +
+        "fn main() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = need_tcp() } }\n")
+    assert deny_tcp.exit_code != 0, deny_tcp.stderr
+    assert str.contains(deny_tcp.stderr, "undeclared_capability"), deny_tcp.stderr
+    assert str.contains(deny_tcp.stderr, "net.Tcp"), deny_tcp.stderr
+
+    write_pkg(dir, "[.NetTcp]", "")
+    let deny_http = check_named(dir, "root_deny_http.grace",
+        "fn need_http() -> i64 with net.Http { 0 }\n" +
+        "fn main() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = need_http() } }\n")
+    assert deny_http.exit_code != 0, deny_http.stderr
+    assert str.contains(deny_http.stderr, "undeclared_capability"), deny_http.stderr
+    assert str.contains(deny_http.stderr, "net.Http"), deny_http.stderr
+    let allow_tcp = check_named(dir, "root_allow_tcp.grace",
+        "fn need_tcp() -> i64 with net.Tcp { 0 }\n" +
+        "fn main() { with net.allow_hosts([\"127.0.0.1\"]) { let _ = need_tcp() } }\n")
+    assert allow_tcp.exit_code == 0, allow_tcp.stderr
+
+    write_pkg(dir, "[]", "[.Env]")
+    let test_ok = check_named(dir, "test_caps_ok.grace",
+        "test \"env via test_caps\" { with env.allow_keys([\"X\"]) { let _ = 0 } }\n")
+    assert test_ok.exit_code == 0, test_ok.stderr
+    let test_main = check_named(dir, "test_caps_main.grace",
+        "fn main() { with env.allow_keys([\"X\"]) { let _ = 0 } }\n")
+    assert test_main.exit_code != 0, test_main.stderr
+    assert str.contains(test_main.stderr, "undeclared_capability"), test_main.stderr
+    assert str.contains(test_main.stderr, "env.allow_keys"), test_main.stderr
+}
+
+test "wave4: named handler dependencies and colliding effect names stay in scope" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_hnd_keep_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(dir)
+    defer { let _ = fs.remove_all(dir) }
+    write_pkg(dir, "[]", "")
+
+    let installed = check_named(dir, "installed.grace",
+        "effect Outer { fn ping(n: i64) }\n" +
+        "effect Inner { fn tick(n: i64) }\n" +
+        "handler Quiet for Outer { fn ping(n: i64) {} }\n" +
+        "handler Bridge for Inner with Outer { fn tick(n: i64) {} }\n" +
+        "fn installed() { with Bridge, Quiet { Inner.tick(1) } }\n" +
+        "fn main() { installed() }\n")
+    assert installed.exit_code == 0, installed.stderr
+
+    let main_omit = check_named(dir, "main_omit.grace",
+        "effect Outer { fn ping(n: i64) }\n" +
+        "effect Inner { fn tick(n: i64) }\n" +
+        "handler Bridge for Inner with Outer { fn tick(n: i64) {} }\n" +
+        "fn main() { with Bridge { Inner.tick(1) } }\n")
+    assert main_omit.exit_code != 0, main_omit.stderr
+    assert str.contains(main_omit.stderr, "unhandled_effect"), main_omit.stderr
+    assert str.contains(main_omit.stderr, "Outer"), main_omit.stderr
+
+    let self_dep = check_named(dir, "self_dep.grace",
+        "effect Note { fn ping(n: i64) }\n" +
+        "handler Loop for Note with Note { fn ping(n: i64) {} }\n" +
+        "fn use() { with Loop { Note.ping(1) } }\n" +
+        "fn main() { use() }\n")
+    assert self_dep.exit_code != 0, self_dep.stderr
+    assert str.contains(self_dep.stderr, "unhandled_effect"), self_dep.stderr
+    assert str.contains(self_dep.stderr, "Note"), self_dep.stderr
+
+    let omitted = check_named(dir, "omitted.grace",
+        "effect Outer { fn ping(n: i64) }\n" +
+        "effect Inner { fn tick(n: i64) }\n" +
+        "handler Bridge for Inner with Outer { fn tick(n: i64) { Outer.ping(n) } }\n" +
+        "fn omitted() { with Bridge { Inner.tick(1) } }\n" +
+        "fn main() { omitted() }\n")
+    assert omitted.exit_code != 0, omitted.stderr
+    assert str.contains(omitted.stderr, "unhandled_effect"), omitted.stderr
+    assert str.contains(omitted.stderr, "Outer"), omitted.stderr
+
+    let row_clock = check_named(dir, "row_clock.grace",
+        "effect Clock { fn tick() }\n" +
+        "handler Live for Clock { fn tick() {} }\n" +
+        "fn needs() with Clock { Clock.tick() }\n" +
+        "fn caller() { with Live { needs() } }\n" +
+        "fn main() { caller() }\n")
+    assert row_clock.exit_code == 0, row_clock.stderr
+    let row_host = check_named(dir, "row_host.grace",
+        "effect Clock { fn tick() }\n" +
+        "fn host_row() with Clock { let _ = Clock.now() }\n" +
+        "fn main() {}\n")
+    assert row_host.exit_code != 0, row_host.stderr
+    assert str.contains(row_host.stderr, "unhandled_effect"), row_host.stderr
+    assert str.contains(row_host.stderr, "Clock"), row_host.stderr
+
+    let user_clock = check_named(dir, "user_clock.grace",
+        "effect Clock { fn tick() }\n" +
+        "handler Live for Clock { fn tick() {} }\n" +
+        "fn use_clock() { with Live { Clock.tick() } }\n" +
+        "fn main() { use_clock() }\n")
+    assert user_clock.exit_code == 0, user_clock.stderr
+    let clock_host = check_named(dir, "clock_host.grace",
+        "effect Clock { fn tick() }\n" +
+        "handler Live for Clock { fn tick() {} }\n" +
+        "fn main() { with Live { let _ = Clock.now() } }\n")
+    assert clock_host.exit_code != 0, clock_host.stderr
+    assert str.contains(clock_host.stderr, "undeclared_capability"), clock_host.stderr
+    assert str.contains(clock_host.stderr, "Clock"), clock_host.stderr
+
+    let user_async = check_named(dir, "user_async.grace",
+        "effect Async { fn go() }\n" +
+        "handler Live for Async { fn go() {} }\n" +
+        "fn use_async() { with Live { Async.go() } }\n" +
+        "fn main() { use_async() }\n")
+    assert user_async.exit_code == 0, user_async.stderr
+    let inline_async = check_named(dir, "inline_async.grace",
+        "effect Async { fn go() }\n" +
+        "fn use_async() { handle { Async.go() } with Async { fn go() {} } }\n" +
+        "fn main() { use_async() }\n")
+    assert inline_async.exit_code == 0, inline_async.stderr
+    let ctl_async = check_named(dir, "ctl_async.grace",
+        "effect Async { ctl fn go() -> i64 }\n" +
+        "fn use_async() -> i64 {\n" +
+        "    handle { Async.go() } with Async {\n" +
+        "        ctl fn go() -> i64 { resume(1) }\n" +
+        "    }\n" +
+        "}\n" +
+        "fn main() { let _ = use_async() }\n")
+    assert ctl_async.exit_code == 0, ctl_async.stderr
+
+    // An unrelated module's user effect named Env must not rewrite another
+    // module's host `with Env` row when that module has its own Env symbol.
+    let other_env = fs.path_join(dir, "other_env.grace")
+    let _ = fs.write_text(other_env, "pub effect Env { fn poke() }\n")
+    let host_env_struct = check_named(dir, "host_env_struct.grace",
+        "use other_env\n" +
+        "struct Env { x: i64 }\n" +
+        "fn need_env() with Env { let _ = 0 }\n" +
+        "fn main() { need_env() }\n")
+    assert host_env_struct.exit_code != 0, host_env_struct.stderr
+    assert str.contains(host_env_struct.stderr, "undeclared_capability"), host_env_struct.stderr
+    assert str.contains(host_env_struct.stderr, "Env"), host_env_struct.stderr
+
+    // A named handler declaring a host capability must attach it to the
+    // generated constructor and require it at every installation site.
+    let hnd_host_missing = check_named(dir, "hnd_host_missing.grace",
+        "use std.fs\n" +
+        "effect Log { fn write_msg(s: str) }\n" +
+        "handler FileLog for Log with fs.Write { fn write_msg(s: str) { let _ = fs.write_text(\"a\", s) } }\n" +
+        "fn main() { with FileLog { Log.write_msg(\"hi\") } }\n")
+    assert hnd_host_missing.exit_code != 0, hnd_host_missing.stderr
+    assert str.contains(hnd_host_missing.stderr, "undeclared_capability"), hnd_host_missing.stderr
+    assert str.contains(hnd_host_missing.stderr, "fs.Write"), hnd_host_missing.stderr
+
+    write_pkg(dir, "[.FsWrite]", "")
+    let hnd_host_ok = check_named(dir, "hnd_host_ok.grace",
+        "use std.fs\n" +
+        "effect Log { fn write_msg(s: str) }\n" +
+        "handler FileLog for Log with fs.Write { fn write_msg(s: str) { let _ = fs.write_text(\"a\", s) } }\n" +
+        "fn use_log() with fs.Write { with FileLog { Log.write_msg(\"hi\") } }\n" +
+        "fn main() { use_log() }\n")
+    assert hnd_host_ok.exit_code == 0, hnd_host_ok.stderr
+
+    // A host capability clause (e.g. task.deterministic's Clock) must not
+    // satisfy another module's user effect named Clock.
+    write_pkg(dir, "[]", "")
+    let other_clk = fs.path_join(dir, "other_clk.grace")
+    let _ = fs.write_text(other_clk,
+        "pub effect Clock { fn tick() }\n" +
+        "pub fn use_user_clock() with Clock { Clock.tick() }\n")
+    let det_vs_user_clk = check_named(dir, "det_vs_user_clk.grace",
+        "use std.task\n" +
+        "use other_clk\n" +
+        "fn run() -> i64 { with task.deterministic(1) { other_clk.use_user_clock(); 0 } }\n" +
+        "fn main() { let _ = run() }\n")
+    assert det_vs_user_clk.exit_code != 0, det_vs_user_clk.stderr
+    assert str.contains(det_vs_user_clk.stderr, "unhandled_effect"), det_vs_user_clk.stderr
+    assert str.contains(det_vs_user_clk.stderr, "Clock"), det_vs_user_clk.stderr
+
+    // Unenforced capability names (Stdio, Async, Random) on a named handler
+    // remain installable in main and test blocks.
+    write_pkg(dir, "[.Stdio]", "")
+    let hnd_stdio_main = check_named(dir, "hnd_stdio_main.grace",
+        "effect Log { fn write_msg(s: str) }\n" +
+        "handler Console for Log with Stdio { fn write_msg(s: str) {} }\n" +
+        "fn main() { with Console { Log.write_msg(\"hi\") } }\n")
+    assert hnd_stdio_main.exit_code == 0, hnd_stdio_main.stderr
+    let hnd_stdio_test = check_named(dir, "hnd_stdio_test.grace",
+        "effect Log { fn write_msg(s: str) }\n" +
+        "handler Console for Log with Stdio { fn write_msg(s: str) {} }\n" +
+        "test \"stdio handler\" { with Console { Log.write_msg(\"hi\") } }\n")
+    assert hnd_stdio_test.exit_code == 0, hnd_stdio_test.stderr
+    let hnd_misc_test = check_named(dir, "hnd_misc_test.grace",
+        "effect Log { fn write_msg(s: str) }\n" +
+        "handler AsyncH for Log with Async { fn write_msg(s: str) {} }\n" +
+        "handler RandH for Log with Random { fn write_msg(s: str) {} }\n" +
+        "test \"async random handler\" { with AsyncH { Log.write_msg(\"hi\") }; with RandH { Log.write_msg(\"hi\") } }\n")
+    assert hnd_misc_test.exit_code == 0, hnd_misc_test.stderr
+}
+
+test "wave4: MemFs, scoped_dir, Arena, deterministic, and user handlers still check" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cap_keep_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(dir)
+    defer { let _ = fs.remove_all(dir) }
+    write_pkg(dir, "[]", "")
+
+    let memfs = check_named(dir, "memfs_ok.grace",
+        "use std.memfs.{MemFs}\nuse std.fs\n" +
+        "fn main() {\n" +
+        "    with MemFs.new() {\n" +
+        "        let _ = fs.write_text(\"a\", \"b\")\n" +
+        "        let _ = fs.read_text(\"a\")\n" +
+        "    }\n}\n")
+    assert memfs.exit_code == 0, memfs.stderr
+
+    let arena = check_named(dir, "arena_ok.grace",
+        "fn main() { with Arena.new() { let x = 1; let _ = x } }\n")
+    assert arena.exit_code == 0, arena.stderr
+
+    let det = check_named(dir, "det_ok.grace",
+        "use std.task\nfn main() { let _ = with task.deterministic(1) { Clock.now(); 0 } }\n")
+    assert det.exit_code == 0, det.stderr
+
+    let note = check_named(dir, "note_ok.grace",
+        "effect Note { fn ping(n: i64) }\n" +
+        "handler Quiet for Note { fn ping(n: i64) {} }\n" +
+        "fn main() { with Quiet { Note.ping(1) } }\n")
+    assert note.exit_code == 0, note.stderr
+
+    write_pkg(dir, "", "")
+    let scoped_ro = check_named(dir, "scoped_ro.grace",
+        "use std.fs\nfn read_only(d: str) -> str with fs.Read {\n" +
+        "    with fs.scoped_dir(d, true) { fs.read_text(\"a\") }\n}\nfn main() {}\n")
+    assert scoped_ro.exit_code == 0, scoped_ro.stderr
+    let scoped_write = check_named(dir, "scoped_write.grace",
+        "use std.fs\nfn ro_write(d: str) with fs.Read {\n" +
+        "    with fs.scoped_dir(d, true) { let _ = fs.write_text(\"a\", \"b\") }\n}\nfn main() {}\n")
+    assert scoped_write.exit_code != 0, scoped_write.stderr
+    assert str.contains(scoped_write.stderr, "unhandled_effect"), scoped_write.stderr
+}
