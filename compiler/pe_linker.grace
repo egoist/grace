@@ -131,12 +131,12 @@ fn set_thread_ptr(mut a: X64Asm) {
 fn emit_start(mut a: X64Asm, entry: i64, init: i64, exit: i64, exit_imp_id: i64) {
     xor_rr(mut a, RBP, RBP)
     and_ri(mut a, RSP, -64)
-    sub_ri(mut a, RSP, 64)
+    sub_ri(mut a, RSP, 128)
     mov_ri64(mut a, RDI, 0)
     mov_ri64(mut a, RSI, 0)
     mov_ri64(mut a, RDX, 0)
     var off = 0
-    while off < 64 {
+    while off < 128 {
         mov_mr(mut a, RSP, off, RDX)
         off += 8
     }

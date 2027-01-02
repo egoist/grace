@@ -2464,6 +2464,9 @@ fn exec_capture_core(
     if argv.len() <= 0 {
         return ProcessOutput { status: -1, stdout: "", stderr: "" }
     }
+    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
+        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
+    }
     let exe = resolve_exec_path(argv.get(0))
     if str.len(exe) == 0 {
         return ProcessOutput { status: 127, stdout: "", stderr: "" }
@@ -2768,6 +2771,9 @@ impl Command {
             full_argv.push(self.argv.get(i))
             i += 1
         }
+        if grace_cap_proc_check(self.program as i64) == 0 {
+            grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
+        }
         let exe = resolve_exec_path(self.program)
         if str.len(exe) == 0 {
             return Child { pid: -1, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, exited: true, exit_code: 127 }
@@ -2878,9 +2884,6 @@ pub fn grace_sys_exec_capture_stdin(argv: StrVec, stdin_data: str) -> i64 {
     g_last_stdout = ""
     g_last_stderr = ""
     if argv.len() <= 0 { return -1 }
-    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
-        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
-    }
     var in_buf = Bytes.with_capacity(str.len(stdin_data))
     in_buf.push_str(stdin_data)
     let empty_k = StrVec.new()
@@ -2896,9 +2899,6 @@ pub fn grace_sys_exec_capture(argv: StrVec) -> i64 {
     g_last_stdout = ""
     g_last_stderr = ""
     if argv.len() <= 0 { return -1 }
-    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
-        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
-    }
     let empty_in = Bytes.new()
     let empty_k = StrVec.new()
     let empty_v = StrVec.new()
@@ -2924,6 +2924,16 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     g_last_stderr = ""
     let total = cmds.len()
     if total <= 0 { return 0 }
+
+    // Validate every command against proc.allow_bins before spawning any child.
+    var ci: i64 = 0
+    while ci < total {
+        let cargv = parse_parallel_cmd_spec(cmds.get(ci))
+        if cargv.len() > 0 && grace_cap_proc_check(cargv.get(0) as i64) == 0 {
+            grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
+        }
+        ci += 1
+    }
 
     var max_jobs = max_jobs_in
     if max_jobs <= 0 { max_jobs = grace_sys_cpu_count() }
@@ -2984,6 +2994,9 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
             if cargv.len() <= 0 {
                 if first_rc == 0 { first_rc = -1 }
                 continue
+            }
+            if grace_cap_proc_check(cargv.get(0) as i64) == 0 {
+                grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
             }
             let exe = resolve_exec_path(cargv.get(0))
             if str.len(exe) == 0 {

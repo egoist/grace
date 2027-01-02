@@ -1606,6 +1606,15 @@ fn parse_parallel_cmd_spec(spec: str) -> StrVec {
 pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     let total = cmds.len()
     if total == 0 { save_capture(0, 0); return 0 }
+    // Validate every command against proc.allow_bins before spawning any child.
+    var ci: i64 = 0
+    while ci < total {
+        let cargv = parse_parallel_cmd_spec(cmds.get(ci))
+        if cargv.len() > 0 && rt_core.grace_cap_proc_check(__mem.ptr_of(cargv.get(0))) == 0 {
+            grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+        }
+        ci += 1
+    }
     var limit = max_jobs_in
     if limit <= 0 { limit = grace_sys_cpu_count() }
     if limit > total { limit = total }

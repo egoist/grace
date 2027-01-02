@@ -81,12 +81,12 @@ fn startup(entry_fn: i64, init_fn: i64, returns_void: bool, dynamic: bool) -> Ar
     var s = arm64_new()
     a64_mov(mut s, 29, 31)                 // terminate the frame chain
     a64_addr(mut s, 19, 31, 0)
-    a64_addr(mut s, 3, 31, -64)
+    a64_addr(mut s, 3, 31, -128)
     a64_emit(mut s, 0x927AE463)            // and x3, x3, #-64
     a64_addr(mut s, 31, 3, 0)              // reserve TLS above all call frames
     // A module without a runtime initializer also gets clean TLS.
     var i = 0
-    while i < 4 {
+    while i < 8 {
         a64_emit(mut s, 0xA9007FFF | (i << 16)) // stp xzr, xzr, [sp, #16*i]
         i += 1
     }
@@ -112,11 +112,11 @@ fn startup_android(
     var s = arm64_new()
     a64_mov(mut s, 29, 31)                 // terminate the frame chain
     a64_addr(mut s, 19, 31, 0)             // save kernel initial SP
-    a64_addr(mut s, 3, 31, -64)
+    a64_addr(mut s, 3, 31, -128)
     a64_emit(mut s, 0x927AE463)            // and x3, x3, #-64
     a64_addr(mut s, 31, 3, 0)              // reserve aligned TLS above all call frames
     var i = 0
-    while i < 4 {
+    while i < 8 {
         a64_emit(mut s, 0xA9007FFF | (i << 16)) // stp xzr, xzr, [sp, #16*i]
         i += 1
     }

@@ -280,7 +280,7 @@ fn build_start_stub(entry_fn: i64, init_fn: i64, use_ret_as_exit: bool) -> X64As
 
     // The main thread's reserved TLS record stays live until exit_group.
     // The runtime initializes it before publishing its address in GS.
-    sub_ri(mut s, RSP, 64)
+    sub_ri(mut s, RSP, 80)
     mov_rr(mut s, RCX, RSP)
     call_fn(mut s, init_fn)
     call_fn(mut s, entry_fn)
@@ -1174,7 +1174,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         var bcur = base_vaddr + align_up(cur, 16) + seg3_vdelta
         if has_so_init {
             so_tls_vaddr = bcur
-            bcur += 64
+            bcur += 80
         }
         bss_vaddr = bcur
         bcur += bss_sz

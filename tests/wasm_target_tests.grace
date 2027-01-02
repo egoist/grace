@@ -62,6 +62,56 @@ test "wasm32 runs Vec, strings, enums, closures, destructors and growing memory 
     }
 }
 
+test "wasm32 capability allow check and pop stays single-threaded" {
+    let dir = scratch("caps")
+    defer { let _ = fs.remove_all(dir) }
+    let src = "use __mem\nuse std.rt_core.{grace_cap_env_push, grace_cap_env_pop, grace_cap_env_check}\n" +
+        "pub fn cap_round() -> i64 {\n" +
+        "    grace_cap_env_push(__mem.ptr_of(\"only\"))\n" +
+        "    let denied = grace_cap_env_check(__mem.ptr_of(\"other\"))\n" +
+        "    let allowed = grace_cap_env_check(__mem.ptr_of(\"only\"))\n" +
+        "    grace_cap_env_pop()\n" +
+        "    let after = grace_cap_env_check(__mem.ptr_of(\"other\"))\n" +
+        "    if denied != 0 || allowed != 1 || after != 1 { return 1 }\n" +
+        "    0\n}\n"
+    let wasm = build_source(dir, "caps", src, "--target wasm32")
+    var sb = WasmSandbox.load(wasm)
+    assert(!sb.trapped(), sb.last_trap())
+    assert sb.call("cap_round", []) == 0
+    assert(!sb.trapped(), sb.last_trap())
+
+    // Fail closed when TLS thread_ptr == 0 on push and on non-zero snapshot swap.
+    let src_fail = "use __cpu\nuse __mem\n" +
+        "use std.rt_core.{grace_cap_env_push, grace_cap_env_pop, grace_cap_snapshot, grace_cap_swap}\n" +
+        "pub fn touch_io() { println(\"\") }\n" +
+        "pub fn push_no_tls() -> i64 {\n" +
+        "    __cpu.set_thread_ptr(0)\n" +
+        "    grace_cap_env_push(__mem.ptr_of(\"only\"))\n" +
+        "    0\n}\n" +
+        "pub fn swap_no_tls() -> i64 {\n" +
+        "    grace_cap_env_push(__mem.ptr_of(\"only\"))\n" +
+        "    let snap = grace_cap_snapshot()\n" +
+        "    grace_cap_env_pop()\n" +
+        "    __cpu.set_thread_ptr(0)\n" +
+        "    let _ = grace_cap_swap(snap)\n" +
+        "    0\n}\n"
+    let wasm_fail = build_source(dir, "caps_fail", src_fail, "--target wasm32")
+    var sb1 = WasmSandbox.load(wasm_fail)
+    assert(!sb1.trapped(), sb1.last_trap())
+    let _ = sb1.call("push_no_tls", [])
+    assert sb1.trapped()
+    let out1 = sb1.output()
+    assert str.contains(out1, "capability_denied")
+    assert str.contains(out1, "initialized thread-local storage")
+    var sb2 = WasmSandbox.load(wasm_fail)
+    assert(!sb2.trapped(), sb2.last_trap())
+    let _ = sb2.call("swap_no_tls", [])
+    assert sb2.trapped()
+    let out2 = sb2.output()
+    assert str.contains(out2, "capability_denied")
+    assert str.contains(out2, "initialized thread-local storage")
+}
+
 test "wasm32 keeps scalar modules small and free of imports, runtime and messages" {
     let dir = scratch("scalar")
     defer { let _ = fs.remove_all(dir) }
