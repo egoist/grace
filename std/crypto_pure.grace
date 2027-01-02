@@ -29,7 +29,7 @@ use std.str
 use std.crypto
 use std.simd.{u8x16, i32x4}
 use std.rt_arch.{ARCH_X64, ARCH_ARM64, rt_sha256_has_hw, rt_sha256_compress_blocks_hw, rt_x64_has_aes_gcm}
-use std.rt_os.{os_has_arm64_sha2}
+use std.rt_os.{os_has_arm64_sha2, os_futex_wait, os_futex_wake}
 
 // ===========================================================================
 // 0. OS Entropy Hook, Constant-Time Comparison & Internal Codec Helpers
@@ -77,12 +77,28 @@ pub fn ct_eq_str(a: str, b: str) -> bool {
 const CP_HEX_LOWER: str = "0123456789abcdef"
 const CP_B64_STD: str   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-static mut g_cp_codec_ready: i64 = 0
+// Lookup tables are built on first use, possibly by several threads at once. Each
+// `*_once` static is 0=unbuilt, 1=building, 2=ready: one thread builds, the rest wait,
+// and 2 is release-stored only after every table is complete. A builder never
+// suspends, so only another OS thread can find state 1; waiting on the OS futex
+// instead of `std.sync.Once` also keeps fiber code out of WebAssembly builds.
+fn build_tables_once(once: i64, build: fn()) {
+    if __atomic.cas(once, 0, 1) != 0 {
+        build()
+        __atomic.store(once, 2, 3)
+        let _ = os_futex_wake(once, 0x7FFFFFFF)
+        return
+    }
+    while __atomic.load(once, 2) != 2 {
+        let _ = os_futex_wait(once, 1)
+    }
+}
+
+static mut g_cp_codec_once: i64 = 0
 static mut g_cp_hex_u16: Vec[i64] = 0
 static mut g_cp_b64_dec: Bytes = 0
 
-fn ensure_codec_tables() {
-    if g_cp_codec_ready != 0 { return }
+fn build_codec_tables() {
     g_cp_hex_u16 = Vec[i64].zeroed(256)
     var b: i64 = 0
     while b < 256 {
@@ -98,7 +114,14 @@ fn ensure_codec_tables() {
         g_cp_b64_dec[CP_B64_STD[i]] = i
         i += 1
     }
-    g_cp_codec_ready = 1
+}
+
+@inline
+fn ensure_codec_tables() {
+    let once = __mem.addr_of(g_cp_codec_once)
+    if __atomic.load(once, 2) == 2 { return }
+    let build: fn() = build_codec_tables
+    build_tables_once(once, build)
 }
 
 fn cp_hex_encode(b: Bytes) -> str {
@@ -329,13 +352,12 @@ pub fn sha1_str(s: str) -> str {
 // 2. SHA-256 & Streaming Sha256 (FIPS 180-4)
 // ===========================================================================
 
-static mut g_sha256_ready: i64 = 0
+static mut g_sha256_once: i64 = 0
 static mut g_sha256_k: Vec[i64] = 0
 static mut g_sha256_k32: Bytes = 0
 static mut g_sha256_shuf: Bytes = 0
 
-fn ensure_sha256_k() {
-    if g_sha256_ready != 0 { return }
+fn build_sha256_k() {
     g_sha256_k = Vec[i64].zeroed(64)
     g_sha256_k[0]  = 0x428a2f98; g_sha256_k[1]  = 0x71374491; g_sha256_k[2]  = 0xb5c0fbcf; g_sha256_k[3]  = 0xe9b5dba5
     g_sha256_k[4]  = 0x3956c25b; g_sha256_k[5]  = 0x59f111f1; g_sha256_k[6]  = 0x923f82a4; g_sha256_k[7]  = 0xab1c5ed5
@@ -381,8 +403,14 @@ fn ensure_sha256_k() {
     sj = 0
     while sj < 12 { g_sha256_shuf[48 + sj] = 0x80; sj += 1 }
     g_sha256_shuf[60] = 0; g_sha256_shuf[61] = 1; g_sha256_shuf[62] = 2; g_sha256_shuf[63] = 3
+}
 
-    g_sha256_ready = 1
+@inline
+fn ensure_sha256_k() {
+    let once = __mem.addr_of(g_sha256_once)
+    if __atomic.load(once, 2) == 2 { return }
+    let build: fn() = build_sha256_k
+    build_tables_once(once, build)
 }
 
 @hot
@@ -2417,12 +2445,11 @@ pub fn hmac_sha512_raw(key: Bytes, msg: Bytes) -> Bytes {
 // 6. BLAKE2b (RFC 7693) & Argon2id Password Hashing (RFC 9106)
 // ===========================================================================
 
-static mut g_b2b_ready: i64 = 0
+static mut g_b2b_once: i64 = 0
 static mut g_b2b_iv: Vec[i64] = 0
 static mut g_b2b_sigma: Vec[i64] = 0
 
-fn ensure_blake2b_tables() {
-    if g_b2b_ready != 0 { return }
+fn build_blake2b_tables() {
     g_b2b_iv = Vec[i64].zeroed(8)
     g_b2b_iv[0] = 0x6a09e667f3bcc908; g_b2b_iv[1] = 0xbb67ae8584caa73b
     g_b2b_iv[2] = 0x3c6ef372fe94f82b; g_b2b_iv[3] = 0xa54ff53a5f1d36f1
@@ -2457,7 +2484,14 @@ fn ensure_blake2b_tables() {
         g_b2b_sigma[176 + j] = r1[j]
         j += 1
     }
-    g_b2b_ready = 1
+}
+
+@inline
+fn ensure_blake2b_tables() {
+    let once = __mem.addr_of(g_b2b_once)
+    if __atomic.load(once, 2) == 2 { return }
+    let build: fn() = build_blake2b_tables
+    build_tables_once(once, build)
 }
 
 @inline
@@ -2934,7 +2968,7 @@ pub fn argon2id_verify(password: str, phc_hash: str) -> bool {
 // 7. AES-128 & AES-256 GCM (NIST SP 800-38D — 32-Bit T-Tables + 4-Bit Shoup GHASH)
 // ===========================================================================
 
-static mut g_aes_ready: i64 = 0
+static mut g_aes_once: i64 = 0
 static mut g_aes_sbox: Bytes = 0
 static mut g_aes_te0: Vec[i64] = 0
 static mut g_aes_te1: Vec[i64] = 0
@@ -2983,8 +3017,7 @@ fn aes_xtime(x: i64) -> i64 {
     if (x & 0x80) != 0 { s ^ 0x1b } else { s }
 }
 
-fn ensure_aes_tables() {
-    if g_aes_ready != 0 { return }
+fn build_aes_tables() {
     g_aes_sbox = Bytes.zeroed(256)
     g_aes_te0 = Vec[i64].zeroed(256)
     g_aes_te1 = Vec[i64].zeroed(256)
@@ -3027,7 +3060,14 @@ fn ensure_aes_tables() {
         g_ghash_red[rem] = r
         rem += 1
     }
-    g_aes_ready = 1
+}
+
+@inline
+fn ensure_aes_tables() {
+    let once = __mem.addr_of(g_aes_once)
+    if __atomic.load(once, 2) == 2 { return }
+    let build: fn() = build_aes_tables
+    build_tables_once(once, build)
 }
 
 @inline
@@ -3256,14 +3296,12 @@ fn aes_gcm_compute_tag(
 // 7b. Hardware x86-64 AES-NI + PCLMULQDQ Stitched AES-128/256-GCM
 // ===========================================================================
 
-static mut g_aes_hw: i64 = 0        // 0=unchecked, 1=sw, 2=aesni+pclmul+ssse3
+static mut g_aes_hw_once: i64 = 0
+static mut g_aes_hw: i64 = 0        // 1=sw, 2=aesni+pclmul+ssse3
 static mut g_gcm_consts: Bytes = 0  // 64B: +0 bswap16, +16 shuf_ctr, +32 poly, +48 inc1
 
-fn aes_gcm_has_hw() -> bool {
-    if ARCH_X64 == 0 { return false }
-    var st = g_aes_hw
-    if st != 0 { return st == 2 }
-    st = 1
+fn build_aes_gcm_hw() {
+    var st: i64 = 1
     if rt_x64_has_aes_gcm() {
         g_gcm_consts = Bytes.zeroed(64)
         let gc = __mem.load_i64(__mem.ptr_of(g_gcm_consts), 0)
@@ -3282,7 +3320,16 @@ fn aes_gcm_has_hw() -> bool {
         st = 2
     }
     g_aes_hw = st
-    st == 2
+}
+
+fn aes_gcm_has_hw() -> bool {
+    if ARCH_X64 == 0 { return false }
+    let once = __mem.addr_of(g_aes_hw_once)
+    if __atomic.load(once, 2) != 2 {
+        let build: fn() = build_aes_gcm_hw
+        build_tables_once(once, build)
+    }
+    g_aes_hw == 2
 }
 
 @inline
