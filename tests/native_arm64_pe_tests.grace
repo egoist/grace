@@ -131,8 +131,8 @@ test "Windows ARM64 startup, DIR64 globals, zero-fill and CreateThread preserve 
     let start = first + b.read_u32_le(opt + 16) - b.read_u32_le(text + 12)
     let end = first + b.read_u32_le(text + 8)
     assert b.read_u32_le(start + 12) == 0x927ae463 // align TLS down to 64
-    assert b.read_u32_le(start + 48) == 0x910003e3 // mov x3, sp
-    assert b.read_u32_le(start + 52) == 0xf9001643 // str x3, [x18,#40]
+    assert b.read_u32_le(start + 64) == 0x910003e3 // mov x3, sp
+    assert b.read_u32_le(start + 68) == 0xf9001643 // str x3, [x18,#40]
     let getter = find_word(b, start, end, 0x10000040) // adr x0, .+8
     assert getter > start && b.read_u32_le(getter + 4) == 0xd65f03c0
     assert b.read_u32_le(getter + 16) == 0xf9401651 // ldr x17, [x18,#40]
