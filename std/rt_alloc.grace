@@ -410,15 +410,22 @@ const TC_MED_END_OFF:    i64 = 1544
 const TC_MED_CNT_OFF:    i64 = 1552
 const TC_MED_TBL_OFF:    i64 = 1600
 // 4-slot per-thread immutable string length cache (inside tc's zeroed 0..2048 region).
-// TC_STR_EPOCH_OFF stores the global epoch last observed by this thread.
+// TC_STR_EPOCH_OFF holds, for each slot, the epoch its length was stored under.
 const TC_STR_CACHE_OFF:  i64 = 1856
 const TC_STR_IDX_OFF:    i64 = 1920
 const TC_STR_ACT_OFF:    i64 = 1928
 const TC_STR_EPOCH_OFF:  i64 = 1936
 
-// Advanced on every grace_free of a block larger than 32 bytes and on every
-// grace_realloc, so another thread cannot keep a length for a reused address.
-static mut g_str_cache_epoch: i64 = 0
+// String cache epochs at `g_alloc_meta + META_STR_OFF`: 64 counters, one per cache line, for
+// lengths below STR_BIG_LEN, then 64 more for longer ones. An address picks its counter.
+//   odd:  a thread may hold a length stored under this value
+//   even: no slot can match it, so a free has nothing to do
+// Storing a length makes the counter odd. Freeing or reallocating a block advances an odd counter
+// before the address can be reused, so a length another thread stored for it stops matching.
+const META_STR_OFF:      i64 = 4096
+const META_STR_BIG:      i64 = 4096
+const META_MAP_SIZE:     i64 = OS_PAGE_SIZE + 8192
+const STR_BIG_LEN:       i64 = 4096
 
 // Lazily mapped metadata page: 19 cache-line-aligned (64B) class descriptors.
 // Class `c` descriptor at `g_alloc_meta + c * 64`:
@@ -729,14 +736,14 @@ fn rt_alloc_med(bytes: i64, need_zero: bool) -> i64 {
 fn rt_alloc_ensure_meta() -> i64 {
     let m = __atomic.load(__mem.addr_of(g_alloc_meta))
     if m != 0 { return m }
-    let page = os_map(OS_PAGE_SIZE)
+    let page = os_map(META_MAP_SIZE)
     if page == 0 {
         grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to map allocator metadata"))
     }
     if __atomic.cas(__mem.addr_of(g_alloc_meta), 0, page) != 0 {
         return page
     }
-    let _ = os_unmap(page, OS_PAGE_SIZE)
+    let _ = os_unmap(page, META_MAP_SIZE)
     __atomic.load(__mem.addr_of(g_alloc_meta))
 }
 
@@ -1041,8 +1048,8 @@ pub fn grace_sys_release_memory() {
 // Direct-mapped 128-slot directory (1 page: 128 * 16B = 2048B) mapping each
 // live thread's unique `__cpu.thread_ptr()` to a private 4 KiB per-thread
 // cache of 19 size-class free-lists (`cls * 16`: `[0]=head, [8]=count`).
-// Fast path (`grace_alloc`/`grace_free`): zero locks. Frees of blocks larger
-// than 32 bytes also advance `g_str_cache_epoch`.
+// Fast path (`grace_alloc`/`grace_free`): zero locks, and zero atomic writes
+// unless a string length may be cached under the freed address's epoch.
 
 static mut g_tcache_dir:  i64 = 0
 static mut g_tcache_lock: i64 = 0
@@ -1331,34 +1338,40 @@ fn rt_tcache_spill(tc: i64, cls: i64) {
     rt_alloc_unlock(desc)
 }
 
+/// The epoch counter for a length below `STR_BIG_LEN` at `ptr`; add `META_STR_BIG` for a longer one.
 @inline
-fn rt_str_epoch_bump() {
-    let _ = __atomic.xadd(__mem.addr_of(g_str_cache_epoch), 1)
+fn rt_str_epoch_at(meta: i64, ptr: i64) -> i64 {
+    let h = (ptr >> 4) ^ (ptr >> 10) ^ (ptr >> 16) ^ (ptr >> 22)
+    meta + META_STR_OFF + ((h & 63) << 6)
 }
 
 @inline
-fn rt_str_epoch_load() -> i64 {
-    __atomic.load(__mem.addr_of(g_str_cache_epoch))
-}
-
-fn rt_str_cache_clear(tc: i64) {
-    let base = tc + TC_STR_CACHE_OFF
-    __mem.store_i64(base, 0, 0)
-    __mem.store_i64(base, 16, 0)
-    __mem.store_i64(base, 32, 0)
-    __mem.store_i64(base, 48, 0)
-    __mem.store_i64(tc, TC_STR_ACT_OFF, 0)
-}
-
-/// Drops this thread's slots when `g_str_cache_epoch` has moved since they were stored.
-/// Returns the epoch observed by that check.
-fn rt_str_cache_sync(tc: i64) -> i64 {
-    let global = rt_str_epoch_load()
-    if __mem.load_i64(tc, TC_STR_EPOCH_OFF) != global {
-        rt_str_cache_clear(tc)
-        __mem.store_i64(tc, TC_STR_EPOCH_OFF, global)
+fn rt_str_epoch_advance(cell: i64) {
+    if (__atomic.load(cell) & 1) != 0 {
+        let _ = __atomic.xadd(cell, 1)
     }
-    global
+}
+
+/// Makes every cached length for `ptr` stop matching, on all threads. Call it before `ptr` can be
+/// reused. `big` says whether the block can hold a string of `STR_BIG_LEN` bytes.
+@inline
+fn rt_str_epoch_retire(ptr: i64, big: bool) {
+    // Without metadata no length was ever stored.
+    let meta = __atomic.load(__mem.addr_of(g_alloc_meta))
+    if meta == 0 { return }
+    let cell = rt_str_epoch_at(meta, ptr)
+    rt_str_epoch_advance(cell)
+    if big { rt_str_epoch_advance(cell + META_STR_BIG) }
+}
+
+/// Returns an odd epoch to store a length under.
+fn rt_str_epoch_arm(cell: i64) -> i64 {
+    var e = __atomic.load(cell)
+    while (e & 1) == 0 {
+        if __atomic.cas(cell, e, e + 1) != 0 { return e + 1 }
+        e = __atomic.load(cell)
+    }
+    e
 }
 
 @inline
@@ -1381,15 +1394,14 @@ pub fn rt_str_cache_put(ptr: i64, len: i64) {
     var tc = rt_tcache_lookup(tls)
     if tc == 0 && tls != 0 { tc = rt_tcache_register(tls) }
     if tc == 0 { return }
-    let _ = rt_str_cache_sync(tc)
     let base = tc + TC_STR_CACHE_OFF
-    if __mem.load_i64(base, 0) == ptr { __mem.store_i64(base, 8, len); return }
-    if __mem.load_i64(base, 16) == ptr { __mem.store_i64(base, 24, len); return }
-    if __mem.load_i64(base, 32) == ptr { __mem.store_i64(base, 40, len); return }
-    if __mem.load_i64(base, 48) == ptr { __mem.store_i64(base, 56, len); return }
     let state = __mem.load_i64(tc, TC_STR_IDX_OFF)
     var slot_idx: i64 = 0
-    if len >= 4096 {
+    if __mem.load_i64(base, 0) == ptr { slot_idx = 0 }
+    else if __mem.load_i64(base, 16) == ptr { slot_idx = 1 }
+    else if __mem.load_i64(base, 32) == ptr { slot_idx = 2 }
+    else if __mem.load_i64(base, 48) == ptr { slot_idx = 3 }
+    else if len >= STR_BIG_LEN {
         let hi = (state >> 1) & 1
         __mem.store_i64(tc, TC_STR_IDX_OFF, (state & 1) | (((hi ^ 1) & 1) << 1))
         slot_idx = 2 + hi
@@ -1398,9 +1410,12 @@ pub fn rt_str_cache_put(ptr: i64, len: i64) {
         __mem.store_i64(tc, TC_STR_IDX_OFF, (state & 2) | ((lo ^ 1) & 1))
         slot_idx = lo
     }
+    var cell = rt_str_epoch_at(rt_alloc_ensure_meta(), ptr)
+    if len >= STR_BIG_LEN { cell += META_STR_BIG }
     let slot = base + (slot_idx << 4)
     __mem.store_i64(slot, 0, ptr)
     __mem.store_i64(slot, 8, len)
+    __mem.store_i64(tc + TC_STR_EPOCH_OFF + (slot_idx << 3), 0, rt_str_epoch_arm(cell))
     __mem.store_i64(tc, TC_STR_ACT_OFF, 1)
 }
 
@@ -1416,24 +1431,22 @@ pub fn rt_str_cache_put_checked(ptr: i64, len: i64) {
 pub fn rt_str_len_long(s: i64) -> i64 {
     let tls = __cpu.thread_ptr()
     let tc = rt_tcache_lookup(tls)
-    if tc != 0 {
-        let seen = rt_str_cache_sync(tc)
-        if __mem.load_i64(tc, TC_STR_ACT_OFF) != 0 {
-            let base = tc + TC_STR_CACHE_OFF
-            var hit: i64 = -1
-            if __mem.load_i64(base, 0) == s { hit = __mem.load_i64(base, 8) }
-            else if __mem.load_i64(base, 16) == s { hit = __mem.load_i64(base, 24) }
-            else if __mem.load_i64(base, 32) == s { hit = __mem.load_i64(base, 40) }
-            else if __mem.load_i64(base, 48) == s { hit = __mem.load_i64(base, 56) }
-            // A free on another thread can reuse `s` after `seen` was loaded.
-            // Trust the slot only when the epoch is still `seen`.
-            if hit >= 0 && rt_str_epoch_load() == seen {
+    if tc != 0 && __mem.load_i64(tc, TC_STR_ACT_OFF) != 0 {
+        let base = tc + TC_STR_CACHE_OFF
+        var idx: i64 = -1
+        if __mem.load_i64(base, 0) == s { idx = 0 }
+        else if __mem.load_i64(base, 16) == s { idx = 1 }
+        else if __mem.load_i64(base, 32) == s { idx = 2 }
+        else if __mem.load_i64(base, 48) == s { idx = 3 }
+        if idx >= 0 && s != 0 {
+            let hit = __mem.load_i64(base + (idx << 4), 8)
+            var cell = rt_str_epoch_at(__atomic.load(__mem.addr_of(g_alloc_meta)), s)
+            if hit >= STR_BIG_LEN { cell += META_STR_BIG }
+            // Another thread may have freed the block since: the epoch check comes last.
+            if __atomic.load(cell) == __mem.load_i64(tc + TC_STR_EPOCH_OFF + (idx << 3), 0) {
                 return hit
             }
-            if hit >= 0 {
-                rt_str_cache_clear(tc)
-                __mem.store_i64(tc, TC_STR_EPOCH_OFF, rt_str_epoch_load())
-            }
+            __mem.store_i64(base + (idx << 4), 0, 0)
         }
     }
     rt_cstr_len(s)
@@ -1609,7 +1622,7 @@ pub fn grace_free(ptr: i64) {
         let tc = rt_tcache_lookup(tls)
         if tc != 0 {
             if tag >= 2 {
-                rt_str_epoch_bump()
+                rt_str_epoch_retire(ptr, rt_class_size(tag) > STR_BIG_LEN)
                 rt_str_cache_invalidate_tc(tc, ptr)
             }
             __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
@@ -1624,7 +1637,7 @@ pub fn grace_free(ptr: i64) {
             }
             return
         }
-        if tag >= 2 { rt_str_epoch_bump() }
+        if tag >= 2 { rt_str_epoch_retire(ptr, rt_class_size(tag) > STR_BIG_LEN) }
         let meta = rt_alloc_ensure_meta()
         let desc = meta + (tag << 6)
         rt_alloc_lock(desc)
@@ -1638,7 +1651,7 @@ pub fn grace_free(ptr: i64) {
     if magic == ALLOC_MAGIC_MED && tag >= 0 && tag < ALLOC_MED_CLASSES {
         let tls = __cpu.thread_ptr()
         let tc = rt_tcache_lookup(tls)
-        rt_str_epoch_bump()
+        rt_str_epoch_retire(ptr, true)
         if tc != 0 {
             rt_str_cache_invalidate_tc(tc, ptr)
             __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
@@ -1664,7 +1677,7 @@ pub fn grace_free(ptr: i64) {
         return
     }
     if magic == ALLOC_MAGIC_MMAP && tag >= OS_PAGE_SIZE {
-        rt_str_epoch_bump()
+        rt_str_epoch_retire(ptr, true)
         __mem.store_i64(ptr, -16, ALLOC_MAGIC_FREE)
         let base = ptr - ALLOC_HDR_SIZE
         let tls = __cpu.thread_ptr()
@@ -1693,7 +1706,7 @@ pub fn grace_realloc(ptr: i64, new_bytes: i64) -> i64 {
     if ptr == 0 {
         return grace_alloc(new_bytes)
     }
-    rt_str_epoch_bump()
+    rt_str_epoch_retire(ptr, true)
     if new_bytes <= 0 {
         grace_free(ptr)
         return 0
