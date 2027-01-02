@@ -75,6 +75,10 @@ Run the smallest command that answers the current question. Diagnostics go to st
 | Run with overflow traps | `grace run file.grace --checked-arith` | Traps signed overflow instead of wrapping |
 | Optimized build | `grace build file.grace --release -o out` | Native executable; bounds and other safety traps remain active |
 | Proof audit | `grace build file.grace --verify-proofs` | Keeps every check the prover removed and reports a wrong proof |
+| API surface | `grace api surface <path> [--out <file>] [--private]` | Canonical sorted JSONL of public items (`module`, `kind`, `name`, `signature`, `tier`, `deprecated`) to avoid guessing signatures |
+| API compatibility | `grace api diff <old> <new> [--strict]` | Added/removed/changed public items; `--strict` fails closed on Stable breakage |
+| Debug/sanitize facts | `grace debug capabilities [--out <file>]` | Canonical JSON matrix of implemented debug/sanitize support and manifest posture; never assume DWARF or sanitizers exist |
+| Cross-package LSP | `grace lsp --semantic` | Opt-in AST/import-graph index for canonical `module.name` definition, references, rename and tier-aware workspace symbols |
 
 A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. When an unresolved name is close to one in scope (a local, top-level declaration, `use` alias, glob-imported item, field, enum variant, `impl` method or builtin), the `= help:` line names it directly: `= help: did you mean \`read_text\`?`. Fix the first error and re-run; later errors are often consequences of the first one.
 
@@ -119,7 +123,7 @@ test "rejects an out-of-range port" {
 - Do not rely on wrapping arithmetic for security-relevant bounds; use `--checked-arith` or the manifest policy and explicit checks.
 - Do not try post-v0.5 constructs (`i128`, const generics, associated types); the compiler rejects them instead of approximating them.
 - Do not silence a diagnostic by weakening a contract (`requires`), widening an effect row or deleting a `must` consumption unless the design change is intended.
-- Do not guess stdlib method names. Check `docs/std/<module>.md` or the module source first; `grep` in `std/` is faster than a repair round.
+- Do not guess stdlib method names. Check `docs/std/<module>.md`, `grace api surface std`, or the module source first; `grep` in `std/` is faster than a repair round. Untagged public items are Stable, `@experimental` / `@internal` emit non-blocking use-site warnings, and `debug:` / `sanitize:` manifest values beyond `.None` fail closed because DWARF and sanitizers are not implemented.
 
 ## 6. Repair protocol for one or two passes
 

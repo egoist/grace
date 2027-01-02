@@ -292,6 +292,14 @@ pub static mut g_deprecated_name: StrVec = 0    // optional display name overrid
 pub static mut g_deprecated_st: Vec = 0         // attribute span start
 pub static mut g_deprecated_en: Vec = 0         // attribute span end
 
+// `@stable` / `@experimental` / `@internal` API tier side table (zero cost when absent).
+pub static mut g_ast_has_api_tier: i64 = 0
+pub static mut g_api_tier_map: HashMap = 0      // item_node_id -> index in g_api_tier_*
+pub static mut g_api_tier_kind: StrVec = 0      // "stable" | "experimental" | "internal"
+pub static mut g_api_tier_name: StrVec = 0      // optional display name override (unmangled generic name)
+pub static mut g_api_tier_st: Vec = 0           // attribute span start
+pub static mut g_api_tier_en: Vec = 0           // attribute span end
+
 // ---------------------------------------------------------------------------
 // Global Zero-Allocation String Interner (`SymId: i64`, 0 == "")
 // ---------------------------------------------------------------------------
@@ -361,6 +369,9 @@ pub static mut SYM_VALUE: i64 = 0
 pub static mut SYM_REPR: i64 = 0
 pub static mut SYM_DERIVE: i64 = 0
 pub static mut SYM_DEPRECATED: i64 = 0
+pub static mut SYM_STABLE: i64 = 0
+pub static mut SYM_EXPERIMENTAL: i64 = 0
+pub static mut SYM_INTERNAL: i64 = 0
 pub static mut SYM_JSON_CAP: i64 = 0
 pub static mut SYM_C_UPPER: i64 = 0
 pub static mut SYM_C_LOWER: i64 = 0
@@ -1063,6 +1074,9 @@ pub fn sym_init() {
     SYM_REPR = sym_intern_str("repr")
     SYM_DERIVE = sym_intern_str("derive")
     SYM_DEPRECATED = sym_intern_str("deprecated")
+    SYM_STABLE = sym_intern_str("stable")
+    SYM_EXPERIMENTAL = sym_intern_str("experimental")
+    SYM_INTERNAL = sym_intern_str("internal")
     SYM_JSON_CAP = sym_intern_str("Json")
     SYM_C_UPPER = sym_intern_str("C")
     SYM_C_LOWER = sym_intern_str("c")
@@ -1750,6 +1764,12 @@ pub fn ast_init() {
         g_ast_has_err_union = 0
         g_ast_has_tag_lit = 0
         g_ast_has_deprecated = 0
+        g_ast_has_api_tier = 0
+        g_api_tier_map.clear()
+        g_api_tier_kind.clear()
+        g_api_tier_name.clear()
+        g_api_tier_st.clear()
+        g_api_tier_en.clear()
         g_deprecated_map.clear()
         g_deprecated_reason.clear()
         g_deprecated_name.clear()
@@ -1906,6 +1926,12 @@ pub fn ast_init() {
     g_ast_has_err_union    = 0
     g_ast_has_tag_lit      = 0
     g_ast_has_deprecated   = 0
+    g_ast_has_api_tier     = 0
+    g_api_tier_map         = HashMap.with_capacity(4)
+    g_api_tier_kind        = StrVec.with_capacity(4)
+    g_api_tier_name        = StrVec.with_capacity(4)
+    g_api_tier_st          = Vec.with_capacity(4)
+    g_api_tier_en          = Vec.with_capacity(4)
     g_deprecated_map       = HashMap.with_capacity(4)
     g_deprecated_reason    = StrVec.with_capacity(4)
     g_deprecated_name      = StrVec.with_capacity(4)
@@ -1966,6 +1992,53 @@ pub fn ast_attach_derives(node_id: i64, start_idx: i64, count: i64) {
     g_derive_map.insert(node_id, start_idx)
     g_derive_len.insert(node_id, count)
     g_ast_has_derive = 1
+}
+
+pub fn ast_mark_api_tier(node_id: i64, kind: str, st: i64, en: i64) {
+    ast_mark_api_tier_named(node_id, kind, st, en, "")
+}
+
+pub fn ast_mark_api_tier_named(node_id: i64, kind: str, st: i64, en: i64, orig_name: str) {
+    if node_id < 0 || g_api_tier_map.contains(node_id) { return }
+    let idx = g_api_tier_st.len()
+    g_api_tier_map.insert(node_id, idx)
+    g_api_tier_kind.push(kind)
+    g_api_tier_name.push(orig_name)
+    g_api_tier_st.push(st)
+    g_api_tier_en.push(en)
+    g_ast_has_api_tier = 1
+}
+
+pub fn ast_propagate_api_tier(src_id: i64, dst_id: i64) {
+    if src_id < 0 || dst_id < 0 || g_ast_has_api_tier == 0 { return }
+    let idx = g_api_tier_map.get_or(src_id, -1)
+    if idx < 0 { return }
+    var orig = g_api_tier_name.get(idx)
+    if str.len(orig) == 0 && g_n_sym0[src_id] > 0 {
+        orig = sym_str(g_n_sym0[src_id])
+    }
+    ast_mark_api_tier_named(dst_id, g_api_tier_kind.get(idx), g_api_tier_st[idx], g_api_tier_en[idx], orig)
+}
+
+pub fn ast_api_tier(node_id: i64) -> str {
+    if g_ast_has_api_tier == 0 || node_id < 0 { return "" }
+    let idx = g_api_tier_map.get_or(node_id, -1)
+    if idx < 0 { return "" }
+    g_api_tier_kind.get(idx)
+}
+
+pub fn ast_api_tier_name(node_id: i64) -> str {
+    if g_ast_has_api_tier == 0 || node_id < 0 { return "" }
+    let idx = g_api_tier_map.get_or(node_id, -1)
+    if idx < 0 { return "" }
+    g_api_tier_name.get(idx)
+}
+
+pub fn ast_api_tier_span(node_id: i64) -> (i64, i64) {
+    if g_ast_has_api_tier == 0 || node_id < 0 { return (-1, -1) }
+    let idx = g_api_tier_map.get_or(node_id, -1)
+    if idx < 0 { return (-1, -1) }
+    (g_api_tier_st[idx], g_api_tier_en[idx])
 }
 
 pub fn ast_mark_deprecated(node_id: i64, reason: str, st: i64, en: i64) {

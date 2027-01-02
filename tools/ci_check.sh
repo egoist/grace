@@ -97,6 +97,8 @@ python3 "$ROOT/tools/rt_ffi_audit.py" --selftest
 
 echo "==> lsp_smoke"
 python3 "$ROOT/tools/lsp_smoke.py"
+echo "==> lsp_semantic_smoke"
+python3 "$ROOT/tools/lsp_semantic_smoke.py"
 
 echo "==> diff_fuzz (--count $FUZZ_COUNT)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed 42 --jobs 4
@@ -114,4 +116,12 @@ sh "$ROOT/tools/security_baseline.sh"
 
 echo "==> release_attest selftest"
 python3 "$ROOT/tools/release_attest.py" selftest
+
+echo "==> api surface determinism"
+api_tmp=$(mktemp -d)
+trap 'rm -rf "$api_tmp"' EXIT
+"$GRACE" api surface "$ROOT/std" --out "$api_tmp/a.jsonl"
+"$GRACE" api surface "$ROOT/std" --out "$api_tmp/b.jsonl"
+cmp -s "$api_tmp/a.jsonl" "$api_tmp/b.jsonl" || { echo "FAIL: api surface is not deterministic" >&2; exit 1; }
+"$GRACE" api diff "$api_tmp/a.jsonl" "$api_tmp/b.jsonl" --strict
 echo "==> All quality checks passed"

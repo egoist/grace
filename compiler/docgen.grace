@@ -140,12 +140,60 @@ fn doc_extract_sig(src: Bytes, st: i64, it: i64) -> str {
     str.trim(src.slice_str(st, en - st))
 }
 
+fn doc_item_sig_start(src: Bytes, line_st: i64, node_st: i64) -> i64 {
+    var sig_st = line_st
+    var p = line_st
+    let lim = if node_st < src.len() { node_st } else { src.len() }
+    var depth: i64 = 0
+    while p < lim {
+        let b = src[p]
+        if b == 47 && p + 1 < lim && src[p + 1] == 42 {
+            p += 2
+            var cd: i64 = 1
+            while p < lim && cd > 0 {
+                if src[p] == 47 && p + 1 < lim && src[p + 1] == 42 { cd += 1; p += 2 }
+                else if src[p] == 42 && p + 1 < lim && src[p + 1] == 47 { cd -= 1; p += 2 }
+                else { p += 1 }
+            }
+            continue
+        }
+        if b == 34 {
+            p += 1
+            while p < lim {
+                let c = src[p]
+                p += 1
+                if c == 92 && p < lim { p += 1 }
+                else if c == 34 { break }
+            }
+            continue
+        }
+        if b == 39 {
+            p += 1
+            while p < lim {
+                let c = src[p]
+                p += 1
+                if c == 92 && p < lim { p += 1 }
+                else if c == 39 { break }
+            }
+            continue
+        }
+        if b == 40 || b == 91 { depth += 1 }
+        else if (b == 41 || b == 93) && depth > 0 { depth -= 1 }
+        else if depth == 0 && (b == 123 || b == 125 || b == 59) {
+            sig_st = p + 1
+        }
+        p += 1
+    }
+    sig_st
+}
+
 fn doc_record_source(src: Bytes, starts: Vec, it: i64, mut sigs: StrVec, mut docs: StrVec, mut lines: Vec) {
     // The count of line starts at or before this offset is its 1-based line.
     let line = sort.upper_bound(starts, g_n_start[it])
     let row = line - 1
     lines.push(line)
-    sigs.push(doc_extract_sig(src, starts[row], it))
+    let sig_st = doc_item_sig_start(src, starts[row], g_n_start[it])
+    sigs.push(doc_extract_sig(src, sig_st, it))
     docs.push(doc_extract_item_doc(src, starts, row))
 }
 
@@ -200,11 +248,27 @@ fn doc_anchor_id(kind: str, name: str) -> str {
     str.concat(kind, str.concat("-", clean))
 }
 
-fn doc_extract_items(
+pub fn doc_extract_items(
     path: str, src: str, include_private: bool,
     mut kinds: StrVec, mut names: StrVec,
     mut sigs: StrVec, mut docs: StrVec, mut effs: StrVec,
     mut flags: Vec, mut lines: Vec
+) -> str {
+    var tiers = StrVec.with_capacity(kinds.len() + 16)
+    var deps = StrVec.with_capacity(kinds.len() + 16)
+    doc_extract_items_with_contract(path, src, include_private,
+        mut kinds, mut names, mut sigs, mut docs, mut effs, mut flags, mut lines,
+        mut tiers, mut deps)
+}
+
+// Same as `doc_extract_items`, plus one `@stable`/`@experimental`/`@internal`
+// tier string and one `"0"`/`"1"` deprecation flag per extracted item.
+pub fn doc_extract_items_with_contract(
+    path: str, src: str, include_private: bool,
+    mut kinds: StrVec, mut names: StrVec,
+    mut sigs: StrVec, mut docs: StrVec, mut effs: StrVec,
+    mut flags: Vec, mut lines: Vec,
+    mut tiers: StrVec, mut deps: StrVec
 ) -> str {
     let root = parse_single_file(path, src)
     let buf = Bytes.from_str(src)
@@ -217,6 +281,12 @@ fn doc_extract_items(
         let is_pub = mod_item_is_pub(it) != 0
         if k == NK_IMPL {
             let target = g_n_s0.get(it)
+            let tr_name = g_n_s1.get(it)
+            let recv = if str.len(tr_name) > 0 {
+                str.concat("<", str.concat(target, str.concat(" as ", str.concat(tr_name, ">"))))
+            } else {
+                target
+            }
             let mn = ast_clen(it)
             var mi: i64 = 0
             while mi < mn {
@@ -225,12 +295,36 @@ fn doc_extract_items(
                 let mname = g_n_s0.get(mf)
                 if (mpub && !str.starts_with(mname, "__")) || include_private {
                     kinds.push("method")
-                    names.push(str.concat(target, str.concat(".", mname)))
+                    names.push(str.concat(recv, str.concat(".", mname)))
                     doc_record_source(buf, starts, mf, mut sigs, mut docs, mut lines)
                     effs.push(doc_collect_fn_effs_and_flags(mf, mpub))
                     flags.push(doc_fn_flags(mf, mpub))
+                    tiers.push(ast_api_tier(mf))
+                    deps.push(if ast_is_deprecated(mf) { "1" } else { "0" })
                 }
                 mi += 1
+            }
+            i += 1
+            continue
+        }
+        if k == NK_EXTERN {
+            let en = ast_clen(it)
+            var ei: i64 = 0
+            while ei < en {
+                let ef = ast_child(it, ei)
+                if g_n_kind[ef] == NK_FN {
+                    let epub = mod_item_is_pub(ef) != 0
+                    if epub || include_private {
+                        kinds.push("fn")
+                        names.push(g_n_s0.get(ef))
+                        doc_record_source(buf, starts, ef, mut sigs, mut docs, mut lines)
+                        effs.push(doc_collect_fn_effs_and_flags(ef, epub))
+                        flags.push(doc_fn_flags(ef, epub))
+                        tiers.push(ast_api_tier(ef))
+                        deps.push(if ast_is_deprecated(ef) { "1" } else { "0" })
+                    }
+                }
+                ei += 1
             }
             i += 1
             continue
@@ -244,6 +338,8 @@ fn doc_extract_items(
             doc_record_source(buf, starts, it, mut sigs, mut docs, mut lines)
             effs.push(doc_collect_fn_effs_and_flags(it, is_pub))
             flags.push(doc_fn_flags(it, is_pub))
+            tiers.push(ast_api_tier(it))
+            deps.push(if ast_is_deprecated(it) { "1" } else { "0" })
         } else if k == NK_EFFECT || k == NK_TRAIT || k == NK_STRUCT || k == NK_ENUM ||
             k == NK_CONST || k == NK_STATIC || k == NK_TYPE_ALIAS
         {
@@ -261,6 +357,8 @@ fn doc_extract_items(
             var fl: i64 = 0
             if is_pub { fl = DF_PUB }
             flags.push(fl)
+            tiers.push(ast_api_tier(it))
+            deps.push(if ast_is_deprecated(it) { "1" } else { "0" })
         }
         i += 1
     }
@@ -930,7 +1028,7 @@ fn doc_strip_root(root_dir: str, full_path: str) -> str {
     str.concat(full_path, "")
 }
 
-fn doc_collect_dir(target_path: str, include_private: bool, mut files: StrVec, mut rels: StrVec) with fs.Read {
+pub fn doc_collect_dir(target_path: str, include_private: bool, mut files: StrVec, mut rels: StrVec) with fs.Read {
     // The std directory contains runtime modules and private implementations
     // alongside the public APIs. These filename conventions are local to std.
     // Explicit file requests and --private still allow inspecting them.
@@ -1236,7 +1334,7 @@ fn api_is_ident_cont(c: i64) -> bool {
     (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || (c >= 65 && c <= 90) || c >= 128
 }
 
-fn api_collapse_ws(s: str) -> str {
+pub fn api_collapse_ws(s: str) -> str {
     let buf = Bytes.from_str(s)
     let n = buf.len()
     var sb = StringBuilder.with_capacity(n + 1)
@@ -1428,6 +1526,7 @@ fn api_item_matches(name: str, kind: str, sym: str) -> bool {
     if str.len(sym) == 0 { return true }
     if str.eq(name, sym) { return true }
     if str.starts_with(name, str.concat(sym, ".")) { return true }
+    if str.starts_with(name, str.concat("<", str.concat(sym, " as "))) { return true }
     if str.eq(kind, "method") && !sym.contains(".") {
         let parts = str.split(name, ".")
         if parts.len() > 1 && str.eq(parts.get(parts.len() - 1), sym) { return true }
@@ -1644,6 +1743,8 @@ pub fn cmd_api(argc: i64) -> i64 with fs.Read {
         let a = sys.arg(i)
         if str.eq(a, "--help") || str.eq(a, "-h") {
             println("usage: grace api [module | module.symbol | file.grace]... [flags]")
+            println("       grace api surface [path] [--out <file>] [--private]")
+            println("       grace api diff <old.jsonl|old-path> <new.jsonl|new-path> [--strict]")
             println("")
             println("Print compact public signatures for a standard library module, one symbol, or a Grace file.")
             println("With no arguments, list the public standard library modules.")

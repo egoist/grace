@@ -103,9 +103,10 @@ The entire [Grace Standard Library API Reference](../std/index.html) (58 modules
 | `grace lint [--fix] file.grace` | Static semantic checks, style lints & autofixes |
 | `grace audit [--strict-ffi] file.grace` | Inventories every `effect`, capability-requiring function, and `extern` FFI block (`--strict-ffi` rejects unannotated `extern` blocks) |
 | `grace check file.grace` | Fast parse + type/borrow/effect/DBM verification with exact source spans |
-| `grace api [module\|module.symbol\|file.grace ...]` | Compact public signatures (effects, `throws`, `requires`) for stdlib, a symbol or a file; `--docs` adds first doc lines; no arguments lists stdlib modules |
+| `grace api [module\|module.symbol\|file.grace ...]` | Compact public signatures (effects, `throws`, `requires`) for stdlib, a symbol or a file; `--docs` adds first doc lines; no arguments lists stdlib modules; `surface` / `diff [--strict]` emit and diff canonical JSONL API snapshots |
+| `grace debug capabilities [--out <file>]` | Emit canonical JSON target debug/sanitize capability matrix and current manifest policy |
 | `grace repl` | Interactive native-compiled Grace REPL |
-| `grace lsp` | JSON-RPC 2.0 Language Server (v0.4.0): package-policy-aware diagnostics, incremental `textDocumentSync: 2`, full-document formatting, document symbols, go-to-definition, hover, prefix completion, single-document rename (skipping comments/strings), `textDocument/references` (honoring `includeDeclaration` and skipping comments/strings) and `workspace/symbol` over open documents |
+| `grace lsp [--semantic]` | JSON-RPC 2.0 Language Server (v0.5.0): package-policy-aware diagnostics, incremental `textDocumentSync: 2`, full-document formatting, document symbols, go-to-definition, hover, prefix completion, `references`, `workspace/symbol`, and single-document rename (skipping comments/strings); `--semantic` opts into a bounded cross-package AST/import-graph index with canonical `module.name` definition/references/rename and fail-closed ambiguity handling |
 
 ## Signature Quick Reference (`grace api`)
 

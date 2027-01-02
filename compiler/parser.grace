@@ -97,6 +97,11 @@ struct ParseCtx {
     dep_reason: StrVec,
     dep_st: Vec[i64],
     dep_en: Vec[i64],
+    tier_nid: Vec[i64],
+    tier_kind: StrVec,
+    tier_st: Vec[i64],
+    tier_en: Vec[i64],
+    tier_bind_stk: Vec[i64],
     eff_params: Vec[i64],
     origin_params: Vec[i64],
     for_take_nodes: Vec[i64],
@@ -212,6 +217,11 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         dep_reason: StrVec.new(),
         dep_st: Vec[i64].new(),
         dep_en: Vec[i64].new(),
+        tier_nid: Vec[i64].new(),
+        tier_kind: StrVec.new(),
+        tier_st: Vec[i64].new(),
+        tier_en: Vec[i64].new(),
+        tier_bind_stk: Vec[i64].new(),
         eff_params: Vec[i64].new(),
         origin_params: Vec[i64].new(),
         for_take_nodes: Vec[i64].new(),
@@ -301,6 +311,11 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         dep_reason: StrVec.new(),
         dep_st: Vec[i64].new(),
         dep_en: Vec[i64].new(),
+        tier_nid: Vec[i64].new(),
+        tier_kind: StrVec.new(),
+        tier_st: Vec[i64].new(),
+        tier_en: Vec[i64].new(),
+        tier_bind_stk: Vec[i64].new(),
         eff_params: Vec[i64].new(),
         origin_params: Vec[i64].new(),
         for_take_nodes: Vec[i64].new(),
@@ -384,6 +399,11 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.dep_st.clear()
     p.dep_en.clear()
     p.dep_bind_stk.clear()
+    p.tier_nid.clear()
+    p.tier_kind.clear()
+    p.tier_st.clear()
+    p.tier_en.clear()
+    p.tier_bind_stk.clear()
     p.eff_params.clear()
     p.origin_params.clear()
     p.for_take_nodes.clear()
@@ -563,6 +583,42 @@ fn p_attach_derives(mut p: ParseCtx, nid: i64, start_idx: i64, cnt: i64) {
 
 fn p_bind_deprecated(mut p: ParseCtx, dep_idx: i64, nid: i64) {
     if dep_idx > 0 && nid >= 0 { p.dep_nid[dep_idx - 1] = nid }
+}
+
+fn p_bind_tier(mut p: ParseCtx, tier_idx: i64, nid: i64) {
+    if tier_idx > 0 && nid >= 0 { p.tier_nid[tier_idx - 1] = nid }
+}
+
+fn p_bind_tier_extern(mut p: ParseCtx, tier_idx: i64, ext_id: i64) {
+    if tier_idx <= 0 || ext_id < 0 { return }
+    let d = tier_idx - 1
+    let kind = p.tier_kind.get(d)
+    let st = p.tier_st[d]
+    let en = p.tier_en[d]
+    let n = ast_clen(ext_id)
+    var i: i64 = 0
+    while i < n {
+        let ch = ast_child(ext_id, i)
+        if g_n_kind[ch] == NK_FN {
+            var has_own = false
+            var j: i64 = d + 1
+            while j < p.tier_nid.len() {
+                if p.tier_nid[j] == ch { has_own = true; break }
+                j += 1
+            }
+            if !has_own {
+                if p.tier_nid[d] < 0 {
+                    p.tier_nid[d] = ch
+                } else {
+                    p.tier_nid.push(ch)
+                    p.tier_kind.push(kind)
+                    p.tier_st.push(st)
+                    p.tier_en.push(en)
+                }
+            }
+        }
+        i += 1
+    }
 }
 
 fn p_bind_deprecated_extern(mut p: ParseCtx, dep_idx: i64, ext_id: i64) {
@@ -768,6 +824,16 @@ fn p_merge_ctx_into_globals(p: ParseCtx) {
     while i < n_dep {
         if p.dep_nid[i] >= 0 {
             ast_mark_deprecated(p.dep_nid[i], p.dep_reason.get(i), p.dep_st[i], p.dep_en[i])
+        }
+        i += 1
+    }
+
+    // 5c. Merge `@stable` / `@experimental` / `@internal` tier annotations
+    let n_tier = p.tier_nid.len()
+    i = 0
+    while i < n_tier {
+        if p.tier_nid[i] >= 0 {
+            ast_mark_api_tier(p.tier_nid[i], p.tier_kind.get(i), p.tier_st[i], p.tier_en[i])
         }
         i += 1
     }
@@ -3031,6 +3097,21 @@ fn parse_primary(mut p: ParseCtx) -> i64 {
                 "place `@deprecated` or `@deprecated(\"reason\")` directly before a declaration")
             return p_new_sym(mut p, NK_LIT_INT, a_st, p_prev_end(p), 0, 0, 0, 0, 0, 0)
         }
+        // Fail closed on `@stable` / `@experimental` / `@internal` used outside a declaration position
+        if p_peek_kind(p, 1) == TK_IDENT {
+            let asym = p_peek_sym(p, 1)
+            if asym == SYM_STABLE || asym == SYM_EXPERIMENTAL || asym == SYM_INTERNAL {
+                let a_st = p_start(p)
+                let aname = p_sym_str(p, asym)
+                p.pos += 2
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                p_diag_error(mut p, "api_tier_attr",
+                    str.concat("`@", str.concat(aname, "` is only supported on `fn`, `struct`, `enum`, `trait`, `const`, and `pub` declarations")),
+                    a_st, p_prev_end(p),
+                    "place `@stable`, `@experimental`, or `@internal` directly before a declaration")
+                return p_new_sym(mut p, NK_LIT_INT, a_st, p_prev_end(p), 0, 0, 0, 0, 0, 0)
+            }
+        }
         // Scoped expression attributes: `@overflow(wrap) { ... }` / `@overflow(trap) { ... }`
         if p_peek_kind(p, 1) == TK_IDENT && str.eq(p_sym_str(p, p_peek_sym(p, 1)), "overflow") {
             p.pos += 2
@@ -3421,7 +3502,8 @@ fn parse_handler_body_into(mut p: ParseCtx, owner_sym: i64) {
         }
         let mattrs = parse_item_attrs(mut p)
         var mflags: i64 = mattrs & 0xFFFF
-        let mdep: i64 = mattrs >> 32
+        let mdep: i64 = (mattrs >> 32) & 0xFFFF
+        let mtier: i64 = (mattrs >> 48) & 0x7FFF
         if p_eat(mut p, TK_PUB) { mflags = mflags | FN_PUB }
         while p_at_sym(p, SYM_ABORT) || p_at_sym(p, SYM_SYNC) || p_at_sym(p, SYM_CTL) ||
               p_at_sym(p, SYM_ONCE) || p_at_sym(p, SYM_MULTI) || p_at_sym(p, SYM_TAIL)
@@ -3433,6 +3515,7 @@ fn parse_handler_body_into(mut p: ParseCtx, owner_sym: i64) {
         if p_at(p, TK_FN) {
             let _pk = parse_fn_item(mut p, mflags, owner_sym)
             p_bind_deprecated(mut p, mdep, _pk)
+            p_bind_tier(mut p, mtier, _pk)
             p.kid_stk.push(_pk)
             let _ = p_eat(mut p, TK_SEMI)
         } else {
@@ -3857,6 +3940,7 @@ fn p_deprecated_target_allowed(p: ParseCtx, idx: i64) -> bool {
 fn parse_item_attrs(mut p: ParseCtx) -> i64 {
     var mask: i64 = 0
     var pending_dep_idx: i64 = 0
+    var pending_tier_idx: i64 = 0
     p.last_link_lib_sym = 0
     p.pending_budget_steps = 0
     p.pending_budget_allocs = 0
@@ -3915,6 +3999,35 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
                     p.dep_st.push(at_st)
                     p.dep_en.push(p_prev_end(p))
                     pending_dep_idx = p.dep_nid.len()
+                }
+            }
+            continue
+        } else if asym == SYM_STABLE || asym == SYM_EXPERIMENTAL || asym == SYM_INTERNAL {
+            var kind = "stable"
+            if asym == SYM_EXPERIMENTAL { kind = "experimental" }
+            else if asym == SYM_INTERNAL { kind = "internal" }
+            if is_inner {
+                p_diag_error(mut p, "api_tier_attr", "`@!" + kind + "` is not an inner attribute", at_st, p_prev_end(p), "use `@" + kind + "` before a declaration")
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
+            } else if pending_tier_idx != 0 {
+                p_diag_error(mut p, "api_tier_attr", "conflicting or duplicate API tier attribute", at_st, p_prev_end(p), "keep a single `@stable`, `@experimental`, or `@internal` attribute per declaration")
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
+            } else {
+                var bad = false
+                if p_at(p, TK_LPAREN) || p_at(p, TK_LBRACKET) {
+                    p_diag_error(mut p, "api_tier_attr", "`@" + kind + "` does not take arguments", at_st, p_prev_end(p), "use `@" + kind + "` without arguments")
+                    if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                    if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
+                    bad = true
+                }
+                if !bad {
+                    p.tier_nid.push(-1)
+                    p.tier_kind.push(kind)
+                    p.tier_st.push(at_st)
+                    p.tier_en.push(p_prev_end(p))
+                    pending_tier_idx = p.tier_nid.len()
                 }
             }
             continue
@@ -4037,7 +4150,15 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
             "place `@deprecated` or `@deprecated(\"reason\")` directly before a declaration")
         pending_dep_idx = 0
     }
-    mask | (pending_dep_idx << 32)
+    if pending_tier_idx != 0 && !p_deprecated_target_allowed(p, p.pos) {
+        let d = pending_tier_idx - 1
+        p_diag_error(mut p, "api_tier_attr",
+            "API tier attributes are only supported on `fn`, `struct`, `enum`, `trait`, `const`, and `pub` declarations",
+            p.tier_st[d], p.tier_en[d],
+            "place `@stable`, `@experimental`, or `@internal` directly before a declaration")
+        pending_tier_idx = 0
+    }
+    mask | (pending_dep_idx << 32) | (pending_tier_idx << 48)
 }
 
 fn parse_import_paths(mut p: ParseCtx, prefix: str) {
@@ -4362,6 +4483,7 @@ fn parse_enum_item(mut p: ParseCtx, is_pub: i64) -> i64 {
 
 fn parse_item(mut p: ParseCtx) -> i64 {
     let dep_mark = p.dep_bind_stk.len()
+    let tier_mark = p.tier_bind_stk.len()
     let id = parse_item_inner(mut p)
     if p.dep_bind_stk.len() > dep_mark {
         let dep_idx = p.dep_bind_stk.pop()
@@ -4371,6 +4493,14 @@ fn parse_item(mut p: ParseCtx) -> i64 {
             p_bind_deprecated(mut p, dep_idx, id)
         }
     }
+    if p.tier_bind_stk.len() > tier_mark {
+        let tier_idx = p.tier_bind_stk.pop()
+        if id >= 0 && g_n_kind[id] == NK_EXTERN {
+            p_bind_tier_extern(mut p, tier_idx, id)
+        } else {
+            p_bind_tier(mut p, tier_idx, id)
+        }
+    }
     id
 }
 
@@ -4378,8 +4508,10 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
     let st = p_start(p)
     let drv_st_idx = p.drv_syms.len()
     let amask = parse_item_attrs(mut p)
-    let dep_idx = amask >> 32
+    let dep_idx = (amask >> 32) & 0xFFFF
+    let tier_idx = (amask >> 48) & 0x7FFF
     if dep_idx > 0 { p.dep_bind_stk.push(dep_idx) }
+    if tier_idx > 0 { p.tier_bind_stk.push(tier_idx) }
     let drv_cnt = p.drv_syms.len() - drv_st_idx
     var flags: i64 = amask & 0xFFFF
     var sflags: i64 = (amask >> 16) & 0xFFFF
@@ -4560,7 +4692,8 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
                 let loop_pos = p.pos
                 let mattrs = parse_item_attrs(mut p)
                 var mf: i64 = mattrs & 0xFFFF
-                let mdep: i64 = mattrs >> 32
+                let mdep: i64 = (mattrs >> 32) & 0xFFFF
+                let mtier: i64 = (mattrs >> 48) & 0x7FFF
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
                 if p_at(p, TK_TYPE) {
@@ -4593,6 +4726,7 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
                 else if p_at(p, TK_FN) {
                     let _pk = parse_fn_item(mut p, mf, nsym)
                     p_bind_deprecated(mut p, mdep, _pk)
+                    p_bind_tier(mut p, mtier, _pk)
                     p.kid_stk.push(_pk)
                 }
                 else { p_bump(mut p) }
@@ -4630,7 +4764,8 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
                 let loop_pos = p.pos
                 let mattrs = parse_item_attrs(mut p)
                 var mf: i64 = mattrs & 0xFFFF
-                let mdep: i64 = mattrs >> 32
+                let mdep: i64 = (mattrs >> 32) & 0xFFFF
+                let mtier: i64 = (mattrs >> 48) & 0x7FFF
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
                 if p_at(p, TK_TYPE) {
@@ -4659,6 +4794,7 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
                 else if p_at(p, TK_FN) {
                     let _pk = parse_fn_item(mut p, mf, target_sym)
                     p_bind_deprecated(mut p, mdep, _pk)
+                    p_bind_tier(mut p, mtier, _pk)
                     p.kid_stk.push(_pk)
                 }
                 else { p_bump(mut p) }
@@ -4722,12 +4858,14 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
             while !p_at(p, TK_RBRACE) && !p_eof(p) {
                 let loop_pos = p.pos
                 let mattrs = parse_item_attrs(mut p)
-                let mdep: i64 = mattrs >> 32
+                let mdep: i64 = (mattrs >> 32) & 0xFFFF
+                let mtier: i64 = (mattrs >> 48) & 0x7FFF
                 let mf: i64 = mattrs & 0xFFFF
                 let mpub: i64 = if p_eat(mut p, TK_PUB) { FN_PUB } else { is_pub }
                 if p_at(p, TK_FN) {
                     let _pk = parse_fn_item(mut p, FN_EXTERN | mpub | mf, 0)
                     p_bind_deprecated(mut p, mdep, _pk)
+                    p_bind_tier(mut p, mtier, _pk)
                     p.kid_stk.push(_pk)
                 }
                 else { p_bump(mut p) }

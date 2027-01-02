@@ -3,7 +3,7 @@
 // Direct ELF, Mach-O, PE and WebAssembly code generation.
 // Commands:
 //   new, check, test, run, build (--dev|--release|--target wasm32|--emit-mir|--test-runner),
-//   web build, web dev, fmt, lint, audit, doc, api, repl, lsp, --version, --help.
+//   web build, web dev, fmt, lint, audit, doc, api, debug, repl, lsp, --version, --help.
 
 use std.str
 use std.io
@@ -27,6 +27,8 @@ use compiler.native_target.*
 use compiler.build_pipe.*
 use compiler.fmt_lint_lsp.*
 use compiler.docgen.*
+use compiler.api_surface.*
+use compiler.debug_policy.*
 use compiler.opt_check.{opt_check_file}
 use compiler.pkg.*
 
@@ -80,12 +82,18 @@ fn print_help() {
     doc_print_options()
     println("  api [module|module.symbol|file.grace ...] [--docs]")
     println("                           Print compact public signatures for stdlib, a symbol, or a file")
+    println("  api surface [path] [--out <file>] [--private]")
+    println("                           Emit canonical JSONL public API surface snapshot")
+    println("  api diff <old> <new> [--strict]")
+    println("                           Diff API surface snapshots or source trees")
+    println("  debug capabilities [--out <file>]")
+    println("                           Emit canonical JSON debug/sanitize capability matrix")
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
     println("  audit <file> [--strict-ffi] [--strict-prod]")
     println("                           Audit effects, capabilities, FFI & production guardrails")
     println("  repl                     Interactive native-compiled Grace REPL")
-    println("  lsp                      Start Language Server Protocol (JSON-RPC 2.0)")
+    println("  lsp [--semantic]         Start Language Server Protocol (JSON-RPC 2.0; --semantic enables opt-in cross-package AST index)")
     println("  --version, -V            Print version")
     println("  --help, -h               Print this help")
 }
@@ -1477,7 +1485,16 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
     if str.eq(cmd, "build") { return cmd_build(argc) }
     if str.eq(cmd, "web") { return cmd_web(argc) }
     if str.eq(cmd, "doc") { return cmd_doc(argc) }
-    if str.eq(cmd, "api") { return cmd_api(argc) }
+    if str.eq(cmd, "api") {
+        if argc >= 3 {
+            let sub = sys.arg(2)
+            if str.eq(sub, "surface") || str.eq(sub, "diff") {
+                return cmd_api_surface_dispatch(argc)
+            }
+        }
+        return cmd_api(argc)
+    }
+    if str.eq(cmd, "debug") { return cmd_debug(argc) }
     if str.eq(cmd, "fmt") {
         var check_only = false
         var fpath: str = ""
@@ -1522,7 +1539,7 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
     }
     if str.eq(cmd, "opt-check") { return cmd_opt_check(argc) }
     if str.eq(cmd, "repl") { return cmd_repl() }
-    if str.eq(cmd, "lsp") { return cmd_lsp() }
+    if str.eq(cmd, "lsp") { return cmd_lsp(argc) }
 
     io.eprintln(str.concat("error: unknown command `", str.concat(cmd, "` (run `grace --help`)")))
     1

@@ -76,7 +76,8 @@ def main():
     assert caps.get("textDocumentSync") == 2, f"unexpected capabilities: {caps}"
     assert caps.get("completionProvider", {}).get("triggerCharacters") == [".", ":"], f"unexpected capabilities: {caps}"
     assert caps.get("renameProvider") is True, f"unexpected capabilities: {caps}"
-    assert init.get("result", {}).get("serverInfo", {}).get("version") == "0.4.0", f"unexpected serverInfo: {init}"
+    assert init.get("result", {}).get("serverInfo", {}).get("version") == "0.5.0", f"unexpected serverInfo: {init}"
+    assert caps.get("experimental", {}).get("semanticCrossPackage") is False, f"unexpected experimental caps: {caps}"
     assert caps.get("documentFormattingProvider") is True, f"unexpected capabilities: {caps}"
     for key in ("documentSymbolProvider", "definitionProvider", "hoverProvider",
                 "referencesProvider", "workspaceSymbolProvider"):

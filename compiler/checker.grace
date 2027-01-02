@@ -705,6 +705,7 @@ struct ChkCtx {
     cur_fn_is_drop: i64,
     cur_fn_is_generic_tmpl: i64,
     cur_dep_suppress: i64,
+    cur_tier_rank: i64,
     cur_fn_ret_ty: i64,
     cur_fn_ret_ty_node: i64,
     cur_fn_ret_tnode: i64,
@@ -945,6 +946,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         cur_fn_is_drop: 0,
         cur_fn_is_generic_tmpl: 0,
         cur_dep_suppress: 0,
+        cur_tier_rank: 2,
         cur_fn_ret_ty: TY_ANY,
         cur_fn_ret_ty_node: -1,
         cur_fn_ret_tnode: 0,
@@ -1249,35 +1251,64 @@ fn chk_warn_unused_value(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, tup: i64, i
     c_diag_warn(mut c, "unused_value", msg, g_n_start[e], g_n_end[e], help)
 }
 
-// Emit `warning[deprecated]` at a reference site for a declaration annotated
-// with `@deprecated`. Warnings are non-fatal (`unused_value` parity), only
-// reported for user project modules, and suppressed when the enclosing
-// function/item is itself `@deprecated` or compiler-synthesized `__dyn_*` glue.
+// API tier stability rank: 2 = @stable / untagged, 1 = @experimental, 0 = @internal.
+fn chk_api_tier_rank(node_id: i64) -> i64 {
+    if node_id < 0 || g_ast_has_api_tier == 0 { return 2 }
+    let t = ast_api_tier(node_id)
+    if str.eq(t, "internal") { return 0 }
+    if str.eq(t, "experimental") { return 1 }
+    2
+}
+
+// Emit API contract diagnostics at a reference site: `warning[deprecated]` for
+// `@deprecated` declarations, `warning[experimental_api]` for `@experimental`
+// ones, and `warning[internal_api]` for `@internal` ones. Warnings are
+// non-fatal (`unused_value` parity), only reported for user project modules,
+// and suppressed when the enclosing function/item is itself `@deprecated`,
+// compiler-synthesized `__dyn_*` glue, self-recursive, or of the same/lower
+// API stability tier.
 fn chk_warn_deprecated(mut c: ChkCtx, decl: i64, site: i64, fallback_name: str) {
-    if decl < 0 || site < 0 || g_ast_has_deprecated == 0 { return }
+    if decl < 0 || site < 0 { return }
+    if g_ast_has_deprecated == 0 && g_ast_has_api_tier == 0 { return }
     if c.cur_dep_suppress != 0 { return }
     if c.cur_fn_node >= 0 && ast_is_deprecated(c.cur_fn_node) { return }
     if !chk_is_user_project_mod(c.cur_mod) { return }
-    if !ast_is_deprecated(decl) { return }
-    let dname = ast_deprecated_name(decl)
+    let dname = if g_ast_has_deprecated != 0 { ast_deprecated_name(decl) } else { "" }
+    let tname = if str.len(dname) == 0 && g_ast_has_api_tier != 0 { ast_api_tier_name(decl) } else { "" }
     let name = if str.len(dname) > 0 {
         dname
+    } else if str.len(tname) > 0 {
+        tname
     } else if g_n_sym0[decl] > 0 {
         c_sym_str(c, g_n_sym0[decl])
     } else {
         fallback_name
     }
-    let reason = ast_deprecated_reason(decl)
-    let help = if str.len(reason) > 0 {
-        reason
-    } else {
-        str.concat("replace this use of deprecated `", str.concat(name, "`"))
+    if g_ast_has_deprecated != 0 && ast_is_deprecated(decl) {
+        let reason = ast_deprecated_reason(decl)
+        let help = if str.len(reason) > 0 {
+            reason
+        } else {
+            str.concat("replace this use of deprecated `", str.concat(name, "`"))
+        }
+        c_diag_warn(mut c, "deprecated", str.concat(name, " is deprecated"), g_n_start[site], g_n_end[site], help)
     }
-    c_diag_warn(mut c, "deprecated", str.concat(name, " is deprecated"), g_n_start[site], g_n_end[site], help)
+    if g_ast_has_api_tier != 0 {
+        let tier = ast_api_tier(decl)
+        let decl_rank = chk_api_tier_rank(decl)
+        let self_ref = decl == c.cur_fn_node || (c.cur_owner_tnode >= 1 && decl == c.cur_owner_tnode - 1)
+        if !self_ref && decl_rank < c.cur_tier_rank {
+            if str.eq(tier, "experimental") {
+                c_diag_warn(mut c, "experimental_api", str.concat(name, " is @experimental"), g_n_start[site], g_n_end[site], "experimental APIs may change in any minor release; do not build production contracts on them")
+            } else if str.eq(tier, "internal") {
+                c_diag_warn(mut c, "internal_api", str.concat(name, " is @internal"), g_n_start[site], g_n_end[site], "internal APIs carry no compatibility promise; use a @stable public API instead")
+            }
+        }
+    }
 }
 
 fn chk_warn_deprecated_impl_trait(mut c: ChkCtx, impl_node: i64) {
-    if g_ast_has_deprecated == 0 { return }
+    if g_ast_has_deprecated == 0 && g_ast_has_api_tier == 0 { return }
     let tty = g_impl_trait_ty.get_or(impl_node, -1)
     if tty < 0 || g_n_kind[tty] != NK_TY_PATH { return }
     let saved_mod = c.cur_mod
@@ -16590,6 +16621,9 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     let is_dyn_synth = (g_n_sym0[f] > 0 && str.starts_with(c_sym_str(c, g_n_sym0[f]), "__dyn_")) ||
         (owner_sym > 0 && str.starts_with(c_sym_str(c, owner_sym), "__dyn_"))
     c.cur_dep_suppress = if is_dyn_synth || ast_is_deprecated(f) || (c.cur_owner_tnode >= 1 && ast_is_deprecated(c.cur_owner_tnode - 1)) { 1 } else { 0 }
+    let fn_rank = chk_api_tier_rank(f)
+    let own_rank = if c.cur_owner_tnode >= 1 { chk_api_tier_rank(c.cur_owner_tnode - 1) } else { 2 }
+    c.cur_tier_rank = if is_dyn_synth { 0 } else if fn_rank < own_rank { fn_rank } else { own_rank }
     c.cur_blk_depth = 0
     c.cur_arena_depth = 0
     c.arena_loc_marks.clear()
@@ -16893,6 +16927,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.cur_fn_is_drop = 0
     c.cur_fn_is_generic_tmpl = 0
     c.cur_dep_suppress = 0
+    c.cur_tier_rank = 2
     c.cur_fn_ret_ty_node = -1
     c.cur_fn_ret_tnode = 0
     c.cur_fn_ret_tup = 0
@@ -16946,6 +16981,7 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
     c.rb_task.push(task_idx)
     c.rb_task_s.push(c.rb_base)
     c.cur_dep_suppress = 0
+    c.cur_tier_rank = 2
     if tk == CTASK_FN {
         check_fn_node(mut c, nid, owner)
         return
@@ -16953,32 +16989,39 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
     if tk == CTASK_SIGS {
         c.cur_mod = g_n_mod[nid]
         let outer_dep = ast_is_deprecated(nid)
+        let outer_rank = chk_api_tier_rank(nid)
         var si: i64 = 0
         while si < ast_clen(nid) {
             let mf = ast_child(nid, si)
             if g_n_kind[mf] == NK_FN {
                 c.cur_dep_suppress = if outer_dep || ast_is_deprecated(mf) { 1 } else { 0 }
+                let mf_rank = chk_api_tier_rank(mf)
+                c.cur_tier_rank = if mf_rank < outer_rank { mf_rank } else { outer_rank }
                 check_fn_sig_types(mut c, mf)
             }
             si += 1
         }
         c.cur_dep_suppress = 0
+        c.cur_tier_rank = 2
         return
     }
     if tk == CTASK_STRUCT {
         c.cur_mod = g_n_mod[nid]
         c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
+        c.cur_tier_rank = chk_api_tier_rank(nid)
         var fi: i64 = 0
         while fi < ast_clen(nid) {
             check_type_node(mut c, g_n_i0[ast_child(nid, fi)])
             fi += 1
         }
         c.cur_dep_suppress = 0
+        c.cur_tier_rank = 2
         return
     }
     if tk == CTASK_ENUM {
         c.cur_mod = g_n_mod[nid]
         c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
+        c.cur_tier_rank = chk_api_tier_rank(nid)
         var vi: i64 = 0
         while vi < ast_clen(nid) {
             let vn = ast_child(nid, vi)
@@ -16990,18 +17033,22 @@ fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
             vi += 1
         }
         c.cur_dep_suppress = 0
+        c.cur_tier_rank = 2
         return
     }
     if tk == CTASK_ALIAS {
         c.cur_mod = g_n_mod[nid]
         c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
+        c.cur_tier_rank = chk_api_tier_rank(nid)
         check_type_node(mut c, g_n_i0[nid])
         c.cur_dep_suppress = 0
+        c.cur_tier_rank = 2
         return
     }
     if tk == CTASK_GLOBAL {
         c.cur_mod = g_n_mod[nid]
         c.cur_dep_suppress = if ast_is_deprecated(nid) { 1 } else { 0 }
+        c.cur_tier_rank = chk_api_tier_rank(nid)
         c.cur_fn_node = -1
         c.cur_fn_has_ens = 0
         c.cur_fn_is_main_or_test = 0

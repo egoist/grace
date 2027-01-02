@@ -213,7 +213,7 @@ fn pk_ast_field_allowed(struct_name: str, key: str) -> bool {
             str.eq(key, "test_caps") || str.eq(key, "capabilities") || str.eq(key, "ffi") ||
             str.eq(key, "deps") || str.eq(key, "test_deps") || str.eq(key, "grants") ||
             str.eq(key, "arith") || str.eq(key, "hash") || str.eq(key, "backtrace") ||
-            str.eq(key, "revocation")
+            str.eq(key, "revocation") || str.eq(key, "debug") || str.eq(key, "sanitize")
     }
     if str.eq(struct_name, "Workspace") || str.eq(struct_name, "workspace") {
         return str.eq(key, "name") || str.eq(key, "members") || str.eq(key, "shared_lock")
@@ -726,6 +726,31 @@ fn pk_ast_validate_package(mut p: PkgAstParser, node: i64) {
             let vs = pkg_ast_enum_short(vt)
             if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "OCSPStapling") || str.eq(vs, "OCSPStaplingCRL")) {
                 pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `revocation` policy `", str.concat(vt, "`; expected `.None`, `.OCSPStapling`, or `.OCSPStaplingCRL`")))
+                return
+            }
+        } else if str.eq(key, "debug") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "LineTables")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `debug` policy `", str.concat(vt, "`; expected `.None` or `.LineTables`")))
+                return
+            }
+            if str.eq(vs, "LineTables") {
+                pk_ast_fail_at(mut p, p.lines[vn],
+                    "unsupported `debug: .LineTables`: DWARF `.debug_line`/`.debug_info` emission is not implemented; see docs/guide-build.md and run `grace debug capabilities`")
+                return
+            }
+        } else if str.eq(key, "sanitize") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "Address") || str.eq(vs, "Undefined") || str.eq(vs, "Thread")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `sanitize` policy `", str.concat(vt, "`; expected `.None`, `.Address`, `.Undefined`, or `.Thread`")))
+                return
+            }
+            if !str.eq(vs, "None") {
+                pk_ast_fail_at(mut p, p.lines[vn],
+                    str.concat("unsupported `sanitize: .", str.concat(vs,
+                        "`: ASan/UBSan/TSan instrumentation is not implemented; use `arith: .Trap` for checked arithmetic and run `grace debug capabilities`")))
                 return
             }
         } else if str.eq(key, "deps") {
