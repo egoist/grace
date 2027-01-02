@@ -17,7 +17,7 @@ use compiler.ast.*
 use compiler.checker.{check_module}
 use compiler.mir.*
 use compiler.mir_lower.{mir_lower_module}
-use compiler.mir_own.{mir_own_verify, mir_check_ownership}
+use compiler.mir_own.{mir_own_verify, mir_own_verify_full_cfg, mir_check_ownership, own_bb_nulls_slot_after}
 use compiler.native_target.{native_host}
 use compiler.parser.{parse_program_for_target}
 
@@ -513,6 +513,154 @@ fn lower_and_verify_own_bypass_checker(src: str) -> StrVec with fs.Read {
     assert(diag_error_count() == 0, diag_render_all(src, path))
     mir_own_verify(m)
 }
+
+fn own_fixture(borrow: bool, op_choice: i64, second: bool, before: bool, split: bool, alias: bool) -> MirMod {
+    var m = mir_new()
+    let f_free = mir_add_fn(mut m, "grace_free", 1, MT_VOID, 0)
+    let f_grow = mir_add_fn(mut m, "grace_vec_grow", 2, MT_VOID, 0)
+    let f_call = mir_add_fn(mut m, "consume", 1, MT_VOID, 0)
+    let ext_call = mir_add_ext_sym(mut m, "consume_external")
+    let fid = mir_add_fn(mut m, "fixture", 2, MT_VOID, 0)
+    let bb = mir_add_bb(mut m, fid)
+    let ptr = mir_new_vreg(mut m, MT_PTR)
+    let other = mir_new_vreg(mut m, MT_PTR)
+    let container = mir_new_vreg(mut m, MT_PTR)
+    let arg = mir_new_vreg(mut m, MT_I64)
+    let _ = mir_emit(mut m, bb, MOP_ARG, MT_PTR, 0, other, -1, -1, -1, 0)
+    let _ = mir_emit(mut m, bb, MOP_ALLOCA, MT_PTR, 8, container, -1, -1, -1, 24)
+    let _ = mir_emit(mut m, bb, MOP_CONST_I64, MT_I64, 0, arg, -1, -1, -1, 8)
+    if borrow {
+        let _ = mir_emit(mut m, bb, MOP_LOAD, MT_PTR, MW_I64, ptr, container, -1, -1, 0)
+    } else {
+        let _ = mir_emit(mut m, bb, MOP_ARG, MT_PTR, 0, ptr, -1, -1, -1, 1)
+    }
+    let derived = mir_new_vreg(mut m, MT_PTR)
+    let _ = mir_emit(mut m, bb, MOP_COPY, MT_PTR, 0, derived, ptr, -1, -1, 0)
+    let used = if alias { derived } else { ptr }
+    var invalidator = Vec[i64].new()
+    if borrow { invalidator.push(container); invalidator.push(arg) }
+    else { invalidator.push(ptr) }
+    if !before {
+        let _ = mir_emit_call(mut m, bb, MOP_CALL, MT_VOID, -1, -1, if borrow { f_grow } else { f_free }, invalidator)
+    }
+    var use_bb = bb
+    if split && !before {
+        use_bb = mir_add_bb(mut m, fid)
+        let _ = mir_emit(mut m, bb, MOP_JMP, MT_VOID, 0, -1, -1, -1, -1, use_bb)
+    }
+    if op_choice < 3 {
+        let op = if op_choice == 0 { MOP_MEMCPY } else if op_choice == 1 { MOP_MEMMOVE } else { MOP_MEMSET }
+        let a = if second && op_choice != 2 { other } else { used }
+        let b = if op_choice == 2 { arg } else if second { used } else { other }
+        let _ = mir_emit(mut m, use_bb, op, MT_VOID, 0, -1, a, b, arg, 0)
+    } else {
+        let op = if op_choice == 3 { MOP_CALL } else if op_choice == 4 { MOP_CALL_IND } else if op_choice == 5 { MOP_CALL_EXT } else if op_choice == 6 { MOP_TAILCALL } else { MOP_TAILCALL_IND }
+        var args = Vec[i64].new(); args.push(used)
+        let target = if op_choice == 4 || op_choice == 7 { other } else { -1 }
+        let callee = if op_choice == 5 { ext_call } else { f_call }
+        let _ = mir_emit_call(mut m, use_bb, op, MT_VOID, -1, target, callee, args)
+    }
+    if before {
+        let _ = mir_emit_call(mut m, bb, MOP_CALL, MT_VOID, -1, -1, if borrow { f_grow } else { f_free }, invalidator)
+    }
+    if op_choice < 6 {
+        let _ = mir_emit(mut m, use_bb, MOP_RET, MT_VOID, 0, -1, -1, -1, -1, 0)
+    }
+    m
+}
+
+fn own_parity_fixture(mut tape: Tape) -> bool {
+    let borrow = tape.pick(2) == 1
+    let op_choice = tape.pick(8)
+    let second = tape.pick(2) == 1
+    let before = tape.pick(2) == 1 && op_choice < 6
+    let split = tape.pick(2) == 1
+    let alias = tape.pick(2) == 1
+    let m = own_fixture(borrow, op_choice, second, before, split, alias)
+    let invalid = mir_verify(m)
+    assert(str.eq(invalid, ""), invalid)
+    let fast = mir_own_verify(m)
+    let full = mir_own_verify_full_cfg(m)
+    fast.join("\n") == full.join("\n")
+}
+
+test "calls before a nulling store are inspected in non-exit blocks" {
+    var op: i64 = 0
+    while op < 3 {
+        var m = mir_new()
+        let callee = mir_add_fn(mut m, "helper", 1, MT_VOID, 0)
+        let ext_call = mir_add_ext_sym(mut m, "helper_external")
+        let fid = mir_add_fn(mut m, "fixture", 0, MT_VOID, 0)
+        let bb = mir_add_bb(mut m, fid)
+        let next = mir_add_bb(mut m, fid)
+        let slot = mir_new_vreg(mut m, MT_PTR)
+        let zero = mir_new_vreg(mut m, MT_PTR)
+        let _ = mir_emit(mut m, bb, MOP_ALLOCA, MT_PTR, 8, slot, -1, -1, -1, 8)
+        let _ = mir_emit(mut m, bb, MOP_CONST_I64, MT_PTR, 0, zero, -1, -1, -1, 0)
+        let empty = Vec[i64].new()
+        let free = mir_emit_call(mut m, bb, MOP_CALL, MT_VOID, -1, -1, callee, empty)
+        var args = Vec[i64].new(); args.push(slot)
+        let call_op = if op == 0 { MOP_CALL } else if op == 1 { MOP_CALL_IND } else { MOP_CALL_EXT }
+        let target = if op == 1 { slot } else { -1 }
+        let symbol = if op == 2 { ext_call } else { callee }
+        let call = mir_emit_call(mut m, bb, call_op, MT_VOID, -1, target, symbol, args)
+        let _ = mir_emit(mut m, bb, MOP_STORE, MT_VOID, MW_I64, -1, slot, zero, -1, 0)
+        let _ = mir_emit(mut m, bb, MOP_JMP, MT_VOID, 0, -1, -1, -1, -1, next)
+        let _ = mir_emit(mut m, next, MOP_RET, MT_VOID, 0, -1, -1, -1, -1, 0)
+        var v2l = Vec[i64].new(); v2l.push(0); v2l.push(1)
+        var allocas = Vec[i64].new(); allocas.push(0); allocas.push(-1)
+        var offsets = Vec[i64].new(); offsets.push(0); offsets.push(0)
+        var zeros = Vec[i64].new(); zeros.push(0); zeros.push(1)
+        assert !own_bb_nulls_slot_after(m, free, 0, v2l, allocas, offsets, zeros)
+        m.aux_a[m.in_aux_start[call]] = zero
+        assert own_bb_nulls_slot_after(m, free, 0, v2l, allocas, offsets, zeros)
+        op += 1
+    }
+}
+
+test "MIR ownership fast paths match full CFG checks on generated fixtures" {
+    let result = prop.check_with_seed("own_parity", 104729, 512, own_parity_fixture)
+    assert(result.passed, "fast-path diagnostics differ from full CFG diagnostics")
+}
+
+
+test "MIR ownership diagnostics retain their error codes" {
+    var kind: i64 = 0
+    while kind < 2 {
+        diag_clear()
+        let m = own_fixture(kind == 1, 0, false, false, false, false)
+        assert mir_check_ownership(m) > 0
+        let expected = if kind == 1 { "error[mir_borrow_invalidated]" } else { "error[mir_use_after_free]" }
+        assert(str.contains(diag_render_all("", "fixture"), expected), expected)
+        diag_clear()
+        kind += 1
+    }
+}
+
+test "MIR transfer and call diagnostics are retained on both paths" {
+    var kind: i64 = 0
+    while kind < 2 {
+        var op: i64 = 0
+        while op < 8 {
+            var side: i64 = 0
+            while side < 2 {
+                let m = own_fixture(kind == 1, op, side == 1, false, false, false)
+                let code = if kind == 1 { "mir_borrow_invalidated" } else { "mir_use_after_free" }
+                assert(msgs_contain(mir_own_verify(m), code), "missing diagnostic for operation " + str.from_i64(op))
+                assert(msgs_contain(mir_own_verify_full_cfg(m), code), "missing full CFG diagnostic")
+                if op < 6 {
+                    let safe = own_fixture(kind == 1, op, side == 1, true, false, false)
+                    assert !msgs_contain(mir_own_verify(safe), code)
+                    assert !msgs_contain(mir_own_verify_full_cfg(safe), code)
+                }
+                side += 1
+            }
+            op += 1
+        }
+        kind += 1
+    }
+}
+
 
 test "mir_own rejects local stack-alloca escape across branches/phis/slots and accepts safe returns" {
     // 1. Synthetic MIR: phi merging local alloca and caller param -> mir_stack_escape

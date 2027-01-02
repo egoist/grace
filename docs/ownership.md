@@ -376,6 +376,8 @@ fn bad_uaf() {
 
 Once `e` has had its last use, the borrow ends immediately and `v.push(2)` is legal — no extra `{ ... }` scopes required.
 
+The MIR ownership verifier also checks memory-transfer operands and call arguments for pointers freed or invalidated by container mutation. Its diagnostics include `error[mir_use_after_free]` and `error[mir_borrow_invalidated]`. Keep buffers live during transfers, and reacquire element references after a mutation that may reallocate.
+
 ## 7. Three Resource Tiers: `copy`, Affine RAII (`Drop`) & `must`
 
 Grace separates **automatic memory cleanup** from **mandatory protocol completion**:
