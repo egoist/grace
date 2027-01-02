@@ -516,19 +516,24 @@ async function runInjectedScriptTests(srcdoc) {
     // Commands travel on the port and require the nonce.
     hostPort.postMessage({ cmd: "go_back", nonce: "wrong" });
     hostPort.postMessage({ cmd: "go_back", nonce: parentPosts[0].data.nonce });
-    hostPort.postMessage({ cmd: "reload", nonce: parentPosts[0].data.nonce });
     await tick();
     assert.equal(back, 1);
-    assert.equal(reloaded, 1);
 
-    // pagehide sends end to the concrete parent origin and disables the port.
-    sandbox.on_pagehide();
+    // bfcache pagehide (persisted: true) must NOT tear down the port.
+    sandbox.on_pagehide({ persisted: true });
+    assert.equal(parentPosts.length, 1);
+    sandbox.window.grace.postMessage("after-bfcache");
+    await tick();
+    assert.deepEqual(got.map(d => d.grace), ["early-1", "early-2", "after-bfcache"]);
+
+    // Non-persisted pagehide sends end to the concrete parent origin and disables the port.
+    sandbox.on_pagehide({ persisted: false });
     assert.equal(parentPosts.length, 2);
     assert.equal(parentPosts[1].data.graceBridge, "end");
     assert.equal(parentPosts[1].origin, PARENT_ORIGIN);
     sandbox.window.grace.postMessage("after-hide");
     await tick();
-    assert.equal(got.length, 2);
+    assert.equal(got.length, 3);
   } finally {
     for (const ch of openChannels) {
       ch.port1.onmessage = null;
@@ -558,8 +563,9 @@ async function runInjectedScriptTests(srcdoc) {
   // Capture old handler to simulate an already-queued callback after drop.
   const staleHandler = first.hostPort.onmessage;
 
-  // Navigation away: leftover srcdoc attribute must NOT keep the bridge alive.
+  // Navigation away (pagehide -> end): leftover srcdoc attribute must NOT keep the bridge alive.
   assert.ok(host.frame.hasAttribute("srcdoc"));
+  host.dispatch({ graceBridge: "end", nonce: first.nonce }, host.frame.contentWindow, "null");
   host.frame.dispatch("load");
   inbox.length = 0;
   const countAfterNav = host.messages.length;
@@ -632,10 +638,64 @@ async function runInjectedScriptTests(srcdoc) {
   const dropNonce = nonceOf(host.frame);
   const dropCh = new SyncChannel();
   dropCh.port1.postMessage({ grace: "should-drop", nonce: dropNonce });
+  host.dispatch({ graceBridge: "end", nonce: dropNonce }, host.frame.contentWindow, "null");
   host.frame.dispatch("load"); // navigate away before bind
   const beforeDrop = host.messages.length;
   host.dispatch({ graceBridge: "bind", nonce: dropNonce }, host.frame.contentWindow, "null", [dropCh.port2]);
   assert.equal(host.messages.length, beforeDrop);
+
+  // Two rapid inline loads: stale load events from the first document must not close the second bridge.
+  host.reset();
+  command(host, "load_html", "<p>first-rapid</p>", "");
+  command(host, "load_html", "<p>second-rapid</p>", "");
+  const rapidNonce = nonceOf(host.frame);
+  const rapid = bindChannel(host, rapidNonce);
+  host.frame.dispatch("load");
+  host.frame.dispatch("load");
+  const beforeRapid = host.messages.length;
+  rapid.framePort.postMessage({ grace: "still-open-after-loads", nonce: rapidNonce });
+  assert.deepEqual(host.messages.slice(beforeRapid).map(m => m.text), ["still-open-after-loads"]);
+
+  // Moving a keyed sibling above an inline WebView starts a fresh binding and revokes the old port.
+  host.reset();
+  const cssMove = writeCString(host.wasm.raw, 512, "body{}");
+  const bodyA = writeCString(
+    host.wasm.raw,
+    560,
+    '<div data-gr-key="a">a</div><iframe id="wv" data-gr-key="v" data-gr-view data-gr="1"></iframe>'
+  );
+  host.grace.grace_js_commit(cssMove, bodyA);
+  const movedFrame = host.document.getElementById("wv");
+  assert.ok(movedFrame, "expected keyed iframe");
+  movedFrame.contentWindow = { postMessage() {} };
+  host.frame = movedFrame;
+  const beforeMoveBind = establish(host, "<p>movable</p>");
+  const oldMoveHandler = beforeMoveBind.hostPort.onmessage;
+  const bodyB = writeCString(
+    host.wasm.raw,
+    560,
+    '<iframe id="wv" data-gr-key="v" data-gr-view data-gr="1"></iframe><div data-gr-key="a">a</div>'
+  );
+  host.grace.grace_js_commit(cssMove, bodyB);
+  const afterMoveNonce = nonceOf(movedFrame);
+  assert.notEqual(afterMoveNonce, beforeMoveBind.nonce, "moving keyed WebView must start a fresh nonce");
+  const markMove = host.messages.length;
+  beforeMoveBind.port.postMessage({ grace: "old-after-move", nonce: beforeMoveBind.nonce });
+  oldMoveHandler({ data: { grace: "old-queued-after-move", nonce: beforeMoveBind.nonce } });
+  assert.equal(host.messages.length, markMove);
+  const afterMoveBind = bindChannel(host, afterMoveNonce, movedFrame.contentWindow, "null");
+  afterMoveBind.framePort.postMessage({ grace: "fresh-after-move", nonce: afterMoveNonce });
+  assert.deepEqual(host.messages.slice(markMove).map(m => m.text), ["fresh-after-move"]);
+  // A closed (navigated-away) WebView moved during reconciliation must stay closed.
+  host.dispatch({ graceBridge: "end", nonce: afterMoveNonce }, movedFrame.contentWindow, "null");
+  const bodyC = writeCString(
+    host.wasm.raw,
+    560,
+    '<div data-gr-key="a">a</div><iframe id="wv" data-gr-key="v" data-gr-view data-gr="1"></iframe>'
+  );
+  host.grace.grace_js_commit(cssMove, bodyC);
+  const closedMoveNonce = nonceOf(movedFrame);
+  assert.equal(closedMoveNonce, afterMoveNonce, "closed WebView must not rebind on DOM move");
 
   // 3. Isolated single-fault negative tests against a fresh pending binding.
   const singleFaultCases = [
@@ -737,8 +797,9 @@ async function runInjectedScriptTests(srcdoc) {
   const readMeta = ptr => strHost.grace.grace_js_meta(ptr, 0n, 0n);
   mem.fill(0x41);
   // Null pointer -> ""
+  strHost.document.title = "sentinel";
   readMeta(0n);
-  assert.equal(strHost.root.ownerDocument?.title, undefined);
+  assert.equal(strHost.document.title, "");
   // Out-of-bounds pointers throw.
   for (const badPtr of [-1n, BigInt(page), BigInt(page + 1), 2n ** 53n]) {
     assert.throws(() => readMeta(badPtr), /out of bounds/);
@@ -827,6 +888,7 @@ async function runInjectedScriptTests(srcdoc) {
         }
       } else if (ev === "navigate") {
         if (port) retired.push({ port, nonce });
+        orderHost.dispatch({ graceBridge: "end", nonce }, orderHost.frame.contentWindow, "null");
         orderHost.frame.dispatch("load");
       } else if (ev === "load_url") {
         if (port) retired.push({ port, nonce });

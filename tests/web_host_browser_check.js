@@ -152,6 +152,28 @@ window.__runChecks = async () => {
   summary.messagesAfterLoadUrl = window.__results.messages.slice(beforeUrl).map(m => m.text);
   if (summary.messagesAfterLoadUrl.length > 0) throw new Error("accepted message after load_url");
 
+  // 6. Moving a keyed inline WebView via insertBefore (reconciliation) starts a fresh binding.
+  const mvCss = window.__writeC("");
+  const mvBody1 = window.__writeC('<div data-gr-key="a">a</div><iframe id="wv" data-gr-key="v" data-gr-view data-gr="1"></iframe>');
+  __grace.grace_js_commit(mvCss, mvBody1);
+  const movedEl = document.getElementById("wv");
+  const mvBefore = window.__results.messages.length;
+  __grace.grace_js_webview_cmd(
+    window.__writeC("wv"),
+    window.__writeC("load_html"),
+    window.__writeC('<p>mv</p><script>window.grace.postMessage("mv-live");<\\/script>'),
+    window.__writeC("")
+  );
+  await waitFor(() => window.__results.messages.slice(mvBefore).some(m => m.text === "mv-live"), "keyed wv initial bind");
+  const mvNonce1 = (movedEl.srcdoc.match(/const nonce = "([0-9a-f]+)"/) || [])[1];
+  const mvAfter = window.__results.messages.length;
+  const mvBody2 = window.__writeC('<iframe id="wv" data-gr-key="v" data-gr-view data-gr="1"></iframe><div data-gr-key="a">a</div>');
+  __grace.grace_js_commit(mvCss, mvBody2);
+  await waitFor(() => window.__results.messages.slice(mvAfter).some(m => m.text === "mv-live"), "moved keyed wv rebind");
+  const mvNonce2 = (movedEl.srcdoc.match(/const nonce = "([0-9a-f]+)"/) || [])[1];
+  if (mvNonce2 === mvNonce1) throw new Error("moved keyed WebView reused old nonce");
+  summary.movedKeyedRebindFreshNonce = true;
+
   summary.errors = window.__results.errors;
   summary.ok = window.__results.errors.length === 0;
   return summary;
@@ -217,11 +239,21 @@ async function runCDP(port, pageUrl) {
   const chromeBin = findChrome();
   const hostSource = fs.readFileSync(HOST_JS, "utf8");
   let awayLoads = 0;
+  const awayMessages = [];
   const server = http.createServer((req, res) => {
+    if (req.url.startsWith("/away-msg")) {
+      awayMessages.push(req.url);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     if (req.url === "/away") {
       awayLoads += 1;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><body><p>away</p><script>
+        window.addEventListener("message", e => {
+          fetch("/away-msg?data=" + encodeURIComponent(JSON.stringify(e.data))).catch(() => {});
+        });
         try {
           parent.postMessage({ grace: "from-away", nonce: "fake" }, "*");
           parent.postMessage({ graceBridge: "bind", nonce: "fake" }, "*");
@@ -266,9 +298,11 @@ async function runCDP(port, pageUrl) {
 
     const { summary, awayHits } = await runCDP(debugPort, origin + "/");
     summary.awayLoads = awayLoads;
+    summary.awayMessages = awayMessages;
     summary.awayEvalHits = awayHits.length;
     assert.equal(summary.ok, true, "browser errors: " + JSON.stringify(summary.errors));
     assert.ok(summary.awayLoads >= 2, "expected at least 2 loads of /away (nav + load_url), got " + summary.awayLoads);
+    assert.deepEqual(awayMessages, [], "away page received host messages: " + JSON.stringify(awayMessages));
     assert.equal(awayHits.length, 0);
     console.log("web_host_browser_check: ok " + JSON.stringify(summary));
   } finally {

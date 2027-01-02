@@ -53,7 +53,6 @@ window.__graceBootWeb = async function (options) {
   // and transfers one port to that exact parent origin. Commands and view
   // messages travel only on that port while the same document is mounted.
   const bridges = new WeakMap();
-  const navGuards = new WeakSet();
   const concreteParentOrigin = () => {
     const origin = location.origin;
     if (typeof origin !== "string" || origin === "" || origin === "null") return null;
@@ -91,6 +90,18 @@ window.__graceBootWeb = async function (options) {
     }
     for (const child of node.childNodes || []) revokeTree(child);
   }
+  function rebindMovedSubtree(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
+    const frame = node.localName === "iframe" ? node : node.shadowRoot?.querySelector("iframe");
+    if (frame) {
+      const bridge = bridges.get(frame);
+      if (bridge && bridge.state !== "closed" && frame.hasAttribute("srcdoc")) {
+        loadHTML(frame, bridge.html, bridge.base, bridge.view);
+        return;
+      }
+    }
+    for (const child of node.childNodes || []) rebindMovedSubtree(child);
+  }
   function onPortMessage(frame, expectedBridge, expectedPort, ev) {
     if (bridges.get(frame) !== expectedBridge) return;
     if (expectedBridge.state !== "bound" || expectedBridge.port !== expectedPort) return;
@@ -101,21 +112,6 @@ window.__graceBootWeb = async function (options) {
     const data = ev.data;
     if (!data || data.nonce !== expectedBridge.nonce) return;
     if (typeof data.grace === "string") message(expectedBridge.view, data.grace);
-  }
-  function ensureLoadGuard(frame) {
-    if (navGuards.has(frame)) return;
-    navGuards.add(frame);
-    frame.addEventListener("load", () => {
-      const bridge = bridges.get(frame);
-      if (!bridge || bridge.state === "closed") return;
-      if (!bridge.loaded) {
-        bridge.loaded = true;
-        return;
-      }
-      // A later load means the document was replaced or navigated away.
-      // The srcdoc attribute stays set and cannot prove document identity.
-      dropBridge(frame);
-    });
   }
   function loadHTML(frame, html, base, view) {
     const prefix = document.createElement("base");
@@ -132,10 +128,8 @@ window.__graceBootWeb = async function (options) {
       base: base || "",
       port: null,
       state: origin ? "pending" : "closed",
-      loaded: false,
     };
     bridges.set(frame, bridge);
-    ensureLoadGuard(frame);
     frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
     frame.srcdoc = (base ? prefix.outerHTML : "") + `<script>(()=>{
       "use strict";
@@ -151,9 +145,9 @@ window.__graceBootWeb = async function (options) {
         if (data.cmd === "eval_js") (0, eval)(data.code);
         if (data.cmd === "go_back") history.back();
         if (data.cmd === "go_forward") history.forward();
-        if (data.cmd === "reload") location.reload();
       };
-      addEventListener("pagehide", () => {
+      addEventListener("pagehide", e => {
+        if (e && e.persisted) return;
         const p = port;
         port = null;
         if (p) {
@@ -210,6 +204,7 @@ window.__graceBootWeb = async function (options) {
         keyed ||= new Map(Array.from(parent.children, el => [key(el), el]));
         const match = keyed.get(id);
         old = parent.insertBefore(match || next.cloneNode(false), old);
+        if (match) rebindMovedSubtree(match);
         keyed.delete(id);
       }
       if (!old || old.nodeName !== next.nodeName || (key(old) && key(old) !== id) ||
