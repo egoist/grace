@@ -1003,6 +1003,15 @@ pub fn pkg_ast_format_error(pkg_root: str, ast: PkgAst) -> str {
 
 pub fn pkg_norm_slashes(p: str) -> str {
     var s = str.replace_all(p, "\\", "/")
+    if str.len(s) >= 2 && str.byte_at(s, 1) == 58 {
+        let b0 = str.byte_at(s, 0)
+        if b0 >= 97 && b0 <= 122 {
+            var sb = StringBuilder.with_capacity(str.len(s))
+            sb.push_byte(b0 - 32)
+            sb.push_str(str.slice(s, 1, str.len(s)))
+            s = sb.finish()
+        }
+    }
     while str.len(s) > 1 && str.ends_with(s, "/") {
         s = str.slice(s, 0, str.len(s) - 1)
     }
@@ -1090,7 +1099,7 @@ pub fn pkg_ast_load_confined(pkg_root: str) -> PkgAst with fs.Read {
     let empty = pkg_ast_parse_kind("Package {}", "Package")
     if str.len(pkg_root) == 0 { return empty }
     let mpath = fs.path_join(pkg_root, "package.grace")
-    if fs.is_symlink(mpath) || fs.is_file(mpath) {
+    if fs.is_symlink(mpath) || fs.exists(mpath) {
         if !pkg_real_inside(mpath, pkg_root) {
             return pkg_ast_fail_result("dependency `package.grace` resolves outside the dependency directory")
         }
@@ -1100,6 +1109,21 @@ pub fn pkg_ast_load_confined(pkg_root: str) -> PkgAst with fs.Read {
         return pkg_ast_parse_kind(fs.read_text(mpath), "Package")
     }
     empty
+}
+
+/// Computes the BLAKE3 manifest rev tag for a path dependency directory after
+/// verifying confinement (`pkg_real_inside`) before any `fs.read_text`.
+/// Returns `""` if `<dir>/package.grace` escapes `dir` or is unreadable,
+/// `"b3:local"` when no manifest exists, or `"b3:<16-hex>"` otherwise.
+fn pkg_confined_manifest_b3_rev(dir: str) -> str with fs.Read {
+    let pm = fs.path_join(dir, "package.grace")
+    if !fs.is_symlink(pm) && !fs.exists(pm) {
+        return "b3:local"
+    }
+    if !pkg_real_inside(pm, dir) || !fs.is_file(pm) {
+        return ""
+    }
+    str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
 }
 
 /// Validates `<pkg_root>/package.grace` (printing `error[manifest_parse]` to stderr
@@ -1282,7 +1306,7 @@ pub fn pkg_find_root_bounded(start_path: str, bound_dir: str) -> str with fs.Rea
     while str.len(dir) > 0 && steps < 16 {
         if !pkg_real_eq_or_inside(dir, bound_dir) { break }
         let mpath = fs.path_join(dir, "package.grace")
-        if fs.is_file(mpath) || fs.is_symlink(mpath) {
+        if fs.is_symlink(mpath) || fs.exists(mpath) {
             return dir
         }
         let parent = fs.path_parent(dir)
@@ -2198,6 +2222,11 @@ pub fn pkg_verify_lockfile_ex(pkg_root: str, strict_unused: bool) -> i64 with fs
             io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "`")))
             return 1
         }
+        let dep_ast = pkg_ast_load_confined(dir)
+        if !dep_ast.ok {
+            io.eprintln(pkg_ast_format_error(dir, dep_ast))
+            return 1
+        }
         dirs.set(al, dir)
         checked += 1
         i += 1
@@ -2402,7 +2431,7 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
             cur_ast = pkg_ast_load_confined(dir)
             if !cur_ast.ok {
                 gaps.push(pkg_gap_msg("Grant.via `", via, "` ", who,
-                    " has a malformed package.grace; fix the dependency manifest"))
+                    str.concat(" has a malformed package.grace (", str.concat(cur_ast.err, "); fix the dependency manifest"))))
                 break
             }
             cur_root = dir
@@ -2885,7 +2914,11 @@ fn pkg_ast_grant_graph_gaps_with_rows(
         let chain = node_chains.get(qi)
         let dir = node_dirs.get(qi)
         let cur_ast = if qi == 0 { ast } else { pkg_ast_load_confined(dir) }
-        if qi > 0 && !cur_ast.ok { continue }
+        if qi > 0 && !cur_ast.ok {
+            gaps.push(pkg_graph_msg("dependency `", chain,
+                str.concat("` has an invalid or unconfined package.grace: ", cur_ast.err)))
+            continue
+        }
 
         var dal = StrVec.with_capacity(8)
         var dkinds = StrVec.with_capacity(8)
@@ -2931,6 +2964,10 @@ fn pkg_ast_grant_graph_gaps_with_rows(
                         node_cdirs.push(child_cdir)
                         node_parents.push(qi)
                         queue.push(node_chains.len() - 1)
+                    } else {
+                        visited.set(child_chain, "1")
+                        gaps.push(pkg_graph_msg("dependency `", child_chain,
+                            str.concat("` has an invalid or unconfined package.grace: ", c_ast.err)))
                     }
                 }
             }
@@ -2952,6 +2989,12 @@ fn pkg_ast_grant_graph_gaps_with_rows(
         let chain = node_chains.get(ni)
         let dir = node_dirs.get(ni)
         let cur_ast = if ni == 0 { ast } else { pkg_ast_load_confined(dir) }
+        if ni > 0 && !cur_ast.ok {
+            gaps.push(pkg_graph_msg("dependency `", chain,
+                str.concat("` has an invalid or unconfined package.grace: ", cur_ast.err)))
+            ni += 1
+            continue
+        }
         var dal = StrVec.with_capacity(8)
         var dkinds = StrVec.with_capacity(8)
         var dspecs = StrVec.with_capacity(8)
@@ -3185,7 +3228,7 @@ fn pkg_perhop_lock_rows(
                 let prev_dir = emitted_dirs.get(chain)
                 cur_ast = pkg_ast_load_confined(prev_dir)
                 if !cur_ast.ok {
-                    io.eprintln(str.concat("error: malformed package.grace for hop `", str.concat(chain, "`")))
+                    io.eprintln(pkg_ast_format_error(prev_dir, cur_ast))
                     return false
                 }
                 cur_root = prev_dir
@@ -3221,10 +3264,6 @@ fn pkg_perhop_lock_rows(
             var dir = ""
             if str.eq(kind, "path") {
                 dir = pkg_lock_dir(cur_root, chain, kind, spec, "")
-                let pm = fs.path_join(dir, "package.grace")
-                rev = if fs.is_file(pm) {
-                    str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
-                } else { "b3:local" }
             } else {
                 if pkg_is_hex40(ref) {
                     rev = ref
@@ -3252,15 +3291,24 @@ fn pkg_perhop_lock_rows(
                     str.concat("` is not installed at `", str.concat(dir, "`")))))
                 return false
             }
+            cur_ast = pkg_ast_load_confined(dir)
+            if !cur_ast.ok {
+                io.eprintln(pkg_ast_format_error(dir, cur_ast))
+                return false
+            }
+            if str.eq(kind, "path") {
+                rev = pkg_confined_manifest_b3_rev(dir)
+                if str.len(rev) == 0 {
+                    io.eprintln(str.concat("error[manifest_parse]: ", str.concat(
+                        fs.path_join(dir, "package.grace"),
+                        ":1: dependency `package.grace` resolves outside the dependency directory")))
+                    return false
+                }
+            }
             emitted_dirs.set(chain, dir)
             // Root-hop rows are already emitted by `cmd_pkg_lock` / `cmd_pkg_install`.
             if si > 0 {
                 out.push(pkg_lock_format_row(chain, kind, spec, ref, rev, pkg_dir_digest(dir)))
-            }
-            cur_ast = pkg_ast_load_confined(dir)
-            if !cur_ast.ok {
-                io.eprintln(str.concat("error: malformed package.grace for hop `", str.concat(chain, "`")))
-                return false
             }
             cur_root = dir
             si += 1
@@ -3526,6 +3574,11 @@ pub fn cmd_pkg_install(cwd: str) -> i64 with fs.Read + fs.Write {
                 io.eprintln(str.concat("error: path dependency `", str.concat(al, str.concat("` not found at `", str.concat(pdir, "`")))))
                 return 1
             }
+            let dep_ast = pkg_ast_load_confined(pdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(pdir, dep_ast))
+                return 1
+            }
             revs.push("")
             integrities.push(pkg_dir_digest(pdir))
             count += 1
@@ -3534,8 +3587,14 @@ pub fn cmd_pkg_install(cwd: str) -> i64 with fs.Read + fs.Write {
             let pinned = locked.get(al)
             let sha = pkg_fetch_git(al, sp, rf, pinned)
             if str.len(sha) == 0 { return 1 }
+            let gdir = pkg_git_cache_dir_ro(al, sp, sha)
+            let dep_ast = pkg_ast_load_confined(gdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(gdir, dep_ast))
+                return 1
+            }
             revs.push(sha)
-            integrities.push(pkg_dir_digest(pkg_git_cache_dir_ro(al, sp, sha)))
+            integrities.push(pkg_dir_digest(gdir))
             count += 1
             println(str.concat("  git   ", str.concat(al, str.concat(" @ ", str.slice(sha, 0, 10)))))
         } else {
@@ -3732,8 +3791,18 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
                 io.eprintln(str.concat("error: path dependency `", str.concat(al, str.concat("` not found at `", str.concat(pdir, "`")))))
                 return 1
             }
-            let pm = fs.path_join(pdir, "package.grace")
-            rev = if fs.is_file(pm) { str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16)) } else { "b3:local" }
+            let dep_ast = pkg_ast_load_confined(pdir)
+            if !dep_ast.ok {
+                io.eprintln(pkg_ast_format_error(pdir, dep_ast))
+                return 1
+            }
+            rev = pkg_confined_manifest_b3_rev(pdir)
+            if str.len(rev) == 0 {
+                io.eprintln(str.concat("error[manifest_parse]: ", str.concat(
+                    fs.path_join(pdir, "package.grace"),
+                    ":1: dependency `package.grace` resolves outside the dependency directory")))
+                return 1
+            }
             digest = pkg_dir_digest(pdir)
         } else if str.eq(k, "git") {
             if pkg_is_hex40(rf) {
@@ -3746,6 +3815,11 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
             }
             let gdir = if str.len(rev) > 0 { pkg_git_cache_dir_ro(al, sp, rev) } else { pkg_git_cache_dir_ro(al, sp, rf) }
             if fs.is_dir(gdir) {
+                let dep_ast = pkg_ast_load_confined(gdir)
+                if !dep_ast.ok {
+                    io.eprintln(pkg_ast_format_error(gdir, dep_ast))
+                    return 1
+                }
                 digest = pkg_dir_digest(gdir)
             }
         } else if str.eq(k, "std") {

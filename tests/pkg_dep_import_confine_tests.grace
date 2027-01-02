@@ -6,7 +6,13 @@
 use std.fs
 use std.str
 use std.sys
-use compiler.pkg.{pkg_real_inside, pkg_real_eq_or_inside}
+use compiler.pkg.{
+    pkg_real_inside,
+    pkg_real_eq_or_inside,
+    pkg_norm_slashes,
+    pkg_ast_grant_graph_gaps,
+    pkg_ast_load,
+}
 
 fn grace_bin() -> str with fs.Read {
     fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
@@ -18,7 +24,7 @@ struct CmdRes {
     stderr: str,
 }
 
-fn run_grace(gbin: str, cwd: str, cache: str, subcmd: str, entry: str) -> CmdRes with fs.Read + fs.Write {
+fn run_grace_args(gbin: str, cwd: str, cache: str, args: StrVec) -> CmdRes with fs.Read + fs.Write {
     let old_cwd = sys.cwd()
     let had_cache = sys.has_env("GRACE_CACHE_DIR")
     let old_cache = sys.env("GRACE_CACHE_DIR")
@@ -26,8 +32,11 @@ fn run_grace(gbin: str, cwd: str, cache: str, subcmd: str, entry: str) -> CmdRes
     let _ = sys.set_env("GRACE_CACHE_DIR", cache)
     var argv = StrVec.new()
     argv.push(gbin)
-    argv.push(subcmd)
-    argv.push(entry)
+    var i: i64 = 0
+    while i < args.len() {
+        argv.push(args.get(i))
+        i += 1
+    }
     let rc = sys.exec_capture(argv)
     let out = sys.last_stdout()
     let err = sys.last_stderr()
@@ -35,6 +44,13 @@ fn run_grace(gbin: str, cwd: str, cache: str, subcmd: str, entry: str) -> CmdRes
     if had_cache { let _ = sys.set_env("GRACE_CACHE_DIR", old_cache) }
     else { let _ = sys.unset_env("GRACE_CACHE_DIR") }
     CmdRes { exit_code: rc, stdout: out, stderr: err }
+}
+
+fn run_grace(gbin: str, cwd: str, cache: str, subcmd: str, entry: str) -> CmdRes with fs.Read + fs.Write {
+    var args = StrVec.new()
+    args.push(subcmd)
+    args.push(entry)
+    run_grace_args(gbin, cwd, cache, args)
 }
 
 fn run_check(gbin: str, cwd: str, cache: str, entry: str) -> CmdRes with fs.Read + fs.Write {
@@ -514,11 +530,26 @@ test "include_str and include_bytes inside dependencies stay confined to dep_dir
 }
 
 test "legitimate symlinked dep_dir root, sibling prefix, transitive deps, and root slash edge case" {
-    // 1. `pkg_real_inside` / `pkg_real_eq_or_inside` handle POSIX `/` root cleanly.
-    if fs.is_dir("/") && fs.is_dir(sys.temp_dir()) {
+    // 1. `pkg_norm_slashes` normalizes slashes and Windows drive-letter casing, and
+    //    `pkg_real_inside` / `pkg_real_eq_or_inside` handle POSIX `/` and Windows drive roots cleanly.
+    assert str.eq(pkg_norm_slashes("c:\\foo\\bar\\"), "C:/foo/bar")
+    assert str.eq(pkg_norm_slashes("c:/"), "C:")
+    assert str.eq(pkg_norm_slashes("C:\\foo\\"), "C:/foo")
+    assert str.eq(pkg_norm_slashes("z:rel\\path"), "Z:rel/path")
+    assert str.eq(pkg_norm_slashes("/"), "/")
+    if str.eq(fs.realpath("/"), "/") && fs.is_dir(sys.temp_dir()) {
         assert pkg_real_inside(sys.temp_dir(), "/")
         assert !pkg_real_inside("/", "/")
         assert pkg_real_eq_or_inside("/", "/")
+    }
+    let tmp_real = fs.realpath(sys.temp_dir())
+    if str.len(tmp_real) >= 3 && str.byte_at(tmp_real, 1) == 58 {
+        let drive_root = str.slice(tmp_real, 0, 3)
+        if str.len(tmp_real) > 3 {
+            assert pkg_real_inside(sys.temp_dir(), drive_root)
+        }
+        assert !pkg_real_inside(drive_root, drive_root)
+        assert pkg_real_eq_or_inside(drive_root, drive_root)
     }
 
     let root = fs.path_join(sys.temp_dir(), "grace_dep_legit_" + str.from_i64(sys.pid()))
@@ -611,4 +642,130 @@ test "legitimate symlinked dep_dir root, sibling prefix, transitive deps, and ro
     let r_tr_bad = run_check(gbin, app_t, cache, "src/main.grace")
     assert r_tr_bad.exit_code != 0 && str.contains(r_tr_bad.stderr, "cannot find module `secret_a`"),
         "depB stole depA's secret_a module: " + r_tr_bad.stderr
+}
+
+test "outward-symlinked dependency package.grace fails closed in pkg lock, pkg verify, and audit --strict-prod" {
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_pkg_lock_confine_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+    let outside = fs.path_join(root, "outside")
+    let app = fs.path_join(root, "app")
+    let foo = fs.path_join(app, "vendor/foo")
+    let _ = fs.mkdir_all(outside)
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(foo)
+    let _ = fs.mkdir_all(cache)
+
+    let evil_pkg = fs.path_join(outside, "evil_pkg.grace")
+    let _ = fs.write_text(evil_pkg,
+        "Package {\n    name: \"evil\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+
+    // Direct dep `foo` is declared in `package.grace`, NOT imported by `src/main.grace`, and
+    // initially manifest-less so we verify manifest-less deps stay supported.
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foo\": Dep { path: \"vendor/foo\", caps: [], ffi: .Deny } }\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "fn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(foo, "lib.grace"), "pub fn ok() -> i64 { 1 }\n")
+
+    var lock_args = StrVec.new()
+    lock_args.push("pkg")
+    lock_args.push("lock")
+    var verify_args = StrVec.new()
+    verify_args.push("pkg")
+    verify_args.push("verify")
+    var verify_gg_args = StrVec.new()
+    verify_gg_args.push("pkg")
+    verify_gg_args.push("verify")
+    verify_gg_args.push("--grant-graph")
+    var audit_args = StrVec.new()
+    audit_args.push("audit")
+    audit_args.push("src/main.grace")
+    audit_args.push("--strict-prod")
+
+    // 1. Legitimate manifest-less dependency succeeds across lock, verify --grant-graph, and audit --strict-prod.
+    let r_ok_lock = run_grace_args(gbin, app, cache, lock_args)
+    assert r_ok_lock.exit_code == 0, "manifest-less pkg lock failed: " + r_ok_lock.stderr + r_ok_lock.stdout
+    let r_ok_verify = run_grace_args(gbin, app, cache, verify_gg_args)
+    assert r_ok_verify.exit_code == 0, "manifest-less pkg verify --grant-graph failed: " + r_ok_verify.stderr + r_ok_verify.stdout
+    let r_ok_audit = run_grace_args(gbin, app, cache, audit_args)
+    assert r_ok_audit.exit_code == 0, "manifest-less audit --strict-prod failed: " + r_ok_audit.stderr + r_ok_audit.stdout
+    assert pkg_ast_grant_graph_gaps(pkg_ast_load(app), app).len() == 0
+
+    // 2. Drop an outward symlink at `vendor/foo/package.grace` while keeping the previously locked
+    //    `grace.lock` intact (`walk_dir` skips symlinks, so sha256 digest alone would still match).
+    let foo_pkg = fs.path_join(foo, "package.grace")
+    if make_symlink(evil_pkg, foo_pkg) {
+        let lock_path = fs.path_join(app, "grace.lock")
+        let old_lock = fs.read_text(lock_path)
+
+        let r_bad_lock = run_grace_args(gbin, app, cache, lock_args)
+        assert r_bad_lock.exit_code != 0 &&
+            str.contains(r_bad_lock.stderr, "manifest_parse") &&
+            str.contains(r_bad_lock.stderr, "resolves outside"),
+            "outward-symlinked vendor/foo/package.grace allowed in pkg lock: " + r_bad_lock.stderr + r_bad_lock.stdout
+        assert str.eq(fs.read_text(lock_path), old_lock),
+            "grace.lock was modified on failed pkg lock"
+
+        let r_bad_verify_gg = run_grace_args(gbin, app, cache, verify_gg_args)
+        assert r_bad_verify_gg.exit_code != 0 && str.contains(r_bad_verify_gg.stderr, "resolves outside"),
+            "outward-symlinked vendor/foo/package.grace allowed in pkg verify --grant-graph: " + r_bad_verify_gg.stderr + r_bad_verify_gg.stdout
+
+        let r_bad_verify = run_grace_args(gbin, app, cache, verify_args)
+        assert r_bad_verify.exit_code != 0 && str.contains(r_bad_verify.stderr, "resolves outside"),
+            "outward-symlinked vendor/foo/package.grace allowed in pkg verify: " + r_bad_verify.stderr + r_bad_verify.stdout
+
+        // Even when `foo` is NOT imported by `src/main.grace`, `audit --strict-prod` must fail closed.
+        let r_bad_audit = run_grace_args(gbin, app, cache, audit_args)
+        assert r_bad_audit.exit_code != 0 &&
+            str.contains(r_bad_audit.stderr, "grant_graph_mismatch") &&
+            str.contains(r_bad_audit.stderr, "resolves outside"),
+            "outward-symlinked vendor/foo/package.grace allowed in audit --strict-prod: " + r_bad_audit.stderr + r_bad_audit.stdout
+
+        let direct_gaps = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+        assert direct_gaps.len() >= 1 && str.contains(direct_gaps.get(0), "resolves outside"),
+            "pkg_ast_grant_graph_gaps silently skipped outward-symlinked dep manifest"
+
+        // 3. Transitive hop (`app -> depA -> depB`) with outward-symlinked `depB/package.grace`
+        //    must fail closed in `pkg_perhop_lock_rows` (`pkg lock`), `pkg verify --grant-graph`,
+        //    and `audit --strict-prod`.
+        let app2 = fs.path_join(root, "app_hop")
+        let dep_a = fs.path_join(app2, "vendor/depA")
+        let dep_b = fs.path_join(app2, "vendor/depB")
+        let _ = fs.mkdir_all(fs.path_join(app2, "src"))
+        let _ = fs.mkdir_all(dep_a)
+        let _ = fs.mkdir_all(dep_b)
+        let _ = fs.write_text(fs.path_join(app2, "package.grace"),
+            "Package {\n    name: \"app2\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+            "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+            "    deps: { \"depA\": Dep { path: \"vendor/depA\", caps: [], ffi: .Deny } }\n" +
+            "    grants: [Grant { via: [\"depA\", \"depB\"], caps: [], ffi: .Deny }]\n}\n")
+        let _ = fs.write_text(fs.path_join(app2, "src/main.grace"), "use depA\nfn main() -> i64 { depA.val() }\n")
+        let _ = fs.write_text(fs.path_join(dep_a, "package.grace"),
+            "Package {\n    name: \"depA\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n" +
+            "    deps: { \"depB\": Dep { path: \"../depB\", caps: [], ffi: .Deny } }\n}\n")
+        let _ = fs.write_text(fs.path_join(dep_a, "lib.grace"), "use depB\npub fn val() -> i64 { depB.val() }\n")
+        let _ = fs.write_text(fs.path_join(dep_b, "lib.grace"), "pub fn val() -> i64 { 7 }\n")
+
+        // Lock cleanly while `depB` is manifest-less, then drop an outward symlink at `depB/package.grace`.
+        let r_hop_ok = run_grace_args(gbin, app2, cache, lock_args)
+        assert r_hop_ok.exit_code == 0, "hop manifest-less lock failed: " + r_hop_ok.stderr + r_hop_ok.stdout
+        assert make_symlink(evil_pkg, fs.path_join(dep_b, "package.grace"))
+
+        let r_hop_lock = run_grace_args(gbin, app2, cache, lock_args)
+        assert r_hop_lock.exit_code != 0 &&
+            str.contains(r_hop_lock.stderr, "manifest_parse") &&
+            str.contains(r_hop_lock.stderr, "resolves outside"),
+            "outward-symlinked transitive depB/package.grace allowed in pkg lock: " + r_hop_lock.stderr + r_hop_lock.stdout
+
+        let r_hop_verify = run_grace_args(gbin, app2, cache, verify_gg_args)
+        assert r_hop_verify.exit_code != 0 && str.contains(r_hop_verify.stderr, "resolves outside"),
+            "outward-symlinked transitive depB/package.grace allowed in pkg verify --grant-graph: " + r_hop_verify.stderr + r_hop_verify.stdout
+
+        let r_hop_audit = run_grace_args(gbin, app2, cache, audit_args)
+        assert r_hop_audit.exit_code != 0 && str.contains(r_hop_audit.stderr, "resolves outside"),
+            "outward-symlinked transitive depB/package.grace allowed in audit --strict-prod: " + r_hop_audit.stderr + r_hop_audit.stdout
+    }
 }
