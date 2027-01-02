@@ -935,7 +935,7 @@ fn own_is_mem_deref_op(op: i64) -> bool {
 
 // Checks whether `free_iid` inside `bb` is followed in the same basic block
 // by a nulling `store [slot_ai + 0], 0` before any conflicting load/deref.
-pub fn own_bb_nulls_slot_after(
+fn own_bb_nulls_slot_after(
     m: MirMod,
     free_iid: i64,
     slot_ai: i64,
@@ -1075,13 +1075,23 @@ fn own_check_uaf_double_free(
     if n_fv == 0 && n_fs == 0 { return 0 }
 
     // Fast path when all frees are nulled-slot or temporary vregs (`n_fs == 0`):
-    // if no freed vreg is ever freed twice, used in another BB, or used after its
-    // free call in the same BB, no UAF or double-free can exist on any CFG path.
+    // Fall back on cycles when a freed value may persist across iterations, as
+    // well as for repeated frees or uses outside its free block or after a free.
     if n_fs == 0 && !force_cfg {
         var fv_bb = Vec[i64].with_capacity(n_fv)
         var fv_seen_free = Vec[i64].zeroed(n_fv)
         i = 0
         while i < n_fv { fv_bb.push(-1); i += 1 }
+        var has_backedge = false
+        r = 0
+        while r < n_rpo {
+            var k: i64 = 0
+            while k < cfg.pred_len[r] {
+                if cfg.preds[cfg.pred_start[r] + k] >= r { has_backedge = true }
+                k += 1
+            }
+            r += 1
+        }
         var need_cfg = false
         r = 0
         while r < n_rpo && !need_cfg {
@@ -1096,6 +1106,10 @@ fn own_check_uaf_double_free(
                             let l0 = v2l[arg0_v]
                             if lv_is_zero[l0] == 0 {
                                 let fv = lv_to_fv[lv_root[l0]]
+                                let def = if arg0_v < m.vreg_def.len() { m.vreg_def[arg0_v] } else { -1 }
+                                if has_backedge && (lv_root[l0] != l0 || def < 0 || m.in_bb[def] != bb) {
+                                    need_cfg = true; break
+                                }
                                 if fv >= 0 {
                                     if fv_bb[fv] >= 0 { need_cfg = true; break }
                                     fv_bb[fv] = bb
@@ -2184,6 +2198,18 @@ fn own_check_container_borrows(
                         let d = if va < m.vreg_def.len() { m.vreg_def[va] } else { -1 }
                         if d < 0 || m.in_bb[d] != bb || saw_realloc { need_cfg = true; break }
                     }
+                } else if op == MOP_COPY || op == MOP_LEA || op == MOP_ADD || op == MOP_SUB || op == MOP_SELECT {
+                    var k: i64 = if op == MOP_SELECT { 1 } else { 0 }
+                    let count = if op == MOP_COPY { 1 } else if op == MOP_SELECT { 3 } else { 2 }
+                    while k < count {
+                        let av = if k == 0 { m.in_a[iid] } else if k == 1 { m.in_b[iid] } else { m.in_c[iid] }
+                        if av >= 0 && lv_bmask[v2l[av]] != 0 {
+                            let d = if av < m.vreg_def.len() { m.vreg_def[av] } else { -1 }
+                            if d < 0 || m.in_bb[d] != bb || saw_realloc { need_cfg = true; break }
+                        }
+                        k += 1
+                    }
+                    if need_cfg { break }
                 } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
                     var k: i64 = 0
                     while k < 2 {
@@ -3012,7 +3038,27 @@ fn own_check_arena_escape(
                         emit_diags
                     )
                 }
-            } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT {
+            } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
+                var k: i64 = 0
+                while k < 2 {
+                    if k == 1 && op == MOP_MEMSET { break }
+                    let av = if k == 0 { m.in_a[iid] } else { m.in_b[iid] }
+                    if av >= 0 {
+                        let aav = lv_to_av[v2l[av]]
+                        if aav >= 0 && bs_get(cur, 0, aav) != 0 {
+                            errs += 1
+                            own_emit_diag(
+                                "mir_arena_escape",
+                                str.concat("memory transfer using arena pointer after scope exited in function `", str.concat(fname, "`")),
+                                "keep arena-allocated pointers within their `with Arena.new()` block",
+                                mut out_msgs,
+                                emit_diags
+                            )
+                        }
+                    }
+                    k += 1
+                }
+            } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                 let st = m.in_aux_start[iid]
                 let ln = m.in_aux_len[iid]
                 var ak: i64 = 0
