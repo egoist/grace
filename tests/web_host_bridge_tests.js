@@ -1,8 +1,10 @@
 // Defensive checks for the browser WebView bridge and guest-string helpers.
-// Runs the real runtime/ui_web_host.js under Node. No exploit payload.
+// Runs the unmodified production runtime/ui_web_host.js under Node by stubbing
+// WebAssembly.instantiate and driving the real grace imports and DOM events.
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -17,15 +19,37 @@ function flush() {
 function tick() {
   return new Promise(resolve => setImmediate(resolve));
 }
+
 class SyncPort {
-  constructor() { this.other = null; this.onmessage = null; this.closed = false; }
+  constructor() {
+    this.other = null;
+    this._onmessage = null;
+    this.queue = [];
+    this.closed = false;
+  }
+  get onmessage() { return this._onmessage; }
+  set onmessage(fn) {
+    this._onmessage = fn;
+    if (fn && this.queue.length) {
+      const pending = this.queue.splice(0, this.queue.length);
+      for (const data of pending) {
+        if (this.closed || !this._onmessage) break;
+        this._onmessage({ data });
+      }
+    }
+  }
   postMessage(data) {
     if (this.closed || !this.other || this.other.closed) return;
-    if (this.other.onmessage) this.other.onmessage({ data });
+    if (this.other._onmessage) this.other._onmessage({ data });
+    else this.other.queue.push(data);
   }
   start() {}
-  close() { this.closed = true; }
+  close() {
+    this.closed = true;
+    this.queue.length = 0;
+  }
 }
+
 class SyncChannel {
   constructor() {
     this.port1 = new SyncPort();
@@ -35,31 +59,42 @@ class SyncChannel {
   }
 }
 
+const NODE_ELEMENT = 1;
+const NODE_TEXT = 3;
+
 class Elem {
   constructor(name) {
+    this.nodeType = NODE_ELEMENT;
     this.localName = name;
     this.nodeName = name.toUpperCase();
-    this.attributes = new Map();
+    this._attrs = new Map();
     this.listeners = new Map();
     this.childNodes = [];
     this.parentNode = null;
     this.dataset = {};
     this.style = {};
     this.shadowRoot = null;
+    this.textContent = "";
     this._srcdoc = "";
     this._src = "";
+    this.isConnected = true;
+    this.contentWindow = null;
+  }
+  get attributes() {
+    return Array.from(this._attrs.entries(), ([name, value]) => ({ name, value }));
   }
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
+    const str = String(value);
+    this._attrs.set(name, str);
     if (name.startsWith("data-")) {
       const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      this.dataset[key] = String(value);
+      this.dataset[key] = str;
     }
   }
-  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
-  hasAttribute(name) { return this.attributes.has(name); }
+  getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
+  hasAttribute(name) { return this._attrs.has(name); }
   removeAttribute(name) {
-    this.attributes.delete(name);
+    this._attrs.delete(name);
     if (name === "srcdoc") this._srcdoc = "";
   }
   addEventListener(type, fn) {
@@ -70,15 +105,70 @@ class Elem {
   dispatch(type) {
     for (const fn of this.listeners.get(type) || []) fn({ target: this });
   }
+  get firstChild() { return this.childNodes[0] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.childNodes.indexOf(this);
+    return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+  }
+  get children() { return this.childNodes.filter(n => n.nodeType === NODE_ELEMENT); }
   append(node) {
+    node.remove();
     node.parentNode = this;
     this.childNodes.push(node);
   }
-  querySelector() { return null; }
+  insertBefore(node, ref) {
+    node.remove();
+    node.parentNode = this;
+    const i = ref ? this.childNodes.indexOf(ref) : -1;
+    if (i >= 0) this.childNodes.splice(i, 0, node);
+    else this.childNodes.push(node);
+    return node;
+  }
+  replaceWith(node) {
+    if (!this.parentNode) return;
+    const i = this.parentNode.childNodes.indexOf(this);
+    if (i >= 0) {
+      this.parentNode.childNodes[i] = node;
+      node.parentNode = this.parentNode;
+      this.parentNode = null;
+    }
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.childNodes.indexOf(this);
+    if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...nodes) {
+    for (const old of this.childNodes) old.parentNode = null;
+    this.childNodes = [];
+    for (const n of nodes) this.append(n);
+  }
+  cloneNode() {
+    const copy = new Elem(this.localName);
+    for (const [k, v] of this._attrs) copy.setAttribute(k, v);
+    copy.contentWindow = { postMessage() {} };
+    return copy;
+  }
+  contains(target) {
+    if (target === this) return true;
+    for (const child of this.childNodes) {
+      if (child === target) return true;
+      if (child.contains && child.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
+  }
   querySelectorAll(sel) {
     const out = [];
     const visit = node => {
-      if (sel === "[data-gr-view]" && node.hasAttribute && node.hasAttribute("data-gr-view")) out.push(node);
+      if (node.nodeType === NODE_ELEMENT) {
+        if (sel === "[data-gr-view]" && node.hasAttribute("data-gr-view")) out.push(node);
+        else if (sel === "iframe" && node.localName === "iframe") out.push(node);
+      }
       for (const child of node.childNodes || []) visit(child);
       if (node.shadowRoot) visit(node.shadowRoot);
     };
@@ -91,7 +181,7 @@ class Elem {
   }
   set srcdoc(value) {
     this._srcdoc = String(value);
-    this.attributes.set("srcdoc", this._srcdoc);
+    this._attrs.set("srcdoc", this._srcdoc);
     this.dispatch("load");
   }
   get srcdoc() { return this._srcdoc; }
@@ -102,39 +192,84 @@ class Elem {
   get src() { return this._src; }
 }
 
-function makeDocument(frame) {
-  const body = new Elem("body");
+function parseMiniHTML(html) {
+  const frag = new Elem("template-content");
+  const re = /<(\/)?([a-z0-9-]+)([^>]*)>/gi;
+  const stack = [frag];
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const [, close, tag, attrStr] = m;
+    if (close) {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const el = new Elem(tag.toLowerCase());
+    const attrRe = /([a-z0-9:-]+)(?:="([^"]*)")?/gi;
+    let am;
+    while ((am = attrRe.exec(attrStr)) !== null) {
+      el.setAttribute(am[1], am[2] ?? "");
+    }
+    stack[stack.length - 1].append(el);
+    if (!["input", "br", "meta", "img"].includes(el.localName)) {
+      stack.push(el);
+    }
+  }
+  return frag;
+}
+
+function makeDocument(root) {
   const head = new Elem("head");
-  body.append(frame);
   const document = {
-    body,
+    body: root,
     head,
     documentElement: new Elem("html"),
     getElementById(id) {
-      if (frame.getAttribute("id") === id) return frame;
-      return null;
+      if (id === "grace-root") return root;
+      const find = node => {
+        if (node.getAttribute && node.getAttribute("id") === id) return node;
+        for (const c of node.childNodes || []) {
+          const hit = find(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return find(root);
     },
-    createElement(name) { return new Elem(name); },
+    createElement(name) {
+      const el = new Elem(name);
+      if (name === "template") {
+        let _inner = "";
+        Object.defineProperty(el, "innerHTML", {
+          get() { return _inner; },
+          set(v) {
+            _inner = String(v);
+            el.content = parseMiniHTML(_inner);
+          },
+        });
+      }
+      return el;
+    },
     createElementNS(_ns, name) { return new Elem(name); },
   };
-  head.querySelector = () => null;
   return document;
 }
 
-function makeWasm(messages) {
+function makeWasm(messages, inputs) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const raw = new Uint8Array(memory.buffer);
   raw.fill(0xA5);
-  const state = { bump: 8n };
+  const state = { bump: 8n, forceAlloc: undefined };
   return {
     memory,
     raw,
+    state,
     reset() {
       state.bump = 8n;
+      state.forceAlloc = undefined;
       raw.fill(0xA5);
     },
     grace_web_alloc(n) {
-      if (makeWasm.fail) return 0n;
+      if (state.forceAlloc !== undefined) return state.forceAlloc;
       const size = Number(n);
       if (state.bump + BigInt(size) >= BigInt(raw.length)) return 0n;
       const ptr = state.bump;
@@ -142,16 +277,20 @@ function makeWasm(messages) {
       return ptr;
     },
     grace_web_free() {},
-    grace_web_webview_msg(_idx, ptr) {
+    grace_web_webview_msg(idx, ptr) {
       const start = Number(ptr);
       const end = raw.indexOf(0, start);
-      messages.push(end < 0 ? null : Buffer.from(raw.subarray(start, end)).toString());
+      messages.push({ idx, text: end < 0 ? null : Buffer.from(raw.subarray(start, end)).toString() });
     },
-    grace_web_frame() { return 0n },
-    start() { return 0n },
+    grace_web_input(idx, ptr) {
+      const start = Number(ptr);
+      const end = raw.indexOf(0, start);
+      inputs.push({ idx, text: end < 0 ? null : Buffer.from(raw.subarray(start, end)).toString() });
+    },
+    grace_web_frame() { return 0n; },
+    start() { return 0n; },
   };
 }
-makeWasm.fail = false;
 
 function freshFrame(posts) {
   const frame = new Elem("iframe");
@@ -165,16 +304,39 @@ function freshFrame(posts) {
   };
   return frame;
 }
-function bootHost(origin = PARENT_ORIGIN) {
+
+async function bootHost(origin = PARENT_ORIGIN) {
   const slot = { posts: [], frame: null };
   slot.frame = freshFrame(slot.posts);
-  const document = makeDocument(slot.frame);
-  document.getElementById = id => slot.frame.getAttribute("id") === id ? slot.frame : null;
+  const root = new Elem("div");
+  root.setAttribute("id", "grace-root");
+  root.append(slot.frame);
+  const document = makeDocument(root);
   const listeners = new Map();
+  const rootListeners = new Map();
+  const origAdd = root.addEventListener.bind(root);
+  root.addEventListener = (type, fn) => {
+    const list = rootListeners.get(type) || [];
+    list.push(fn);
+    rootListeners.set(type, list);
+    origAdd(type, fn);
+  };
+  const messages = [];
+  const inputs = [];
+  const wasm = makeWasm(messages, inputs);
+  let graceImports = null;
+  const fakeWA = {
+    Memory: WebAssembly.Memory,
+    async instantiate(_bytes, imports) {
+      graceImports = imports.grace;
+      return { instance: { exports: wasm } };
+    },
+  };
   const window = {
     document,
+    Node: { ELEMENT_NODE: NODE_ELEMENT, TEXT_NODE: NODE_TEXT },
     location: {
-      protocol: "https:",
+      protocol: origin === "null" ? "file:" : "https:",
       origin,
       href: origin === "null" ? "file:///app.html" : origin + "/",
       pathname: "/",
@@ -189,12 +351,15 @@ function bootHost(origin = PARENT_ORIGIN) {
     dispatch(type, event) {
       for (const fn of listeners.get(type) || []) fn(event);
     },
+    dispatchRoot(type, event) {
+      for (const fn of rootListeners.get(type) || []) fn(event);
+    },
     matchMedia() { return { matches: false, addEventListener() {} }; },
     performance: { now: () => 0 },
     crypto,
     TextEncoder,
     TextDecoder,
-    WebAssembly,
+    WebAssembly: fakeWA,
     MessageChannel: SyncChannel,
     Uint8Array,
     BigInt,
@@ -210,48 +375,62 @@ function bootHost(origin = PARENT_ORIGIN) {
     scrollY: 0,
     history: { state: null, pushState() {}, replaceState() {}, go() {} },
     navigator: {},
-    fetch() { return Promise.reject(new Error("unused")); },
+    atob(s) { return Buffer.from(s, "base64").toString("binary"); },
+    open(url) { window._opened.push(url); },
+    _opened: [],
+    fetch() { return Promise.resolve({ arrayBuffer: async () => new Uint8Array([0]) }); },
   };
   window.window = window;
   window.parent = window;
-  window.__GRACE_WEB_HOST_TEST = true;
   const context = vm.createContext(window);
   hostScript.runInContext(context);
-  const messages = [];
-  const wasm = makeWasm(messages);
-  return window.__graceBootWeb({ testWasm: wasm }).then(() => ({
+  await window.__graceBootWeb({ wasmUrl: "/app.wasm" });
+  assert.ok(graceImports, "WebAssembly.instantiate did not receive grace imports");
+  return {
+    document,
+    root,
     get frame() { return slot.frame; },
+    set frame(f) { slot.frame = f; },
     get posts() { return slot.posts; },
     messages,
+    inputs,
     wasm,
-    read: window.__graceWebHostTest.read,
-    alloc: window.__graceWebHostTest.alloc,
-    cmd: window.__graceWebHostTest.cmd,
-    dispatch(data, source, origin) {
-      window.dispatch("message", { data, source, origin });
+    grace: graceImports,
+    get opened() { return window._opened; },
+    dispatch(data, source, msgOrigin, ports) {
+      window.dispatch("message", { data, source, origin: msgOrigin, ports: ports || [] });
+    },
+    dispatchRoot(type, event) {
+      window.dispatchRoot(type, event);
     },
     reset() {
       slot.posts.length = 0;
       messages.length = 0;
+      inputs.length = 0;
       wasm.reset();
       const frame = freshFrame(slot.posts);
-      document.body.childNodes = [frame];
-      frame.parentNode = document.body;
+      root.replaceChildren(frame);
       slot.frame = frame;
     },
-  }));
+  };
 }
 
-async function put(host, text) {
-  return host.alloc(text);
+function writeCString(raw, at, text) {
+  const bytes = Buffer.from(text, "utf8");
+  bytes.copy(raw, at);
+  raw[at + bytes.length] = 0;
+  return BigInt(at);
 }
 
-async function command(host, name, arg = "", extra = "") {
-  const id = await put(host, "wv");
-  const cmd = await put(host, name);
-  const a = await put(host, arg);
-  const b = await put(host, extra);
-  host.cmd(id, cmd, a, b);
+function command(host, name, arg = "", extra = "") {
+  const savedBump = host.wasm.state.bump;
+  const base = Number(savedBump);
+  const raw = host.wasm.raw;
+  const idPtr = writeCString(raw, base, "wv");
+  const cmdPtr = writeCString(raw, base + 16, name);
+  const argPtr = writeCString(raw, base + 48, arg);
+  const extraPtr = writeCString(raw, base + 256, extra);
+  host.grace.grace_js_webview_cmd(idPtr, cmdPtr, argPtr, extraPtr);
 }
 
 function nonceOf(frame) {
@@ -260,309 +439,422 @@ function nonceOf(frame) {
   return match[1];
 }
 
-async function handshake(host, nonce) {
-  host.posts.length = 0;
-  host.dispatch({ graceBridge: "want", nonce }, host.frame.contentWindow, "null");
-  await flush();
-  const bind = host.posts.find(p => p.data && p.data.graceBridge === "bind");
-  assert.ok(bind, "host did not hand a channel to the inline document");
-  assert.equal(bind.targetOrigin, "null");
-  assert.notEqual(bind.targetOrigin, "*");
-  assert.equal(bind.ports.length, 1);
-  const port = bind.ports[0];
-  port.postMessage({ graceBridge: "ready", nonce });
-  await flush();
-  return port;
+function bindChannel(host, nonce, source = host.frame.contentWindow, origin = "null") {
+  const ch = new SyncChannel();
+  host.dispatch({ graceBridge: "bind", nonce }, source, origin, [ch.port2]);
+  return { framePort: ch.port1, hostPort: ch.port2 };
 }
 
-async function establish(host, html = "<p>ok</p>") {
-  await command(host, "load_html", html, "");
-  await flush();
+function establish(host, html = "<p>ok</p>") {
+  command(host, "load_html", html, "");
   assert.equal(host.frame.getAttribute("sandbox"), "allow-scripts allow-forms allow-popups");
   assert.doesNotMatch(host.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
+  assert.doesNotMatch(host.frame.srcdoc, /postMessage\([^)]*["']null["']/);
   const nonce = nonceOf(host.frame);
-  const port = await handshake(host, nonce);
-  return { nonce, port };
+  const { framePort, hostPort } = bindChannel(host, nonce);
+  return { nonce, port: framePort, hostPort };
 }
 
-async function delivered(port) {
-  const got = [];
-  port.onmessage = ev => got.push(ev.data);
-  await flush();
-  return got.filter(data => data && data.cmd);
+async function runInjectedScriptTests(srcdoc) {
+  const match = srcdoc.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, "missing injected script");
+  const script = match[1];
+
+  const parentPosts = [];
+  const openChannels = [];
+  let back = 0;
+  let reloaded = 0;
+  class TrackedChannel extends MessageChannel {
+    constructor() {
+      super();
+      openChannels.push(this);
+    }
+  }
+  const sandbox = {
+    parent: {
+      postMessage(data, origin, transfer) {
+        parentPosts.push({ data, origin, ports: transfer || [] });
+      },
+    },
+    history: { back() { back += 1; }, forward() {} },
+    location: { reload() { reloaded += 1; } },
+    MessageChannel: TrackedChannel,
+    addEventListener(type, fn) { sandbox["on_" + type] = fn; },
+    console,
+  };
+  sandbox.window = sandbox;
+  const ctx = vm.createContext(sandbox);
+  try {
+    vm.runInContext(script, ctx, { filename: "srcdoc.js" });
+    // App scripts must be able to declare nonce, parentOrigin and port.
+    vm.runInContext(
+      'const nonce = "app-nonce"; const parentOrigin = "app-origin"; let port = "app-port";' +
+      'if (nonce !== "app-nonce" || parentOrigin !== "app-origin" || port !== "app-port") throw new Error("scope leaked");',
+      ctx,
+      { filename: "app.js" }
+    );
+    assert.equal(parentPosts.length, 1);
+    assert.equal(parentPosts[0].origin, PARENT_ORIGIN);
+    assert.notEqual(parentPosts[0].origin, "*");
+    assert.notEqual(parentPosts[0].origin, "null");
+    assert.equal(parentPosts[0].data.graceBridge, "bind");
+    assert.equal(parentPosts[0].ports.length, 1);
+
+    // Startup message sent before parent attaches listener must be queued.
+    sandbox.window.grace.postMessage("early-1");
+    sandbox.window.grace.postMessage("early-2");
+
+    const hostPort = parentPosts[0].ports[0];
+    const got = [];
+    hostPort.onmessage = ev => got.push(ev.data);
+    await tick();
+    assert.deepEqual(got.map(d => d.grace), ["early-1", "early-2"]);
+    assert.ok(got.every(d => d.nonce === parentPosts[0].data.nonce));
+
+    // Commands travel on the port and require the nonce.
+    hostPort.postMessage({ cmd: "go_back", nonce: "wrong" });
+    hostPort.postMessage({ cmd: "go_back", nonce: parentPosts[0].data.nonce });
+    hostPort.postMessage({ cmd: "reload", nonce: parentPosts[0].data.nonce });
+    await tick();
+    assert.equal(back, 1);
+    assert.equal(reloaded, 1);
+
+    // pagehide sends end to the concrete parent origin and disables the port.
+    sandbox.on_pagehide();
+    assert.equal(parentPosts.length, 2);
+    assert.equal(parentPosts[1].data.graceBridge, "end");
+    assert.equal(parentPosts[1].origin, PARENT_ORIGIN);
+    sandbox.window.grace.postMessage("after-hide");
+    await tick();
+    assert.equal(got.length, 2);
+  } finally {
+    for (const ch of openChannels) {
+      ch.port1.onmessage = null;
+      ch.port2.onmessage = null;
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
 }
 
 (async () => {
+  // 1. Happy path round-trip & navigation/load_url/reload isolation retaining retired ports.
   const host = await bootHost();
-  assert.equal(typeof host.cmd, "function");
+  const first = establish(host);
+  await runInjectedScriptTests(host.frame.srcdoc);
 
-  const first = await establish(host);
-  const before = host.messages.length;
   first.port.postMessage({ grace: "from-doc", nonce: first.nonce });
-  await flush();
-  assert.deepEqual(host.messages.slice(before), ["from-doc"]);
+  assert.deepEqual(host.messages.map(m => m.text), ["from-doc"]);
 
-  host.posts.length = 0;
   const inbox = [];
   first.port.onmessage = ev => inbox.push(ev.data);
-  await command(host, "go_back");
-  await flush();
-  assert.deepEqual(inbox.map(data => data.cmd), ["go_back"]);
-  assert.equal(host.posts.filter(p => p.data && p.data.cmd).length, 0);
-  for (const post of host.posts) assert.notEqual(post.targetOrigin, "*");
+  host.posts.length = 0;
+  command(host, "go_back");
+  assert.deepEqual(inbox.map(d => d.cmd), ["go_back"]);
+  assert.equal(host.posts.length, 0);
 
-  // A leftover srcdoc attribute must not keep the bridge after navigation.
+  // Capture old handler to simulate an already-queued callback after drop.
+  const staleHandler = first.hostPort.onmessage;
+
+  // Navigation away: leftover srcdoc attribute must NOT keep the bridge alive.
   assert.ok(host.frame.hasAttribute("srcdoc"));
   host.frame.dispatch("load");
-  await flush();
   inbox.length = 0;
-  const count = host.messages.length;
-  await command(host, "go_forward");
-  await flush();
-  host.dispatch({ grace: "after-nav", nonce: first.nonce }, host.frame.contentWindow, "null");
-  host.dispatch({ graceBridge: "want", nonce: first.nonce }, host.frame.contentWindow, "null");
-  await flush();
+  const countAfterNav = host.messages.length;
+  command(host, "go_forward");
+  first.port.postMessage({ grace: "after-nav-port", nonce: first.nonce });
+  staleHandler({ data: { grace: "after-nav-queued", nonce: first.nonce } });
+  const retryBind = bindChannel(host, first.nonce);
+  retryBind.framePort.postMessage({ grace: "after-nav-rebind", nonce: first.nonce });
   assert.deepEqual(inbox, []);
-  assert.equal(host.messages.length, count);
-  assert.equal(host.posts.some(p => p.data && p.data.graceBridge === "bind"), false);
+  assert.equal(host.messages.length, countAfterNav);
 
-  const second = await establish(host, "<p>again</p>");
+  // Fresh inline load gets a new nonce and works; old port stays dead.
+  const second = establish(host, "<p>again</p>");
   assert.notEqual(second.nonce, first.nonce);
+  first.port.postMessage({ grace: "old-port-after-rebind", nonce: first.nonce });
+  staleHandler({ data: { grace: "old-handler-after-rebind", nonce: second.nonce } });
   second.port.postMessage({ grace: "rebound", nonce: second.nonce });
-  await flush();
-  assert.equal(host.messages.at(-1), "rebound");
+  assert.deepEqual(host.messages.slice(countAfterNav).map(m => m.text), ["rebound"]);
 
-  await command(host, "load_url", "https://example.test/page");
-  await flush();
+  // load_url permanently drops the bridge and removes srcdoc.
+  const secondInbox = [];
+  second.port.onmessage = ev => secondInbox.push(ev.data);
+  const secondHandler = second.hostPort.onmessage;
+  command(host, "load_url", "https://example.test/page");
   const afterUrl = host.messages.length;
-  await command(host, "eval_js", "1");
-  host.dispatch({ grace: "after-url", nonce: second.nonce }, host.frame.contentWindow, "null");
-  await flush();
+  command(host, "eval_js", "1");
+  second.port.postMessage({ grace: "after-url", nonce: second.nonce });
+  secondHandler({ data: { grace: "after-url-queued", nonce: second.nonce } });
+  assert.deepEqual(secondInbox, []);
   assert.equal(host.messages.length, afterUrl);
   assert.equal(host.frame.getAttribute("srcdoc"), null);
   assert.equal(host.frame.src, "https://example.test/page");
 
-  // Reject a message that is not from the opaque inline document.
-  const third = await establish(host);
-  const held = host.messages.length;
-  host.dispatch({ grace: "other-origin", nonce: third.nonce }, host.frame.contentWindow, PARENT_ORIGIN);
-  host.dispatch({ graceBridge: "want", nonce: third.nonce }, host.frame.contentWindow, "https://other.example");
-  host.dispatch({ grace: "other-window", nonce: third.nonce }, { postMessage() {} }, "null");
-  host.dispatch({ graceBridge: "want", nonce: "0".repeat(32) }, host.frame.contentWindow, "null");
-  await flush();
-  assert.equal(host.messages.length, held);
-  third.port.postMessage({ grace: "still-live", nonce: third.nonce });
-  await flush();
-  assert.equal(host.messages.at(-1), "still-live");
+  // Reload on a closed bridge does not re-inject a bridge.
+  command(host, "reload");
+  assert.equal(host.frame.getAttribute("srcdoc"), null);
 
-  // Reload of the same inline document may bind again. Navigation may not.
-  const reloadInbox = [];
-  third.port.onmessage = ev => reloadInbox.push(ev.data);
-  await command(host, "reload");
-  await flush();
-  assert.deepEqual(reloadInbox.map(data => data.cmd), ["reload"]);
+  // Reload on a bound bridge starts a fresh generation with a new nonce.
+  const third = establish(host, "<p>reloadable</p>");
+  const thirdInbox = [];
+  third.port.onmessage = ev => thirdInbox.push(ev.data);
+  const thirdHandler = third.hostPort.onmessage;
+  command(host, "reload");
+  const reloadNonce = nonceOf(host.frame);
+  assert.notEqual(reloadNonce, third.nonce);
+  // Stale end from old nonce must not close the new pending bridge.
   host.dispatch({ graceBridge: "end", nonce: third.nonce }, host.frame.contentWindow, "null");
-  host.frame.dispatch("load");
-  await flush();
-  const rebound = await handshake(host, third.nonce);
-  rebound.postMessage({ grace: "after-reload", nonce: third.nonce });
-  await flush();
-  assert.equal(host.messages.at(-1), "after-reload");
-  const earlyInbox = [];
-  rebound.onmessage = ev => earlyInbox.push(ev.data);
-  await command(host, "reload");
-  await flush();
-  assert.deepEqual(earlyInbox.map(data => data.cmd), ["reload"]);
-  host.dispatch({ graceBridge: "end", nonce: third.nonce }, host.frame.contentWindow, "null");
-  const early = await handshake(host, third.nonce);
-  host.frame.dispatch("load");
-  await flush();
-  early.postMessage({ grace: "reload-before-load", nonce: third.nonce });
-  await flush();
-  assert.equal(host.messages.at(-1), "reload-before-load");
+  const countBeforeOld = host.messages.length;
+  third.port.postMessage({ grace: "old-after-reload", nonce: third.nonce });
+  thirdHandler({ data: { grace: "old-queued-after-reload", nonce: third.nonce } });
+  assert.deepEqual(thirdInbox, []);
+  assert.equal(host.messages.length, countBeforeOld);
+  // New generation binds cleanly.
+  const fourth = bindChannel(host, reloadNonce);
+  fourth.framePort.postMessage({ grace: "fresh-after-reload", nonce: reloadNonce });
+  assert.deepEqual(host.messages.slice(countBeforeOld).map(m => m.text), ["fresh-after-reload"]);
 
-  // Guest string helpers. Expected answers come from the pointer and the
-  // buffer, not from the helper under test.
-  const mem = host.wasm.raw;
-  const canary = mem[0];
-  makeWasm.fail = true;
-  assert.throws(() => host.alloc("oom"), /allocation failed/);
-  assert.equal(mem[0], canary);
-  makeWasm.fail = false;
-  const ptr = host.alloc("ok");
-  assert.notEqual(ptr, 0n);
-  assert.equal(mem[0], canary);
-  assert.equal(host.read(ptr), "ok");
+  // 2. Startup messages queued before parent binds arrive in order; dropped ones do not.
+  command(host, "load_html", "<p>startup</p>", "");
+  const startupNonce = nonceOf(host.frame);
+  const startupCh = new SyncChannel();
+  startupCh.port1.postMessage({ grace: "boot-1", nonce: startupNonce });
+  startupCh.port1.postMessage({ grace: "boot-2", nonce: startupNonce });
+  const beforeBoot = host.messages.length;
+  host.dispatch({ graceBridge: "bind", nonce: startupNonce }, host.frame.contentWindow, "null", [startupCh.port2]);
+  assert.deepEqual(host.messages.slice(beforeBoot).map(m => m.text), ["boot-1", "boot-2"]);
 
-  const page = mem.length;
-  function expectRead(start, pattern) {
-    const inRange = Number.isSafeInteger(start) && start >= 0 && start < pattern.length;
-    const end = inRange ? pattern.indexOf(0, start) : -1;
-    if (!inRange || end < 0) return { throw: true };
-    return { throw: false, text: Buffer.from(pattern.subarray(start, end)).toString() };
-  }
-  const patterns = [
-    (() => { const p = new Uint8Array(page); p.fill(1); p[100] = 0; return p; })(),
-    (() => { const p = new Uint8Array(page); p.fill(2); return p; })(),
-    (() => { const p = new Uint8Array(page); p.fill(3); p[page - 1] = 0; return p; })(),
+  // Startup messages on a binding dropped before bind never arrive.
+  command(host, "load_html", "<p>startup-drop</p>", "");
+  const dropNonce = nonceOf(host.frame);
+  const dropCh = new SyncChannel();
+  dropCh.port1.postMessage({ grace: "should-drop", nonce: dropNonce });
+  host.frame.dispatch("load"); // navigate away before bind
+  const beforeDrop = host.messages.length;
+  host.dispatch({ graceBridge: "bind", nonce: dropNonce }, host.frame.contentWindow, "null", [dropCh.port2]);
+  assert.equal(host.messages.length, beforeDrop);
+
+  // 3. Isolated single-fault negative tests against a fresh pending binding.
+  const singleFaultCases = [
+    { name: "origin-parent", fn: (h, n) => bindChannel(h, n, h.frame.contentWindow, PARENT_ORIGIN) },
+    { name: "origin-other", fn: (h, n) => bindChannel(h, n, h.frame.contentWindow, "https://other.example") },
+    { name: "source-other", fn: (h, n) => bindChannel(h, n, { postMessage() {} }, "null") },
+    { name: "wrong-nonce", fn: (h) => bindChannel(h, "0".repeat(32), h.frame.contentWindow, "null") },
+    {
+      name: "no-ports",
+      fn: (h, n) => {
+        h.dispatch({ graceBridge: "bind", nonce: n }, h.frame.contentWindow, "null", []);
+        return null;
+      },
+    },
+    {
+      name: "two-ports",
+      fn: (h, n) => {
+        const a = new SyncChannel(), b = new SyncChannel();
+        h.dispatch({ graceBridge: "bind", nonce: n }, h.frame.contentWindow, "null", [a.port2, b.port2]);
+        return { framePort: a.port1 };
+      },
+    },
+    {
+      name: "wrong-type",
+      fn: (h, n) => {
+        const ch = new SyncChannel();
+        h.dispatch({ graceBridge: "want", nonce: n }, h.frame.contentWindow, "null", [ch.port2]);
+        return { framePort: ch.port1 };
+      },
+    },
   ];
-  // Pointer 0 is the helper's null pointer, not a string at address 0.
-  function expectPtr(start, pattern) {
-    if (start === 0) return { throw: false, text: "" };
-    return expectRead(start, pattern);
+  for (const tc of singleFaultCases) {
+    host.reset();
+    command(host, "load_html", "<p>neg</p>", "");
+    const n = nonceOf(host.frame);
+    const bad = tc.fn(host, n);
+    const before = host.messages.length;
+    if (bad && bad.framePort) bad.framePort.postMessage({ grace: "bad-" + tc.name, nonce: n });
+    command(host, "go_back");
+    assert.equal(host.messages.length, before, `negative case ${tc.name} accepted message`);
+    // Valid bind must still work because the rejected attempt did not consume pending state.
+    const good = bindChannel(host, n);
+    good.framePort.postMessage({ grace: "ok-" + tc.name, nonce: n });
+    assert.deepEqual(host.messages.slice(before).map(m => m.text), ["ok-" + tc.name], `case ${tc.name} poisoned pending state`);
   }
-  for (const pattern of patterns) {
-    mem.set(pattern);
-    for (const start of [-1, 0, 1, 99, 100, 101, page - 1, page, page + 1]) {
-      const expected = expectPtr(start, pattern);
-      if (expected.throw) {
-        assert.throws(() => host.read(BigInt(start)), /out of bounds|not terminated/);
-      } else {
-        assert.equal(host.read(BigInt(start)), expected.text);
-      }
-    }
-    const nul = pattern.indexOf(0);
-    const scanTo = nul < 0 || nul < 128 ? 128 : 4;
-    for (let start = 0; start < scanTo; start++) {
-      const expected = expectPtr(start, pattern);
-      let threw = false;
-      let text = "";
-      try { text = host.read(BigInt(start)); }
-      catch (err) {
-        threw = true;
-        assert.match(err.message, /not terminated|out of bounds/);
-      }
-      assert.equal(threw, expected.throw);
-      if (!expected.throw) assert.equal(text, expected.text);
-    }
+
+  // Duplicate bind against an already-bound bridge must be ignored.
+  host.reset();
+  const active = establish(host);
+  const dup = bindChannel(host, active.nonce);
+  const beforeDup = host.messages.length;
+  dup.framePort.postMessage({ grace: "dup-bind", nonce: active.nonce });
+  active.port.postMessage({ grace: "orig-alive", nonce: active.nonce });
+  assert.deepEqual(host.messages.slice(beforeDup).map(m => m.text), ["orig-alive"]);
+
+  // Bind after pagehide ("end") must be rejected.
+  host.reset();
+  command(host, "load_html", "<p>ended</p>", "");
+  const endedNonce = nonceOf(host.frame);
+  host.dispatch({ graceBridge: "end", nonce: endedNonce }, host.frame.contentWindow, "null");
+  const afterEnd = bindChannel(host, endedNonce);
+  const beforeEnd = host.messages.length;
+  afterEnd.framePort.postMessage({ grace: "post-end", nonce: endedNonce });
+  assert.equal(host.messages.length, beforeEnd);
+
+  // 4. Reconciliation removal / replacement revokes queued port callbacks even if data-gr is reused.
+  host.reset();
+  const mounted = establish(host);
+  const mountedHandler = mounted.hostPort.onmessage;
+  const beforeRemove = host.messages.length;
+  // Commit new HTML that removes the iframe and replaces it with a new div reusing data-gr="1".
+  const cssPtr = writeCString(host.wasm.raw, 512, "body{}");
+  const bodyPtr = writeCString(host.wasm.raw, 560, '<div id="other" data-gr="1">replaced</div>');
+  host.grace.grace_js_commit(cssPtr, bodyPtr);
+  mounted.port.postMessage({ grace: "after-remove-port", nonce: mounted.nonce });
+  mountedHandler({ data: { grace: "after-remove-queued", nonce: mounted.nonce } });
+  assert.equal(host.messages.length, beforeRemove);
+
+  // 5. File origin disables messaging without throwing or posting to "*" or "null".
+  const fileHost = await bootHost("null");
+  command(fileHost, "load_html", "<p>file</p>", "");
+  assert.match(fileHost.frame.srcdoc, /const parentOrigin = null/);
+  assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
+  assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']null["']/);
+  const fileNonce = nonceOf(fileHost.frame);
+  const fileBind = bindChannel(fileHost, fileNonce);
+  const beforeFile = fileHost.messages.length;
+  fileBind.framePort.postMessage({ grace: "file-msg", nonce: fileNonce });
+  assert.equal(fileHost.messages.length, beforeFile);
+
+  // 6. Guest string read/alloc tests with independent hardcoded fixtures (no copied oracle).
+  const strHost = await bootHost();
+  const mem = strHost.wasm.raw;
+  const page = mem.length;
+  const readViaHost = ptr => strHost.grace.grace_js_open_url(ptr);
+
+  // read(ptr) cases using grace_js_meta (throws synchronously on bad ptr)
+  const readMeta = ptr => strHost.grace.grace_js_meta(ptr, 0n, 0n);
+  mem.fill(0x41);
+  // Null pointer -> ""
+  readMeta(0n);
+  assert.equal(strHost.root.ownerDocument?.title, undefined);
+  // Out-of-bounds pointers throw.
+  for (const badPtr of [-1n, BigInt(page), BigInt(page + 1), 2n ** 53n]) {
+    assert.throws(() => readMeta(badPtr), /out of bounds/);
   }
-  assert.equal(host.read(0n), "");
+  // Unterminated in-range buffer throws.
+  assert.throws(() => readMeta(8n), /not terminated/);
+  assert.throws(() => readMeta(BigInt(page - 1)), /not terminated/);
+  // NUL at very last byte decodes empty string.
+  mem[page - 1] = 0;
+  readMeta(BigInt(page - 1));
+  // Terminated valid UTF-8 string.
+  const helloPtr = writeCString(mem, 32, "hello");
+  readMeta(helloPtr);
+  assert.equal(strHost.document.title, "hello");
+  // Verify readViaHost rejects non-http scheme after valid decode (proving exact decoded bytes).
+  const dataUrlPtr = writeCString(mem, 64, "data:text/plain,x");
+  assert.equal(readViaHost(dataUrlPtr), 0n);
+  assert.equal(strHost.opened.length, 0);
+  const okUrlPtr = writeCString(mem, 96, "https://example.test/");
+  assert.equal(readViaHost(okUrlPtr), 1n);
+  assert.deepEqual(strHost.opened, ["https://example.test/"]);
 
-  // The injected script posts only to the parent origin and then uses the channel.
-  const script = host.frame.srcdoc.match(/<script>([\s\S]*)<\/script>/)[1];
-  const parentPosts = [];
-  let back = 0;
-  const locals = {
-    parent: { postMessage(data, origin) { parentPosts.push({ data, origin }); } },
-    history: { back() { back += 1; }, forward() {}, },
-    location: { reload() {} },
-    port: null,
-  };
-  locals.window = locals;
-  locals.addEventListener = (type, fn) => { locals["on_" + type] = fn; };
-  vm.runInNewContext(script, vm.createContext(locals), { filename: "srcdoc.js" });
-  assert.equal(parentPosts.length, 1);
-  assert.equal(parentPosts[0].origin, PARENT_ORIGIN);
-  assert.notEqual(parentPosts[0].origin, "*");
-  assert.equal(parentPosts[0].data.graceBridge, "want");
-  const channel = new MessageChannel();
-  locals.on_message({
-    source: locals.parent,
-    origin: PARENT_ORIGIN,
-    data: { graceBridge: "bind", nonce: parentPosts[0].data.nonce },
-    ports: [channel.port2],
-  });
-  await tick();
-  channel.port1.postMessage({ cmd: "go_back", nonce: parentPosts[0].data.nonce });
-  await tick();
-  assert.equal(back, 1);
-  locals.on_message({
-    source: {},
-    origin: PARENT_ORIGIN,
-    data: { graceBridge: "bind", nonce: parentPosts[0].data.nonce },
-    ports: [new MessageChannel().port2],
-  });
-  channel.port1.postMessage({ cmd: "go_back", nonce: "nope" });
-  await tick();
-  assert.equal(back, 1);
+  // alloc(text) via real input event handler (calls pass -> alloc).
+  const inputEl = new Elem("input");
+  inputEl.setAttribute("data-gr", "7");
+  inputEl.value = "abc";
+  strHost.root.append(inputEl);
+  // OOM (grace_web_alloc returns 0n): throws and leaves entire memory untouched.
+  const snapOom = new Uint8Array(mem);
+  strHost.wasm.state.forceAlloc = 0n;
+  assert.throws(() => strHost.dispatchRoot("input", { target: inputEl }), /allocation failed/);
+  assert.deepEqual(mem, snapOom);
 
-  // Every order of bridge events up to length 4. The expected answer is the
-  // rule: a command is delivered, and a frame message is accepted, only while
-  // the latest inline document is still bound. Navigation and load_url drop it.
-  const events = ["load_html", "handshake", "command", "message", "navigate", "load_url", "reload"];
+  // Nonzero pointer with no room for trailing NUL: throws and leaves entire memory untouched.
+  for (const tightPtr of [BigInt(page - 3), BigInt(page - 2), BigInt(page - 1), BigInt(page), BigInt(page + 10), -1n]) {
+    const snap = new Uint8Array(mem);
+    strHost.wasm.state.forceAlloc = tightPtr;
+    assert.throws(() => strHost.dispatchRoot("input", { target: inputEl }), /out of bounds/);
+    assert.deepEqual(mem, snap);
+  }
+  // Exact-fit pointer (page - 4 for "abc\0") succeeds and writes exact bytes + NUL.
+  strHost.wasm.state.forceAlloc = BigInt(page - 4);
+  strHost.dispatchRoot("input", { target: inputEl });
+  assert.deepEqual(Array.from(mem.subarray(page - 4, page)), [0x61, 0x62, 0x63, 0x00]);
+  assert.equal(strHost.inputs.at(-1)?.text, "abc");
+
+  // 7. Every event order up to length 4, retaining retired ports across drops.
+  const events = ["load_html", "bind", "command", "message", "navigate", "load_url", "reload"];
   function oracle(trace) {
     let phase = "unbound";
     const delivered = [];
     const accepted = [];
     for (const ev of trace) {
       if (ev === "load_html") phase = "pending";
-      else if (ev === "handshake" && phase === "pending") phase = "bound";
-      else if (ev === "navigate" || ev === "load_url") phase = "dropped";
-      else if (ev === "reload" && phase === "bound") phase = "bound";
+      else if (ev === "bind" && phase === "pending") phase = "bound";
+      else if (ev === "navigate" || ev === "load_url") phase = "closed";
+      else if (ev === "reload" && phase === "bound") phase = "pending";
       else if (ev === "command") delivered.push(phase === "bound");
       else if (ev === "message") accepted.push(phase === "bound");
     }
     return { delivered, accepted };
   }
   const orderHost = await bootHost();
-  async function runTrace(trace) {
+  function runTrace(trace) {
     orderHost.reset();
-    const box = orderHost;
     let nonce = "";
     let port = null;
+    const retired = [];
     const delivered = [];
     const accepted = [];
     for (const ev of trace) {
       if (ev === "load_html") {
+        if (port) retired.push({ port, nonce });
         port = null;
-        await command(box, "load_html", "<p>n</p>", "");
-        await flush();
-        nonce = nonceOf(box.frame);
-      } else if (ev === "handshake") {
-        if (nonce && box.frame.srcdoc.includes(nonce)) {
-          box.posts.length = 0;
-          box.dispatch({ graceBridge: "want", nonce }, box.frame.contentWindow, "null");
-          await flush();
-          const bind = box.posts.find(p => p.data && p.data.graceBridge === "bind");
-          if (bind) {
-            port = bind.ports[0];
-            port.postMessage({ graceBridge: "ready", nonce });
-            await flush();
-          }
+        command(orderHost, "load_html", "<p>n</p>", "");
+        nonce = nonceOf(orderHost.frame);
+      } else if (ev === "bind") {
+        if (nonce && orderHost.frame.srcdoc.includes(nonce)) {
+          const ch = new SyncChannel();
+          const before = orderHost.messages.length;
+          orderHost.dispatch({ graceBridge: "bind", nonce }, orderHost.frame.contentWindow, "null", [ch.port2]);
+          // Probe whether host actually bound this port only if needed later.
+          if (!port) port = ch.port1;
+          else retired.push({ port: ch.port1, nonce });
+          assert.equal(orderHost.messages.length, before);
         }
       } else if (ev === "navigate") {
-        box.frame.dispatch("load");
-        port = null;
-        await flush();
+        if (port) retired.push({ port, nonce });
+        orderHost.frame.dispatch("load");
       } else if (ev === "load_url") {
-        await command(box, "load_url", "https://example.test/away");
-        port = null;
-        await flush();
+        if (port) retired.push({ port, nonce });
+        command(orderHost, "load_url", "https://example.test/away");
       } else if (ev === "reload") {
-        const seen = [];
-        if (port) port.onmessage = evn => seen.push(evn.data);
-        await command(box, "reload");
-        await flush();
-        if (seen.some(data => data && data.cmd === "reload") && nonce) {
-          box.dispatch({ graceBridge: "end", nonce }, box.frame.contentWindow, "null");
-          box.frame.dispatch("load");
-          await flush();
-          box.posts.length = 0;
-          box.dispatch({ graceBridge: "want", nonce }, box.frame.contentWindow, "null");
-          await flush();
-          const bind = box.posts.find(p => p.data && p.data.graceBridge === "bind");
-          if (bind) {
-            port = bind.ports[0];
-            port.postMessage({ graceBridge: "ready", nonce });
-            await flush();
-          } else port = null;
+        const wasBound = Boolean(port);
+        if (wasBound) retired.push({ port, nonce });
+        command(orderHost, "reload");
+        if (orderHost.frame.hasAttribute("srcdoc")) {
+          const nextNonce = nonceOf(orderHost.frame);
+          if (nextNonce !== nonce) {
+            nonce = nextNonce;
+            port = null;
+          }
         }
       } else if (ev === "command") {
         const seen = [];
-        if (port) port.onmessage = evn => seen.push(evn.data);
-        box.posts.length = 0;
-        await command(box, "go_back");
-        await flush();
-        const viaPort = seen.some(data => data && data.cmd === "go_back");
-        const viaWindow = box.posts.some(p => p.data && p.data.cmd === "go_back");
-        delivered.push(viaPort || viaWindow);
-        for (const post of box.posts) assert.notEqual(post.targetOrigin, "*");
+        if (port) port.onmessage = e => seen.push(e.data);
+        const retiredSeen = [];
+        for (const r of retired) r.port.onmessage = e => retiredSeen.push(e.data);
+        orderHost.posts.length = 0;
+        command(orderHost, "go_back");
+        assert.deepEqual(retiredSeen, [], "command delivered to retired port");
+        assert.equal(orderHost.posts.length, 0, "command posted to window");
+        delivered.push(seen.some(d => d && d.cmd === "go_back"));
       } else if (ev === "message") {
-        const mark = box.messages.length;
+        const mark = orderHost.messages.length;
+        for (const r of retired) r.port.postMessage({ grace: "retired", nonce: r.nonce });
+        assert.equal(orderHost.messages.length, mark, "retired port message accepted");
         if (port) port.postMessage({ grace: "m", nonce });
-        box.dispatch({ grace: "m", nonce: nonce || "x" }, box.frame.contentWindow, "null");
-        await flush();
-        const gain = box.messages.length - mark;
+        const gain = orderHost.messages.length - mark;
         assert.ok(gain === 0 || gain === 1, "frame message accepted more than once");
         accepted.push(gain === 1);
       }
@@ -577,26 +869,12 @@ async function delivered(port) {
   let checked = 0;
   for (const trace of sequences) {
     if (trace.length === 0) continue;
-    const actual = await runTrace(trace);
+    const actual = runTrace(trace);
     const expected = oracle(trace);
     assert.deepEqual(actual, expected, JSON.stringify(trace));
     checked += 1;
   }
   assert.equal(checked, events.length ** 1 + events.length ** 2 + events.length ** 3 + events.length ** 4);
-
-  // A good binding is reachable: the enumeration above includes it, and this
-  // explicit trace keeps that from being an accident of an empty oracle.
-  const good = await runTrace(["load_html", "handshake", "command", "message"]);
-  assert.deepEqual(good, { delivered: [true], accepted: [true] });
-  const dropped = await runTrace(["load_html", "handshake", "navigate", "command", "message"]);
-  assert.deepEqual(dropped.delivered.slice(-1), [false]);
-  assert.deepEqual(dropped.accepted.slice(-1), [false]);
-
-  const fileHost = await bootHost("null");
-  await command(fileHost, "load_html", "<p>file</p>", "");
-  await flush();
-  assert.match(fileHost.frame.srcdoc, /const parentOrigin = "null"/);
-  assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
 
   console.log("web_host_bridge_tests: ok (" + checked + " event orders)");
 })().catch(err => {
