@@ -1377,6 +1377,398 @@ fn e14_or_pat_match_rodata(b: BoxStat, expect: str) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// 9. Final 3 critical findings: ml_share_text (coalesce/try/with/match-ident),
+//    escaping `take tmp: str` separate oslot, and guarded MF_OWNED_STR_MTH
+// ---------------------------------------------------------------------------
+
+struct StrBox {
+    val: str,
+}
+
+fn id_borrow(s: str) -> str of(s) {
+    s
+}
+
+fn always_fail_str() -> str throws i64 {
+    throw 1
+}
+
+fn maybe_fail_str(do_throw: bool) -> str throws i64 {
+    if do_throw {
+        throw 1
+    }
+    "ok"
+}
+
+fn make_borrowed_opt(some: bool) -> Option[str] {
+    if some {
+        Option.Some(g_borrowed_heap)
+    } else {
+        Option.None
+    }
+}
+
+// Bug #1: `ml_share_text` across BOP_COALESCE, match, if, try, with, and match-ident scrutinee
+fn f1_coalesce_rhs_let() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = "" ?? tmp
+    StrBox { val: s }
+}
+
+fn f1_coalesce_rhs_direct() -> str {
+    let tmp = str.repeat("abcdefgh", 8)
+    id_borrow("" ?? tmp)
+}
+
+fn f1_coalesce_lhs_let() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = tmp ?? "fallback"
+    StrBox { val: s }
+}
+
+fn f1_coalesce_lhs_direct() -> str {
+    let tmp = str.repeat("abcdefgh", 8)
+    id_borrow(tmp ?? "fallback")
+}
+
+fn f1_coalesce_fail_let() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = always_fail_str() ?? tmp
+    StrBox { val: s }
+}
+
+fn f1_coalesce_fail_direct() -> str {
+    let tmp = str.repeat("abcdefgh", 8)
+    id_borrow(always_fail_str() ?? tmp)
+}
+
+fn f1_coalesce_opt_bor_let(some: bool) -> StrBox {
+    let opt_borrowed = make_borrowed_opt(some)
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = opt_borrowed ?? tmp
+    StrBox { val: s }
+}
+
+fn f1_coalesce_opt_bor_direct(some: bool) -> str {
+    let opt_borrowed = make_borrowed_opt(some)
+    let tmp = str.repeat("abcdefgh", 8)
+    id_borrow(opt_borrowed ?? tmp)
+}
+
+fn f1_match_coalesce() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = match 0 {
+        0 => "" ?? tmp
+        _ => "static"
+    }
+    StrBox { val: s }
+}
+
+fn f1_if_coalesce(flag: bool) -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = if flag {
+        "" ?? tmp
+    } else {
+        "static"
+    }
+    StrBox { val: s }
+}
+
+fn f1_match_ident_let() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = match tmp {
+        "nope" => "nope"
+        x => x
+    }
+    StrBox { val: s }
+}
+
+fn f1_match_ident_direct() -> str {
+    let tmp = str.repeat("abcdefgh", 8)
+    match tmp {
+        "nope" => "nope"
+        x => x
+    }
+}
+
+fn f1_match_ident_id() -> str {
+    let tmp = str.repeat("abcdefgh", 8)
+    id_borrow(
+        match tmp {
+            "nope" => "nope"
+            x => x
+        }
+    )
+}
+
+fn f1_match_ident_box() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    StrBox {
+        val: match tmp {
+            "nope" => "nope"
+            x => x
+        },
+    }
+}
+
+fn f1_try_wrap() -> StrBox throws i64 {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = try {
+        let _ = maybe_fail_str(false)
+        tmp
+    }
+    StrBox { val: s }
+}
+
+fn f1_with_wrap() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = with sim.seed(7) {
+        tmp
+    }
+    StrBox { val: s }
+}
+
+fn f1_non_aliasing_match() -> StrBox {
+    let tmp = str.repeat("abcdefgh", 8)
+    let s = match tmp {
+        "a" => "1"
+        _ => "2"
+    }
+    StrBox { val: s }
+}
+
+fn f1_non_aliasing_match_var() -> StrBox {
+    var tmp = str.repeat("abcdefgh", 8)
+    tmp = str.repeat("12345678", 8)
+    let s = match tmp {
+        "a" => "1"
+        _ => "2"
+    }
+    StrBox { val: s }
+}
+
+// Bug #2: escaping `take tmp: str` parameters via match, if, catch, coalesce, and StrBox
+fn f2_take_match(take tmp: str, k: i64) -> str {
+    id_borrow(
+        match k {
+            0 => tmp
+            _ => "static"
+        }
+    )
+}
+
+fn f2_take_if(take tmp: str, flag: bool) -> str {
+    id_borrow(
+        if flag {
+            tmp
+        } else {
+            "static"
+        }
+    )
+}
+
+fn f2_take_catch(take tmp: str, do_throw: bool) -> str {
+    id_borrow(
+        maybe_fail_str(do_throw) catch _e => {
+            tmp
+        }
+    )
+}
+
+fn f2_take_box_match(take tmp: str, k: i64) -> StrBox {
+    let s = match k {
+        0 => tmp
+        _ => "static"
+    }
+    StrBox { val: s }
+}
+
+fn f2_take_box_if(take tmp: str, flag: bool) -> StrBox {
+    let s = if flag {
+        tmp
+    } else {
+        "static"
+    }
+    StrBox { val: s }
+}
+
+fn f2_take_box_catch(take tmp: str, do_throw: bool) -> StrBox {
+    let s = maybe_fail_str(do_throw) catch _e => {
+        tmp
+    }
+    StrBox { val: s }
+}
+
+fn f2_take_box_coalesce(take tmp: str) -> StrBox {
+    let s = "" ?? tmp
+    StrBox { val: s }
+}
+
+fn f2_take_direct_id(take tmp: str) -> str {
+    id_borrow("" ?? tmp)
+}
+
+fn f2_take_match_ident(take tmp: str) -> StrBox {
+    let s = match tmp {
+        "nope" => "nope"
+        x => x
+    }
+    StrBox { val: s }
+}
+
+fn f2_take_no_escape(take tmp: str) -> i64 {
+    tmp.len()
+}
+
+// Bug #3: `catch e { e.to_str() }` and `catch e { e.finish() }` returning borrowed / `.rodata` str
+struct BorMethodErr {
+    tag: i64,
+}
+
+impl BorMethodErr {
+    pub fn to_str(self) -> str {
+        g_borrowed_heap
+    }
+
+    pub fn finish(self) -> str {
+        g_borrowed_heap
+    }
+}
+
+struct StaticMethodErr {
+    tag: i64,
+}
+
+impl StaticMethodErr {
+    pub fn to_str(self) -> str {
+        "static_rodata_err_to_str_0123456789abcdef0123456789abcdef"
+    }
+
+    pub fn finish(self) -> str {
+        "static_rodata_err_finish_0123456789abcdef0123456789abcdef"
+    }
+}
+
+fn fail_bor_err(do_throw: bool) -> str throws BorMethodErr {
+    if do_throw {
+        throw BorMethodErr { tag: 1 }
+    }
+    str.from_i64(100000)
+}
+
+fn fail_static_err(do_throw: bool) -> str throws StaticMethodErr {
+    if do_throw {
+        throw StaticMethodErr { tag: 1 }
+    }
+    str.from_i64(100000)
+}
+
+fn f3_catch_bor_to_str(do_throw: bool, expect: str) -> i64 {
+    let s = fail_bor_err(do_throw) catch e => {
+        e.to_str()
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_catch_bor_finish(do_throw: bool, expect: str) -> i64 {
+    let s = fail_bor_err(do_throw) catch e => {
+        e.finish()
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_catch_static_to_str(do_throw: bool, expect: str) -> i64 {
+    let s = fail_static_err(do_throw) catch e => {
+        e.to_str()
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_catch_static_finish(do_throw: bool, expect: str) -> i64 {
+    let s = fail_static_err(do_throw) catch e => {
+        e.finish()
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_opt_catch_bor_to_str(do_throw: bool, expect: str) -> i64 {
+    let opt = Option.Some(
+        fail_bor_err(do_throw) catch e => {
+            e.to_str()
+        }
+    )
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    text.len()
+}
+
+fn f3_opt_catch_bor_discard(do_throw: bool) {
+    let opt = Option.Some(
+        fail_bor_err(do_throw) catch e => {
+            e.to_str()
+        }
+    )
+    let _ = opt
+}
+
+fn f3_opt_catch_static_to_str(do_throw: bool, expect: str) -> i64 {
+    let opt = Option.Some(
+        fail_static_err(do_throw) catch e => {
+            e.to_str()
+        }
+    )
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    text.len()
+}
+
+fn f3_opt_catch_static_discard(do_throw: bool) {
+    let opt = Option.Some(
+        fail_static_err(do_throw) catch e => {
+            e.to_str()
+        }
+    )
+    let _ = opt
+}
+
+fn f3_nested_catch_bor_to_str(do_throw: bool, expect: str) -> i64 {
+    let s = fail_bor_err(do_throw) catch e => {
+        let _ = e.tag
+        fail_bor_err(true) catch e => {
+            e.to_str()
+        }
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_nested_catch_static_to_str(do_throw: bool, expect: str) -> i64 {
+    let s = fail_static_err(do_throw) catch e => {
+        let _ = e.tag
+        fail_static_err(true) catch e => {
+            e.to_str()
+        }
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+fn f3_nested_catch_bor_finish(do_throw: bool, expect: str) -> i64 {
+    let s = fail_bor_err(do_throw) catch e => {
+        let _ = e.tag
+        fail_bor_err(true) catch e => {
+            e.finish()
+        }
+    }
+    assert str.eq(s, expect)
+    s.len()
+}
+
+// ---------------------------------------------------------------------------
 // Helpers for MIR & RSS verification
 // ---------------------------------------------------------------------------
 
@@ -1660,6 +2052,21 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "@noinline fn caller_dyn(d: dyn Renderable, i: i64) -> i64 { let s = fwd_dyn(d, i); s.len() }\n" +
         "@noinline fn caller_match_borrows_tmp(i: i64) -> i64 { let tmp = str.repeat(\"abcdefgh\", 8); let s = match 0 { 0 => tmp, _ => \"static\" }; s.len() + i }\n" +
         "@noinline fn caller_discard_if_lit(flag: bool) { let _ = if flag { str.from_i64(100000) } else { \"static\" } }\n" +
+        "struct StrBox { val: str }\n" +
+        "struct BorErr { tag: i64 }\n" +
+        "impl BorErr {\n" +
+        "    pub fn to_str(self) -> str { g_bor }\n" +
+        "    pub fn finish(self) -> str { g_bor }\n" +
+        "}\n" +
+        "fn fail_bor_err(do_throw: bool) -> str throws BorErr { if do_throw { throw BorErr { tag: 1 } }; str.from_i64(100000) }\n" +
+        "@noinline fn caller_non_aliasing_match_frees() -> StrBox { let tmp = str.repeat(\"abcdefgh\", 8); let s = match tmp { \"a\" => \"1\", _ => \"2\" }; StrBox { val: s } }\n" +
+        "@noinline fn caller_non_aliasing_match_var_frees() -> StrBox { var tmp = str.repeat(\"abcdefgh\", 8); tmp = str.repeat(\"12345678\", 8); let s = match tmp { \"a\" => \"1\", _ => \"2\" }; StrBox { val: s } }\n" +
+        "@noinline fn caller_take_no_escape_frees(take tmp: str) -> i64 { tmp.len() }\n" +
+        "@noinline fn caller_catch_bor_to_str(do_throw: bool) -> i64 { let s = fail_bor_err(do_throw) catch e => { e.to_str() }; s.len() }\n" +
+        "@noinline fn caller_catch_bor_finish(do_throw: bool) -> i64 { let s = fail_bor_err(do_throw) catch e => { e.finish() }; s.len() }\n" +
+        "@noinline fn caller_opt_catch_bor_to_str(do_throw: bool) { let opt = Option.Some(fail_bor_err(do_throw) catch e => { e.to_str() }); let _ = opt }\n" +
+        "@noinline fn caller_nested_catch_bor_to_str(do_throw: bool) -> i64 { let s = fail_bor_err(do_throw) catch e => { let _ = e.tag; fail_bor_err(true) catch e => { e.to_str() } }; s.len() }\n" +
+        "@noinline fn caller_sb_finish_frees() -> i64 { var sb = StringBuilder.new(); sb.push_str(\"abc\"); let s = sb.finish(); s.len() }\n" +
         "fn main() {\n" +
         "    let l = RevLabel { base: 100000 }\n" +
         "    let w = CrossWrap { h: helper.CrossHelper.new(100000) }\n" +
@@ -1670,8 +2077,9 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "    let hb = Holder[BorrowedItem] { item: BorrowedItem { tag: 1 } }\n" +
         "    let d1: dyn Renderable = OwnedItem { base: 100000 }\n" +
         "    let d2: dyn Renderable = BorrowedItem { tag: 1 }\n" +
-        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_cross_static_opt(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_via_var(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_pure_lit() + caller_pure_lit_opt() + caller_pure_lit_opt_direct() + caller_custom_slice(bo) + caller_custom_add(bo, bo) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1) + caller_match_borrows_tmp(1)\n" +
+        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_cross_static_opt(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_via_var(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_pure_lit() + caller_pure_lit_opt() + caller_pure_lit_opt_direct() + caller_custom_slice(bo) + caller_custom_add(bo, bo) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1) + caller_match_borrows_tmp(1) + caller_non_aliasing_match_frees().val.len() + caller_non_aliasing_match_var_frees().val.len() + caller_take_no_escape_frees(str.repeat(\"abcdefgh\", 8)) + caller_catch_bor_to_str(true) + caller_catch_bor_finish(true) + caller_nested_catch_bor_to_str(true) + caller_sb_finish_frees()\n" +
         "    caller_discard_if_lit(false)\n" +
+        "    caller_opt_catch_bor_to_str(true)\n" +
         "    assert total > 0\n" +
         "}\n"
 
@@ -1751,6 +2159,43 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
     assert discard_if_mir.len() > 0
     assert str.contains(discard_if_mir, "grace_str_free")
     assert !str.contains(discard_if_mir, "grace_str_dup")
+
+    // Final findings MIR verification:
+    // 1. Non-aliasing `match tmp { "a" => "1", _ => "2" }` still frees `tmp` (both `let` and `var` with `ml_text_entry >= 0`).
+    let non_alias_match_mir = mir_fn_body(mir_text, "caller_non_aliasing_match_frees")
+    assert non_alias_match_mir.len() > 0
+    assert str.contains(non_alias_match_mir, "grace_str_free")
+    let non_alias_match_var_mir = mir_fn_body(mir_text, "caller_non_aliasing_match_var_frees")
+    assert non_alias_match_var_mir.len() > 0
+    assert str.contains(non_alias_match_var_mir, "grace_str_free")
+
+    // 2. Non-escaping `take tmp: str` still frees `tmp`.
+    let take_no_esc_mir = mir_fn_body(mir_text, "caller_take_no_escape_frees")
+    assert take_no_esc_mir.len() > 0
+    assert str.contains(take_no_esc_mir, "grace_str_free")
+
+    // 3. `catch e { e.to_str() }`, `catch e { e.finish() }`, `Option.Some(catch ...)`, and nested catch
+    //    MUST NOT infer owned string or emit `grace_str_free` on unknown catch error receiver.
+    let catch_to_str_mir = mir_fn_body(mir_text, "caller_catch_bor_to_str")
+    assert catch_to_str_mir.len() > 0
+    assert !str.contains(catch_to_str_mir, "grace_str_free")
+
+    let catch_finish_mir = mir_fn_body(mir_text, "caller_catch_bor_finish")
+    assert catch_finish_mir.len() > 0
+    assert !str.contains(catch_finish_mir, "grace_str_free")
+
+    let opt_catch_mir = mir_fn_body(mir_text, "caller_opt_catch_bor_to_str")
+    assert opt_catch_mir.len() > 0
+    assert !str.contains(opt_catch_mir, "grace_str_free")
+
+    let nested_catch_mir = mir_fn_body(mir_text, "caller_nested_catch_bor_to_str")
+    assert nested_catch_mir.len() > 0
+    assert !str.contains(nested_catch_mir, "grace_str_free")
+
+    // Genuine built-in `StringBuilder.finish()` MUST still be inferred as owned and freed.
+    let sb_finish_mir = mir_fn_body(mir_text, "caller_sb_finish_frees")
+    assert sb_finish_mir.len() > 0
+    assert str.contains(sb_finish_mir, "grace_str_free")
 
     let _ = fs.remove_all(dir)
 }
@@ -2116,4 +2561,201 @@ test "adversarial re-review #5: match/if borrowing outer owned tmp has no UAF an
         let delta = resident_kb() - before
         assert delta <= 256
     }
+}
+
+test "final critical #1: ml_share_text covers BOP_COALESCE, match-ident, try, and with without leaking non-aliasing match" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+
+    for _ in 0..16 {
+        let r1 = f1_coalesce_rhs_let()
+        churn()
+        assert str.eq(r1.val, expected_64())
+
+        let r2 = f1_coalesce_rhs_direct()
+        churn()
+        assert str.eq(r2, expected_64())
+
+        let r3 = f1_coalesce_lhs_let()
+        churn()
+        assert str.eq(r3.val, expected_64())
+
+        let r4 = f1_coalesce_lhs_direct()
+        churn()
+        assert str.eq(r4, expected_64())
+
+        let r5 = f1_coalesce_fail_let()
+        churn()
+        assert str.eq(r5.val, expected_64())
+
+        let r6 = f1_coalesce_fail_direct()
+        churn()
+        assert str.eq(r6, expected_64())
+
+        let r7 = f1_coalesce_opt_bor_let(false)
+        churn()
+        assert str.eq(r7.val, expected_64())
+
+        let r8 = f1_coalesce_opt_bor_direct(false)
+        churn()
+        assert str.eq(r8, expected_64())
+
+        let r8b = f1_coalesce_opt_bor_let(true)
+        churn()
+        assert str.eq(r8b.val, expected_64())
+
+        let r9 = f1_match_coalesce()
+        churn()
+        assert str.eq(r9.val, expected_64())
+
+        let r10 = f1_if_coalesce(true)
+        churn()
+        assert str.eq(r10.val, expected_64())
+        assert str.eq(f1_if_coalesce(false).val, "static")
+
+        let r11 = f1_match_ident_let()
+        churn()
+        assert str.eq(r11.val, expected_64())
+
+        let r12 = f1_match_ident_direct()
+        churn()
+        assert str.eq(r12, expected_64())
+
+        let r13 = f1_match_ident_id()
+        churn()
+        assert str.eq(r13, expected_64())
+
+        let b14 = f1_match_ident_box()
+        churn()
+        assert str.eq(b14.val, expected_64())
+
+        let r15 = f1_try_wrap() catch _e => {
+            StrBox { val: "" }
+        }
+        churn()
+        assert str.eq(r15.val, expected_64())
+
+        let r16 = f1_with_wrap()
+        churn()
+        assert str.eq(r16.val, expected_64())
+
+        assert str.eq(f1_non_aliasing_match().val, "2")
+        assert str.eq(f1_non_aliasing_match_var().val, "2")
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
+
+    // Non-aliasing `match tmp { "a" => "1", _ => "2" }` must still free `tmp` (bounded RSS).
+    var sum: i64 = 0
+    var before: i64 = 0
+    for i in 0..105000 {
+        if i == 5000 {
+            before = resident_kb()
+        }
+        sum += f1_non_aliasing_match().val.len() + f1_non_aliasing_match_var().val.len()
+    }
+    assert sum == 105000 * 2
+    if before > 0 {
+        let delta = resident_kb() - before
+        assert delta <= 256
+    }
+}
+
+test "final critical #2: escaping take tmp: str uses separate oslot across match, if, catch, coalesce, and StrBox" {
+    for _ in 0..16 {
+        let r1 = f2_take_match(str.repeat("abcdefgh", 8), 0)
+        churn()
+        assert str.eq(r1, expected_64())
+        assert str.eq(f2_take_match(str.repeat("abcdefgh", 8), 1), "static")
+
+        let r2 = f2_take_if(str.repeat("abcdefgh", 8), true)
+        churn()
+        assert str.eq(r2, expected_64())
+        assert str.eq(f2_take_if(str.repeat("abcdefgh", 8), false), "static")
+
+        let r3 = f2_take_catch(str.repeat("abcdefgh", 8), true)
+        churn()
+        assert str.eq(r3, expected_64())
+        assert str.eq(f2_take_catch(str.repeat("abcdefgh", 8), false), "ok")
+
+        let b1 = f2_take_box_match(str.repeat("abcdefgh", 8), 0)
+        churn()
+        assert str.eq(b1.val, expected_64())
+
+        let b2 = f2_take_box_if(str.repeat("abcdefgh", 8), true)
+        churn()
+        assert str.eq(b2.val, expected_64())
+
+        let b3 = f2_take_box_catch(str.repeat("abcdefgh", 8), true)
+        churn()
+        assert str.eq(b3.val, expected_64())
+
+        let b4 = f2_take_box_coalesce(str.repeat("abcdefgh", 8))
+        churn()
+        assert str.eq(b4.val, expected_64())
+
+        let r4 = f2_take_direct_id(str.repeat("abcdefgh", 8))
+        churn()
+        assert str.eq(r4, expected_64())
+
+        let b6 = f2_take_match_ident(str.repeat("abcdefgh", 8))
+        churn()
+        assert str.eq(b6.val, expected_64())
+
+        // Also test passing a local owned string into `take tmp: str`
+        let loc = str.repeat("abcdefgh", 8)
+        let r6 = f2_take_match(loc, 0)
+        churn()
+        assert str.eq(r6, expected_64())
+
+        assert f2_take_no_escape(str.repeat("abcdefgh", 8)) == 64
+    }
+
+    // Non-escaping `take tmp: str` stays zero-overhead and frees its argument (bounded RSS).
+    var sum: i64 = 0
+    var before: i64 = 0
+    for i in 0..105000 {
+        if i == 5000 {
+            before = resident_kb()
+        }
+        sum += f2_take_no_escape(str.repeat("abcdefgh", 8))
+    }
+    assert sum == 105000 * 64
+    if before > 0 {
+        let delta = resident_kb() - before
+        assert delta <= 256
+    }
+}
+
+test "final critical #3: guarded MF_OWNED_STR_MTH prevents freeing catch e.to_str()/e.finish() borrowed and rodata strings" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+    let ro_to_str = "static_rodata_err_to_str_0123456789abcdef0123456789abcdef"
+    let ro_finish = "static_rodata_err_finish_0123456789abcdef0123456789abcdef"
+
+    for _ in 0..32 {
+        assert f3_catch_bor_to_str(true, expected_64()) == 64
+        assert f3_catch_bor_to_str(false, "100000") == 6
+        assert f3_catch_bor_finish(true, expected_64()) == 64
+        assert f3_catch_bor_finish(false, "100000") == 6
+
+        assert f3_catch_static_to_str(true, ro_to_str) == ro_to_str.len()
+        assert f3_catch_static_to_str(false, "100000") == 6
+        assert f3_catch_static_finish(true, ro_finish) == ro_finish.len()
+        assert f3_catch_static_finish(false, "100000") == 6
+
+        assert f3_opt_catch_bor_to_str(true, expected_64()) == 64
+        assert f3_opt_catch_bor_to_str(false, "100000") == 6
+        f3_opt_catch_bor_discard(true)
+        assert f3_opt_catch_static_to_str(true, ro_to_str) == ro_to_str.len()
+        assert f3_opt_catch_static_to_str(false, "100000") == 6
+        f3_opt_catch_static_discard(true)
+
+        assert f3_nested_catch_bor_to_str(true, expected_64()) == 64
+        assert f3_nested_catch_bor_to_str(false, "100000") == 6
+        assert f3_nested_catch_static_to_str(true, ro_to_str) == ro_to_str.len()
+        assert f3_nested_catch_static_to_str(false, "100000") == 6
+        assert f3_nested_catch_bor_finish(true, expected_64()) == 64
+        assert f3_nested_catch_bor_finish(false, "100000") == 6
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
 }

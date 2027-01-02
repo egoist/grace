@@ -5779,7 +5779,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
                 if tmod >= 0 {
                     let nid = ml_resolve_member_sym(mut ml, tmod, fsym)
                     if nid >= 0 && g_n_kind[nid] == NK_STATIC {
-                        return g_ml_static_stype.get_or(ml_mod_mangle_sym(mut ml, tmod, fsym), 0)
+                        return g_ml_static_stype.get_or(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), 0)
                     }
                     return 0
                 }
@@ -5796,7 +5796,12 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
             if bb >= 0 && g_n_kind[bb] == NK_PATH && ml_loc_find_sym(mut ml, g_n_sym0[bb]) < 0 {
                 let tmod = mod_resolve_alias_sym(ml.cur_mod, g_n_sym0[bb])
                 if tmod >= 0 {
-                    let es = ml_mod_mangle_sym(mut ml, tmod, g_n_sym0[base])
+                    let en_nid = ml_resolve_member_sym(mut ml, tmod, g_n_sym0[base])
+                    let es = if en_nid >= 0 && g_n_kind[en_nid] == NK_ENUM {
+                        ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+                    } else {
+                        ml_mod_mangle_sym(mut ml, tmod, g_n_sym0[base])
+                    }
                     if g_ml_var_tag.contains(ml_pack2(es, fsym)) { return 0 - es }
                 }
             }
@@ -7120,18 +7125,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             ml.infer_owned = 0
             return LK_FLOAT
         }
-        let mfl = ml_mth_fl(msym)
-        if (mfl & MF_OWNED_STR_MTH) != 0 ||
-            (lk_is_str(rk) && (mfl & MF_STR_OWNED_MTH) != 0) ||
-            (rk == LK_REGEX && msym == SYM_REPLACE_ALL)
-        {
-            ml.infer_owned = 1
-            return LK_OWNED_STR
-        }
-        if (rk == LK_STRVEC && (msym == SYM_GET || msym == SYM_POP)) ||
-            (rk == LK_DICT && (msym == SYM_GET || msym == SYM_GET_OR)) ||
-            (rk == LK_REGEX && (msym == SYM_FIND || msym == SYM_GROUP))
-        {
+        if ml_builtin_method_owns_str(mut ml, rk, msym) {
             ml.infer_owned = 1
             return LK_OWNED_STR
         }
@@ -7139,7 +7133,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             ml.infer_owned = 1
             return LK_UINODE
         }
-        if (mfl & MF_BOOL_MTH) != 0 {
+        if (ml_mth_fl(msym) & MF_BOOL_MTH) != 0 {
             ml.infer_owned = 0
             return LK_BOOL
         }
@@ -15859,6 +15853,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
         if rty >= 0 && g_n_kind[rty] == NK_TY_REFINED && g_n_i1[rty] >= 0 { has_ens = 1 }
     }
     var has_ref_param: i64 = 0
+    var has_take_str = false
     var j = 0
     var i = 0
     let fcl = ast_clen(f)
@@ -15897,7 +15892,10 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
                     ml_drop_push_ex(mut ml, psym, LK_OWNED_STR, slot, 0, -1, 1)
                 } else if is_take_p && !is_drop_self && !ml_ret_var_has(mut ml, psym) {
                     if kind == LK_OWNED_STR {
-                        if !ml_own_on(ml) || !ml_needs_own_slot(ml, psym) { ml_drop_push_ex(mut ml, psym, kind, slot, 0, -1, 1) }
+                        if !ml_own_on(ml) || !ml_needs_own_slot(ml, psym) {
+                            ml_drop_push_ex(mut ml, psym, kind, slot, 0, -1, 1)
+                            if ml_own_on(ml) { has_take_str = true }
+                        }
                     } else { ml_own_local(mut ml, mut m, ml.loc_kind.len() - 1) }
                 } else if asg_p {
                     // Starts out borrowed, but owns whatever is assigned to it
@@ -15925,6 +15923,25 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
             if g_chk_ran == 0 || g_verify_proofs != 0 || !g_ens_proved_fns.contains(f) { has_ens = 1 }
         }
         i += 1
+    }
+    // Escaping `take` string parameters need a separate ownership slot (like `shared_text`
+    // in `ml_emit_stmt_nll_inner`) so `ml_text_entry` recognizes them and `ml_share_text`
+    // can null the drop slot without clobbering `loc_slot`.
+    if has_take_str {
+        var di: i64 = ml.drop_base
+        while di < ml.drop_kind.len() {
+            let psym: i64 = ml.drop_sym[di]
+            let li = ml_loc_find_sym(mut ml, psym)
+            if li >= 0 && ml.loc_kind[li] == LK_OWNED_STR && ml.drop_kind[di] == LK_OWNED_STR &&
+                ml.drop_slot[di] == ml.loc_slot[li] && ml_may_keep(mut ml, body, psym, 0, false, false)
+            {
+                let oslot = ml_alloc_slot(mut ml, mut m, 8, 8)
+                let pv = ml_load_slot(mut ml, mut m, ml.loc_slot[li], ml.loc_mty[li], 0)
+                ml_store_slot(mut ml, mut m, oslot, MT_PTR, 0, ml_ensure_ty(mut ml, mut m, pv, MT_PTR))
+                ml.drop_slot[di] = oslot
+            }
+            di += 1
+        }
     }
     ml.fn_ast = if test_body { -1 } else { f }
     ml.ret_ty = if test_body { -1 } else { g_n_i1[f] }
@@ -20599,6 +20616,18 @@ fn ml_arg_text_temp(mut ml: MlCtx, e: i64, sym: i64, recv: i64, i: i64) -> bool 
     (k == NK_CALL || k == NK_METHOD_CALL || k == NK_INTERP_STR || k == NK_INDEX || k == NK_BINARY) && ml_infer_expr_kind(mut ml, a) == LK_OWNED_STR && ml.infer_owned != 0
 }
 
+fn ml_pat_binds_whole(pat: i64) -> bool {
+    if pat < 0 { return false }
+    let pk: i64 = g_n_kind[pat]
+    if pk == NK_PAT_IDENT { return g_n_sym0[pat] != SYM_UNDERSCORE }
+    if pk == NK_PAT_OR {
+        for i in 0..ast_clen(pat) {
+            if ml_pat_binds_whole(ast_child(pat, i)) { return true }
+        }
+    }
+    false
+}
+
 // Something else may have the text of `e` from now on, so the locals that it may come from no longer free it.
 fn ml_share_text(mut ml: MlCtx, mut m: MirMod, e: i64) {
     if e < 0 { return }
@@ -20607,7 +20636,23 @@ fn ml_share_text(mut ml: MlCtx, mut m: MirMod, e: i64) {
     if k == NK_BLOCK { ml_share_text(mut ml, mut m, g_n_i0[e]) }
     if k == NK_IF { ml_share_text(mut ml, mut m, g_n_i1[e]); ml_share_text(mut ml, mut m, g_n_i2[e]) }
     if k == NK_CATCH { ml_share_text(mut ml, mut m, g_n_i0[e]); ml_share_text(mut ml, mut m, g_n_i1[e]) }
-    if k == NK_MATCH { for i in 0..ast_clen(e) { ml_share_text(mut ml, mut m, g_n_i2[ast_child(e, i)]) } }
+    if k == NK_BINARY && g_n_i0[e] == BOP_COALESCE {
+        ml_share_text(mut ml, mut m, g_n_i1[e])
+        ml_share_text(mut ml, mut m, g_n_i2[e])
+    }
+    if k == NK_TRY || k == NK_WITH || k == NK_HANDLE || k == NK_COMPTIME {
+        ml_share_text(mut ml, mut m, g_n_i0[e])
+    }
+    if k == NK_UNARY { ml_share_text(mut ml, mut m, g_n_i1[e]) }
+    if k == NK_MATCH {
+        var binds_scr = false
+        for i in 0..ast_clen(e) {
+            let arm = ast_child(e, i)
+            if ml_pat_binds_whole(g_n_i0[arm]) { binds_scr = true }
+            ml_share_text(mut ml, mut m, g_n_i2[arm])
+        }
+        if binds_scr { ml_share_text(mut ml, mut m, g_n_i0[e]) }
+    }
 }
 
 // Frees text passed straight to a call that only reads it.
@@ -20703,6 +20748,9 @@ fn ml_emit_match(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         dm_base = ml.drop_kind.len()
         if ml.terminated == 0 {
             if scr_movable || (track && g_n_kind[pat] == NK_PAT_IDENT) { ml_take_payloads(mut ml, mut m, pat, v, scr, scr_en, scr_tmp_slot, -1, 0, mark, arm_body, match_res_owned || ml_gives(ml, h), -1) }
+            if track && ml_gives(ml, h) && lk_is_str(lk) && lk_is_str(kind) && ml_pat_binds_whole(pat) {
+                ml_share_text(mut ml, mut m, scr)
+            }
             var value = ml_emit_tail(mut ml, mut m, arm_body, h)
             if !gone && kind == LK_OWNED_STR && ml_lit_text(arm_body) { value = ml_own_text(mut ml, mut m, arm_body, value, false) }
             let arm_skip = if match_res_owned { ml_tail_path_sym(arm_body) } else { 0 }
