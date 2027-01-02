@@ -92,6 +92,7 @@ const OPEN_ALWAYS: i64 = 4
 const FILE_ATTRIBUTE_NORMAL: i64 = 128
 const FILE_ATTRIBUTE_DIRECTORY: i64 = 16
 const FILE_ATTRIBUTE_REPARSE_POINT: i64 = 1024
+const REPARSE_TAG_NAME_SURROGATE: i64 = 0x20000000
 const FILE_FLAG_BACKUP_SEMANTICS: i64 = 0x02000000
 const FILE_FLAG_OPEN_REPARSE_POINT: i64 = 0x00200000
 const FILE_TYPE_DISK: i64 = 1
@@ -265,18 +266,48 @@ fn final_path(h: i64) -> str {
     found
 }
 
+// Whether the last component of `path` is a symbolic link or junction, also when it leads nowhere.
+// Other reparse points, such as app execution aliases and cloud files, do not name another path.
+fn is_link(path: str) -> bool {
+    // `link:stream` goes through the link too
+    let root = root_len(path)
+    var end = component_start(path, root, str.len(path))
+    while end < str.len(path) && str.byte_at(path, end) != 58 { end += 1 }
+    if end <= root { return false }
+    let p = wide_path(str.slice(path, 0, end))
+    if p == 0 { return false }
+    let attrs = win_u32(GetFileAttributesW(p))
+    var link = false
+    if attrs != INVALID_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let data = Bytes.zeroed(592) // WIN32_FIND_DATAW
+        let search = FindFirstFileW(p, bytes_data(data))
+        if search == -1 {
+            link = true
+        } else {
+            link = (__mem.load_u32(bytes_data(data), 36) & REPARSE_TAG_NAME_SURROGATE) != 0
+            let _ = FindClose(search)
+        }
+    }
+    grace_free(p)
+    link
+}
+
 // As on other systems, links are resolved for as much of the path as exists.
-// Returns "" when Windows gives up on the links: a path that still names one is not where it leads.
+// Returns "" when Windows gives up on the links (`ERROR_CANT_RESOLVE_FILENAME`) or when
+// a link cannot be opened: a path that still names an unexpanded link is not where it leads,
+// and a write through a dangling link may create its target outside a root.
 pub fn grace_fs_abs_path(path: str) -> str {
     let full = lexical_abs(path)
     let root = root_len(full)
     var end = str.len(full)
     while end > 0 {
-        let h = open_target(str.slice(full, 0, end))
+        let sub = str.slice(full, 0, end)
+        let h = open_target(sub)
         if h == 0 - ERROR_CANT_RESOLVE_FILENAME { return dup_str("") }
         let found = if h > 0 { final_path(h) } else { dup_str("") }
         if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
         if end <= root { break }
+        if is_link(sub) { return dup_str("") }
         end -= 1
         while end > root && !sep(str.byte_at(full, end)) { end -= 1 }
     }
@@ -941,9 +972,8 @@ pub fn grace_fs_remove_all(path: str) -> i64 {
     var i = end
     while i > start && (str.byte_at(path, i - 1) == 46 || str.byte_at(path, i - 1) == 32) { i -= 1 }
     if i == start { return 0 }
-    let given = str.slice(path, 0, end)
-    var abs = grace_fs_abs_path(given)
-    if str.len(abs) == 0 { abs = lexical_abs(given) } // a link that leads nowhere can still be removed
+    // Keep the name of a link: it is removed itself, never what it leads to.
+    let abs = lexical_abs(str.slice(path, 0, end))
     if str.len(abs) <= root_len(abs) { return 0 }
     if remove_tree(abs) { 1 } else { 0 }
 }

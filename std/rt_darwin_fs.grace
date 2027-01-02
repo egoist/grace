@@ -84,6 +84,7 @@ extern "C" {
 
 const AT_FDCWD: i64 = -2
 const AT_SYMLINK_NOFOLLOW: i64 = 0x20
+const MAX_SYMLINKS: i64 = 32 // MAXSYMLINKS
 const AT_REMOVEDIR: i64 = 0x80
 const O_RDONLY: i64 = 0
 const O_WRONLY: i64 = 1
@@ -579,7 +580,7 @@ pub fn fs_symlink(target: str, linkpath: str) -> bool {
 pub fn fs_read_link(path: str) -> str {
     var buf = Bytes.zeroed(4096)
     let n = readlink(__mem.ptr_of(path), bytes_data(buf), 4096)
-    if n <= 0 { return dup_str("") }
+    if n <= 0 || n >= 4096 { return dup_str("") }
     buf.slice_str(0, n)
 }
 
@@ -732,8 +733,19 @@ pub fn grace_fs_remove_all(path: str) -> i64 {
     0
 }
 
-/// Resolves links for as much of `path` as exists. Returns `""` when the system gives up on them
-/// (`ELOOP`): a path that still names a link is not where it leads.
+fn push_parts_reversed(path: str, mut out: StrVec) {
+    let parts = str.split(path, "/")
+    var i = parts.len()
+    while i > 0 {
+        i -= 1
+        out.push(parts.get(i))
+    }
+}
+
+/// Resolves links for as much of `path` as exists, following dangling links to their missing
+/// target. Returns `""` when the system gives up on them (`ELOOP`) or when expanding dangling
+/// links exceeds `MAX_SYMLINKS` (32) or fails to read a link target: a path that still names a
+/// link is not where it leads.
 pub fn grace_fs_abs_path(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let buf = __mem.stack_alloc(4096)
@@ -741,22 +753,32 @@ pub fn grace_fs_abs_path(path: str) -> str {
     if last_error() == ELOOP { return dup_str("") }
     // Output paths often have missing parents. Resolve existing components
     // (including /tmp -> /private/tmp) and normalize the remainder lexically.
+    // realpath also fails on a dangling link, but a write through it creates
+    // its target: follow it, or answer "" when it leads nowhere.
     var base = if str.starts_with(path, "/") { dup_str("/") } else { grace_sys_cwd() }
-    let parts = str.split(path, "/")
-    var i: i64 = 0
-    while i < parts.len() {
-        let part = parts.get(i)
-        i += 1
+    var pending = StrVec.new()
+    push_parts_reversed(path, mut pending)
+    var followed: i64 = 0
+    while pending.len() > 0 {
+        let part = pending.pop()
         if str.len(part) == 0 || str.eq(part, ".") { continue }
         if str.eq(part, "..") {
             base = grace_fs_path_parent(base)
+            continue
+        }
+        let next = grace_fs_path_join(base, part)
+        if realpath(__mem.ptr_of(next), buf) != 0 {
+            base = copy_cstr(buf)
+        } else if last_error() == ELOOP {
+            return dup_str("")
+        } else if grace_fs_is_symlink(next) != 0 {
+            let target = fs_read_link(next)
+            followed += 1
+            if str.len(target) == 0 || followed > MAX_SYMLINKS { return dup_str("") }
+            if str.starts_with(target, "/") { base = dup_str("/") }
+            push_parts_reversed(target, mut pending)
         } else {
-            base = grace_fs_path_join(base, part)
-            if realpath(__mem.ptr_of(base), buf) != 0 {
-                base = copy_cstr(buf)
-            } else if last_error() == ELOOP {
-                return dup_str("")
-            }
+            base = next
         }
     }
     base
