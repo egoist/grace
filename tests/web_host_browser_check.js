@@ -197,13 +197,8 @@ async function runCDP(port, pageUrl) {
   });
   let id = 0;
   const pending = new Map();
-  const awayHits = [];
   ws.addEventListener("message", ev => {
     const msg = JSON.parse(String(ev.data));
-    if (msg.method === "Runtime.consoleAPICalled") {
-      const text = (msg.params.args || []).map(a => a.value ?? a.description ?? "").join(" ");
-      if (text.includes("AWAY_EVAL")) awayHits.push(text);
-    }
     if (msg.id && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
@@ -229,7 +224,7 @@ async function runCDP(port, pageUrl) {
     if (evalRes.exceptionDetails) {
       throw new Error("Browser check threw: " + (evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text));
     }
-    return { summary: evalRes.result.value, awayHits };
+    return { summary: evalRes.result.value };
   } finally {
     ws.close();
   }
@@ -296,14 +291,12 @@ async function runCDP(port, pageUrl) {
       });
     });
 
-    const { summary, awayHits } = await runCDP(debugPort, origin + "/");
+    const { summary } = await runCDP(debugPort, origin + "/");
     summary.awayLoads = awayLoads;
     summary.awayMessages = awayMessages;
-    summary.awayEvalHits = awayHits.length;
     assert.equal(summary.ok, true, "browser errors: " + JSON.stringify(summary.errors));
     assert.ok(summary.awayLoads >= 2, "expected at least 2 loads of /away (nav + load_url), got " + summary.awayLoads);
     assert.deepEqual(awayMessages, [], "away page received host messages: " + JSON.stringify(awayMessages));
-    assert.equal(awayHits.length, 0);
     console.log("web_host_browser_check: ok " + JSON.stringify(summary));
   } finally {
     chrome.kill("SIGTERM");

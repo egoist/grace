@@ -8,12 +8,12 @@ Grace is self-hosted: the compiler in `compiler/` is written in Grace and builds
 sh bootstrap/build.sh                     # verify seed SHA-256 and build ./build/grace
 sh bootstrap/build.sh --verify            # self-compilation fixed point + full host test suite
 ./build/grace check site/app.grace        # embedded specification docs
-sh tools/ci_check.sh                      # fmt, lint, audit --strict-ffi, LSP smoke, diff-fuzz
+sh tools/ci_check.sh                      # fmt, lint, audit --strict-ffi, LSP smoke, diff-fuzz, Node bridge suite
 sh tools/verify_cross.sh                  # all target executable formats
 sh tools/verify_target_run.sh             # execute binaries on available targets
 ```
 
-`bootstrap/build.sh --verify` verifies `stage2 == stage3` byte-for-byte, so any change to the compiler or embedded stdlib must reach a self-hosting fixed point. `tools/ci_check.sh` also runs `tools/lsp_smoke.py` and `tools/diff_fuzz.py`.
+`bootstrap/build.sh --verify` verifies `stage2 == stage3` byte-for-byte, so any change to the compiler or embedded stdlib must reach a self-hosting fixed point. `tools/ci_check.sh` also runs `tools/lsp_smoke.py`, `tools/diff_fuzz.py`, and `node tests/web_host_bridge_tests.js` (requires Node.js).
 
 ## Where code lives
 
