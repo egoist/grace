@@ -2884,9 +2884,6 @@ pub fn grace_sys_exec_capture_stdin(argv: StrVec, stdin_data: str) -> i64 {
     g_last_stdout = ""
     g_last_stderr = ""
     if argv.len() <= 0 { return -1 }
-    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
-        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
-    }
     var in_buf = Bytes.with_capacity(str.len(stdin_data))
     in_buf.push_str(stdin_data)
     let empty_k = StrVec.new()
@@ -2902,9 +2899,6 @@ pub fn grace_sys_exec_capture(argv: StrVec) -> i64 {
     g_last_stdout = ""
     g_last_stderr = ""
     if argv.len() <= 0 { return -1 }
-    if grace_cap_proc_check(argv.get(0) as i64) == 0 {
-        grace_trap("capability_denied" as i64, "process binary blocked by proc.allow_bins" as i64)
-    }
     let empty_in = Bytes.new()
     let empty_k = StrVec.new()
     let empty_v = StrVec.new()

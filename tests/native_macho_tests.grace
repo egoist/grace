@@ -121,7 +121,7 @@ test "Mach-O is a reproducible signed ARM64 PIE with a protected page zero and a
     assert b.read_u32_le(command(b, 0x19, "__DATA") + 60) == 3
     assert b.read_u32_le(command(b, 0x19, "__LINKEDIT") + 60) == 1
     let tls = section(b, "__DATA", "__bss")
-    assert((b.read_u64_le(tls + 32) & 63) == 0 && b.read_u64_le(tls + 40) == 64)
+    assert((b.read_u64_le(tls + 32) & 63) == 0 && b.read_u64_le(tls + 40) == 80)
     assert b.read_u32_le(tls + 64) == 1 && b.read_u32_le(tls + 48) == 0
     let start = b.read_u64_le(command(b, 0x80000028, "") + 8)
     assert start >= pos && start == b.read_u32_le(section(b, "__TEXT", "__text") + 48)
@@ -191,7 +191,7 @@ test "Mach-O binds exact C names once, rebases only pointers and patches calls a
     assert address(b, body + 4) == 0x100000000 + body
     assert address(b, body + 12) == ro_va + 2
     assert address(b, body + 20) == 0x100000000 + data + 200
-    assert address(b, body + 28) == bss + 64 + 1048568
+    assert address(b, body + 28) == bss + 80 + 1048568
     assert b.read_u32_le(body + 36) == 0x97fffff7 // bl helper
     assert b.read_u32_le(body + 40) == 0x94000003 // bl _write
     assert b.read_u32_le(body + 44) == 0x94000005 // bl ___error
@@ -413,7 +413,7 @@ test "Intel Mach-O emits a signed PIE with RIP-relative calls, data and non-lazy
     assert rip_target(b, body + a.rel_pos[0]) == 0x100000000 + body
     assert rip_target(b, body + a.rel_pos[1]) == ro_va + 2
     assert rip_target(b, body + a.rel_pos[2]) == 0x100000000 + data
-    assert rip_target(b, body + a.rel_pos[3]) == tls + 64 + 1048568
+    assert rip_target(b, body + a.rel_pos[3]) == tls + 80 + 1048568
     assert rip_target(b, body + a.rel_pos[4]) == 0x100000000 + body
     assert b.read_u64_le(data) == ro_va
     for i in 0..4 {

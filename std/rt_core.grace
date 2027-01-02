@@ -4122,25 +4122,16 @@ pub fn grace_regex_ro_is_match(bc_ptr: i64, bc_len: i64, s: i64) -> i64 {
 // ===========================================================================
 // Non-escalatable intersection stack: a key/bin/host is permitted ONLY if it
 // appears in EVERY active enclosing frame (child scopes can only narrow!).
-// Each thread has its own stack. `grace_thread_spawn` copies the parent's
-// active frames; the copy is released when the thread returns. A shared LIFO
-// would let one thread pop another's frame. Inactive checks return before
-// walking frames: no registered state, or `depth == 0`, is one load.
+// The optional state pointer lives in this thread's TLS record. Depth is the
+// vector length. An inactive check is one load of that pointer. There is no
+// shared registry, so a trap during allocation cannot re-enter a lock.
+// `grace_thread_spawn` copies the parent's active frames; the copy is released
+// when the thread returns.
 
-const CAP_ENV_DEPTH: i64  = 0
-const CAP_ENV_STK: i64    = 8
-const CAP_PROC_DEPTH: i64 = 16
-const CAP_PROC_STK: i64   = 24
-const CAP_NET_DEPTH: i64  = 32
-const CAP_NET_STK: i64    = 40
-const CAP_STATE_SIZE: i64 = 48
-
-static mut g_cap_lock: i64    = 0
-static mut g_cap_t0: i64      = 0
-static mut g_cap_t0_tls: i64  = 0
-static mut g_cap_count: i64   = 0
-static mut g_cap_dir_tls: i64 = 0
-static mut g_cap_dir_cap: i64 = 0
+const CAP_ENV_STK: i64    = 0
+const CAP_PROC_STK: i64   = 8
+const CAP_NET_STK: i64    = 16
+const CAP_STATE_SIZE: i64 = 24
 
 fn rt_cap_csv_contains(csv_ptr: i64, item_ptr: i64) -> i64 {
     if csv_ptr == 0 || item_ptr == 0 { return 0 }
@@ -4185,90 +4176,22 @@ fn rt_cap_dup_cstr(p: i64) -> i64 {
     dst
 }
 
-fn rt_cap_lock() {
-    while __atomic.xchg(__mem.addr_of(g_cap_lock), 1) != 0 {
-        __atomic.pause()
-    }
-}
-
-fn rt_cap_unlock() {
-    __atomic.store(__mem.addr_of(g_cap_lock), 0, 3)
-}
-
-fn rt_cap_publish_t0(tls: i64, st: i64) {
-    __atomic.store(__mem.addr_of(g_cap_t0_tls), tls, 3)
-    __atomic.store(__mem.addr_of(g_cap_t0), st, 3)
-}
-
-fn rt_cap_find_locked(tls: i64) -> i64 {
-    let t0 = __atomic.load(__mem.addr_of(g_cap_t0), 2)
-    if t0 != 0 && tls == __atomic.load(__mem.addr_of(g_cap_t0_tls), 2) { return t0 }
-    var i: i64 = 0
-    while i < g_cap_count {
-        let p = g_cap_dir_tls + i * 16
-        if __mem.load_i64(p, 0) == tls { return __mem.load_i64(p, 8) }
-        i += 1
-    }
-    0
-}
-
-fn rt_cap_register_locked(tls: i64, st: i64) {
-    if __atomic.load(__mem.addr_of(g_cap_t0), 2) == 0 {
-        rt_cap_publish_t0(tls, st)
-        return
-    }
-    if g_cap_count >= g_cap_dir_cap {
-        let ncap = if g_cap_dir_cap == 0 { 8 } else { g_cap_dir_cap * 2 }
-        let ntbl = grace_calloc(ncap, 16)
-        if g_cap_dir_tls != 0 && g_cap_count > 0 {
-            __mem.memcpy(ntbl, g_cap_dir_tls, g_cap_count * 16)
-            grace_free(g_cap_dir_tls)
-        }
-        g_cap_dir_tls = ntbl
-        g_cap_dir_cap = ncap
-    }
-    let p = g_cap_dir_tls + g_cap_count * 16
-    __mem.store_i64(p, 0, tls)
-    __mem.store_i64(p, 8, st)
-    g_cap_count += 1
-    __atomic.store(__mem.addr_of(g_cap_count), g_cap_count, 3)
-}
-
-fn rt_cap_unregister_locked(tls: i64) -> i64 {
-    let t0 = __atomic.load(__mem.addr_of(g_cap_t0), 2)
-    if t0 != 0 && tls == __atomic.load(__mem.addr_of(g_cap_t0_tls), 2) {
-        rt_cap_publish_t0(0, 0)
-        return t0
-    }
-    var i: i64 = 0
-    while i < g_cap_count {
-        let p = g_cap_dir_tls + i * 16
-        if __mem.load_i64(p, 0) == tls {
-            let st = __mem.load_i64(p, 8)
-            let last = g_cap_count - 1
-            if i != last {
-                let src = g_cap_dir_tls + last * 16
-                __mem.store_i64(p, 0, __mem.load_i64(src, 0))
-                __mem.store_i64(p, 8, __mem.load_i64(src, 8))
-            }
-            g_cap_count = last
-            __atomic.store(__mem.addr_of(g_cap_count), g_cap_count, 3)
-            return st
-        }
-        i += 1
-    }
-    0
+fn rt_cap_slot() -> i64 {
+    let tls = __cpu.thread_ptr()
+    if tls == 0 { return 0 }
+    tls + RT_CAP_STATE
 }
 
 fn rt_cap_current() -> i64 {
-    let tls = __cpu.thread_ptr()
-    let t0 = __atomic.load(__mem.addr_of(g_cap_t0), 2)
-    if t0 != 0 && tls == __atomic.load(__mem.addr_of(g_cap_t0_tls), 2) { return t0 }
-    if __atomic.load(__mem.addr_of(g_cap_count), 2) == 0 { return 0 }
-    rt_cap_lock()
-    let st = rt_cap_find_locked(tls)
-    rt_cap_unlock()
-    st
+    let slot = rt_cap_slot()
+    if slot == 0 { return 0 }
+    __mem.load_i64(slot, 0)
+}
+
+fn rt_cap_store(st: i64) {
+    let slot = rt_cap_slot()
+    if slot == 0 { return }
+    __mem.store_i64(slot, 0, st)
 }
 
 fn rt_cap_new_state() -> i64 {
@@ -4283,16 +4206,7 @@ fn rt_cap_ensure() -> i64 {
     let have = rt_cap_current()
     if have != 0 { return have }
     let st = rt_cap_new_state()
-    let tls = __cpu.thread_ptr()
-    rt_cap_lock()
-    let again = rt_cap_find_locked(tls)
-    if again != 0 {
-        rt_cap_unlock()
-        rt_cap_free_state(st)
-        return again
-    }
-    rt_cap_register_locked(tls, st)
-    rt_cap_unlock()
+    rt_cap_store(st)
     st
 }
 
@@ -4316,52 +4230,59 @@ fn rt_cap_free_state(st: i64) {
     grace_free(st)
 }
 
-fn rt_cap_copy_stack(src: i64, depth: i64) -> i64 {
+fn rt_cap_copy_stack(src: i64) -> i64 {
     let dst = grace_vec_new()
+    if src == 0 { return dst }
+    let n = grace_vec_len(src)
     var i: i64 = 0
-    while i < depth {
+    while i < n {
         grace_vec_push(dst, rt_cap_dup_cstr(grace_vec_get_unchecked(src, i)))
         i += 1
     }
     dst
 }
 
+fn rt_cap_stack_len(st: i64, off: i64) -> i64 {
+    if st == 0 { return 0 }
+    grace_vec_len(__mem.load_i64(st, off))
+}
+
 fn rt_cap_snapshot_current() -> i64 {
     let src = rt_cap_current()
     if src == 0 { return 0 }
-    let ed = __mem.load_i64(src, CAP_ENV_DEPTH)
-    let pd = __mem.load_i64(src, CAP_PROC_DEPTH)
-    let nd = __mem.load_i64(src, CAP_NET_DEPTH)
-    if ed == 0 && pd == 0 && nd == 0 { return 0 }
+    if rt_cap_stack_len(src, CAP_ENV_STK) == 0 && rt_cap_stack_len(src, CAP_PROC_STK) == 0 && rt_cap_stack_len(src, CAP_NET_STK) == 0 {
+        return 0
+    }
     let dst = grace_calloc(1, CAP_STATE_SIZE)
-    __mem.store_i64(dst, CAP_ENV_DEPTH, ed)
-    __mem.store_i64(dst, CAP_PROC_DEPTH, pd)
-    __mem.store_i64(dst, CAP_NET_DEPTH, nd)
-    __mem.store_i64(dst, CAP_ENV_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_ENV_STK), ed))
-    __mem.store_i64(dst, CAP_PROC_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_PROC_STK), pd))
-    __mem.store_i64(dst, CAP_NET_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_NET_STK), nd))
+    __mem.store_i64(dst, CAP_ENV_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_ENV_STK)))
+    __mem.store_i64(dst, CAP_PROC_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_PROC_STK)))
+    __mem.store_i64(dst, CAP_NET_STK, rt_cap_copy_stack(__mem.load_i64(src, CAP_NET_STK)))
     dst
 }
 
 fn rt_cap_adopt(snap: i64) {
     if snap == 0 { return }
-    let tls = __cpu.thread_ptr()
-    rt_cap_lock()
-    let old = rt_cap_unregister_locked(tls)
-    rt_cap_register_locked(tls, snap)
-    rt_cap_unlock()
+    let old = rt_cap_current()
+    rt_cap_store(snap)
     if old != 0 && old != snap { rt_cap_free_state(old) }
 }
 
 fn rt_cap_release_current() {
-    let tls = __cpu.thread_ptr()
-    rt_cap_lock()
-    let st = rt_cap_unregister_locked(tls)
-    rt_cap_unlock()
+    let st = rt_cap_current()
+    rt_cap_store(0)
     rt_cap_free_state(st)
 }
 
-fn rt_cap_push(depth_off: i64, stk_off: i64, csv: i64) {
+fn rt_cap_drop_if_idle(st: i64) {
+    if st == 0 { return }
+    if rt_cap_stack_len(st, CAP_ENV_STK) != 0 || rt_cap_stack_len(st, CAP_PROC_STK) != 0 || rt_cap_stack_len(st, CAP_NET_STK) != 0 {
+        return
+    }
+    rt_cap_store(0)
+    rt_cap_free_state(st)
+}
+
+fn rt_cap_push(stk_off: i64, csv: i64) {
     let st = rt_cap_ensure()
     var stk = __mem.load_i64(st, stk_off)
     if stk == 0 {
@@ -4369,26 +4290,24 @@ fn rt_cap_push(depth_off: i64, stk_off: i64, csv: i64) {
         __mem.store_i64(st, stk_off, stk)
     }
     grace_vec_push(stk, rt_cap_dup_cstr(csv))
-    __mem.store_i64(st, depth_off, __mem.load_i64(st, depth_off) + 1)
 }
 
-fn rt_cap_pop(depth_off: i64, stk_off: i64) {
+fn rt_cap_pop(stk_off: i64) {
     let st = rt_cap_current()
     if st == 0 { return }
-    let depth = __mem.load_i64(st, depth_off)
-    if depth <= 0 { return }
-    __mem.store_i64(st, depth_off, depth - 1)
-    let s = grace_vec_pop(__mem.load_i64(st, stk_off))
+    let stk = __mem.load_i64(st, stk_off)
+    if grace_vec_len(stk) <= 0 { return }
+    let s = grace_vec_pop(stk)
     if s != 0 { grace_free(s) }
+    rt_cap_drop_if_idle(st)
 }
 
-fn rt_cap_check(depth_off: i64, stk_off: i64, item: i64) -> i64 {
+fn rt_cap_check(stk_off: i64, item: i64) -> i64 {
     let st = rt_cap_current()
     if st == 0 { return 1 }
-    let depth = __mem.load_i64(st, depth_off)
-    if depth == 0 { return 1 }
     let stk = __mem.load_i64(st, stk_off)
-    if stk == 0 { return 0 }
+    let depth = grace_vec_len(stk)
+    if depth == 0 { return 1 }
     var i: i64 = 0
     while i < depth {
         if rt_cap_csv_contains(grace_vec_get_unchecked(stk, i), item) == 0 { return 0 }
@@ -4397,14 +4316,14 @@ fn rt_cap_check(depth_off: i64, stk_off: i64, item: i64) -> i64 {
     1
 }
 
-pub fn grace_cap_env_push(keys_csv: i64) { rt_cap_push(CAP_ENV_DEPTH, CAP_ENV_STK, keys_csv) }
-pub fn grace_cap_env_pop() { rt_cap_pop(CAP_ENV_DEPTH, CAP_ENV_STK) }
-pub fn grace_cap_env_check(key_ptr: i64) -> i64 { rt_cap_check(CAP_ENV_DEPTH, CAP_ENV_STK, key_ptr) }
+pub fn grace_cap_env_push(keys_csv: i64) { rt_cap_push(CAP_ENV_STK, keys_csv) }
+pub fn grace_cap_env_pop() { rt_cap_pop(CAP_ENV_STK) }
+pub fn grace_cap_env_check(key_ptr: i64) -> i64 { rt_cap_check(CAP_ENV_STK, key_ptr) }
 
-pub fn grace_cap_proc_push(bins_csv: i64) { rt_cap_push(CAP_PROC_DEPTH, CAP_PROC_STK, bins_csv) }
-pub fn grace_cap_proc_pop() { rt_cap_pop(CAP_PROC_DEPTH, CAP_PROC_STK) }
-pub fn grace_cap_proc_check(bin_ptr: i64) -> i64 { rt_cap_check(CAP_PROC_DEPTH, CAP_PROC_STK, bin_ptr) }
+pub fn grace_cap_proc_push(bins_csv: i64) { rt_cap_push(CAP_PROC_STK, bins_csv) }
+pub fn grace_cap_proc_pop() { rt_cap_pop(CAP_PROC_STK) }
+pub fn grace_cap_proc_check(bin_ptr: i64) -> i64 { rt_cap_check(CAP_PROC_STK, bin_ptr) }
 
-pub fn grace_cap_net_push(hosts_csv: i64) { rt_cap_push(CAP_NET_DEPTH, CAP_NET_STK, hosts_csv) }
-pub fn grace_cap_net_pop() { rt_cap_pop(CAP_NET_DEPTH, CAP_NET_STK) }
-pub fn grace_cap_net_check(host_ptr: i64) -> i64 { rt_cap_check(CAP_NET_DEPTH, CAP_NET_STK, host_ptr) }
+pub fn grace_cap_net_push(hosts_csv: i64) { rt_cap_push(CAP_NET_STK, hosts_csv) }
+pub fn grace_cap_net_pop() { rt_cap_pop(CAP_NET_STK) }
+pub fn grace_cap_net_check(host_ptr: i64) -> i64 { rt_cap_check(CAP_NET_STK, host_ptr) }

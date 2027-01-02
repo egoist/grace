@@ -530,6 +530,16 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = sys.exec_argv(av)\n" +
         "    }\n}\n")
     assert_capability_denied(run_grace2("run", p_argv))
+    let p_miss = fs.path_join(dir, "proc_missing.grace")
+    let _ = fs.write_text(p_miss,
+        "use std.sys\nfn main() with Process {\n" +
+        "    with proc.allow_bins([\"true\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"grace-no-such-bin\")\n" +
+        "        let code = sys.exec_argv(av)\n" +
+        "        let _ = code\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_miss))
     let p_cap = fs.path_join(dir, "proc_capture.grace")
     let _ = fs.write_text(p_cap,
         proc_head +
@@ -618,6 +628,14 @@ test "wave4: proc and net capability checks before resolution" {
     let p_lit = fs.path_join(dir, "dns_literal.grace")
     let _ = fs.write_text(p_lit, net_head + "        let _ = net_dns_resolve_v4(\"1.2.3.4\")\n" + net_tail)
     assert_capability_denied(run_grace2("run", p_lit))
+    let p_empty = fs.path_join(dir, "dns_empty.grace")
+    let _ = fs.write_text(p_empty,
+        "use std.rt_net_http.*\nfn main() with Net {\n" +
+        "    with net.allow_hosts([\"example.com\"]) {\n" +
+        "        let _ = net_dns_resolve_v4(\"\")\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_empty))
     let p_udp = fs.path_join(dir, "udp_connect.grace")
     let _ = fs.write_text(p_udp,
         net_head +
@@ -636,6 +654,26 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = grace_http_client_request(\"GET\", \"http://example.com/\", \"\", \"\", \"\")\n" +
         net_tail)
     assert_capability_denied(run_grace2("run", p_http))
+    let p_pool = fs.path_join(dir, "http_pool.grace")
+    let _ = fs.write_text(p_pool,
+        "use std.http.{HttpServer, Request, Response}\nuse std.rt_net_http.*\nuse std.str\nfn main() with Net {\n" +
+        "    var srv = HttpServer.new()\n" +
+        "    srv.get(\"/ok\", |_req: Request| -> Response { Response.text(200, \"ok\") })\n" +
+        "    let port = srv.start_bg(0)\n" +
+        "    let url = \"http://127.0.0.1:\" + str.from_i64(port) + \"/ok\"\n" +
+        "    with net.allow_hosts([\"127.0.0.1\"]) {\n" +
+        "        let first = grace_http_client_request(\"GET\", url, \"\", \"\", \"\")\n" +
+        "        let second = grace_http_client_request(\"GET\", url, \"\", \"\", \"\")\n" +
+        "        if first == 0 || second == 0 { println(\"POOL_MISS\"); return }\n" +
+        "        println(\"POOL_WARM\")\n" +
+        "        with net.allow_hosts([\"example.com\"]) {\n" +
+        "            let _ = grace_http_client_request(\"GET\", url, \"\", \"\", \"\")\n" +
+        "            println(\"SHOULD_DENY\")\n" +
+        "        }\n" +
+        "    }\n}\n")
+    let r_pool = run_grace2("run", p_pool)
+    assert_capability_denied(r_pool)
+    assert str.contains(r_pool.stdout, "POOL_WARM")
 
     let p_net = fs.path_join(dir, "net_allow.grace")
     let _ = fs.write_text(p_net,
@@ -649,6 +687,18 @@ test "wave4: proc and net capability checks before resolution" {
         "        assert all.len() == 1\n" +
         "        let resp = grace_http_client_request(\"GET\", \"http://127.0.0.1:1/\", \"\", \"\", \"\")\n" +
         "        let _ = resp\n" +
+        "        let empty = net_dns_resolve_v4(\"\")\n" +
+        "        assert empty == ip\n" +
+        "        let a = UdpSocket.bind(\"127.0.0.1\", 0)\n" +
+        "        var b = UdpSocket.bind(\"127.0.0.1\", 0)\n" +
+        "        assert a.is_valid() && b.is_valid()\n" +
+        "        a.set_timeout_ms(1000)\n" +
+        "        b.set_timeout_ms(1000)\n" +
+        "        let sent = a.send_to(Bytes.from_str(\"hi\"), \"127.0.0.1\", b.port)\n" +
+        "        assert sent == 2\n" +
+        "        var got = Bytes.new()\n" +
+        "        assert b.recv_from(mut got, 8) == 2\n" +
+        "        assert str.eq(got.to_str(), \"hi\")\n" +
         "    }\n    println(\"NET_ALLOW_OK\")\n}\n")
     let r_net = run_grace2("run", p_net)
     assert r_net.exit_code == 0
@@ -714,24 +764,33 @@ fn cap_stack_once() -> i64 {
     let phase = AtomicI64.new(0)
     var sibling = thread.spawn(|| {
         while phase.load() == 0 { thread.yield_now() }
+        if phase.load() < 0 { return 0 }
         grace_cap_proc_push(__mem.ptr_of("only-a"))
         let denied = grace_cap_proc_check(__mem.ptr_of("other"))
         let allowed = grace_cap_proc_check(__mem.ptr_of("only-a"))
         phase.store(2)
-        while phase.load() != 3 { thread.yield_now() }
+        while phase.load() != 3 && phase.load() >= 0 { thread.yield_now() }
         grace_cap_proc_pop()
+        if phase.load() < 0 { return 0 }
         if denied != 0 || allowed != 1 { return 1 }
         0
     })
     var idle = thread.spawn(|| {
+        if phase.load() < 0 { return 0 }
         phase.store(1)
-        while phase.load() != 2 { thread.yield_now() }
+        while phase.load() != 2 && phase.load() >= 0 { thread.yield_now() }
+        if phase.load() < 0 { return 0 }
         let saw = grace_cap_proc_check(__mem.ptr_of("other"))
         phase.store(3)
         if saw != 1 { return 1 }
         0
     })
-    if !sibling.is_valid() || !idle.is_valid() { return 4 }
+    if !sibling.is_valid() || !idle.is_valid() {
+        phase.store(-1)
+        if sibling.is_valid() { let _ = sibling.join() }
+        if idle.is_valid() { let _ = idle.join() }
+        return 4
+    }
     if sibling.join() != 0 || idle.join() != 0 { return 5 }
 
     grace_cap_proc_push(__mem.ptr_of("only-parent"))
@@ -749,6 +808,18 @@ fn cap_stack_once() -> i64 {
     grace_cap_proc_pop()
     let parent_after = grace_cap_proc_check(__mem.ptr_of("other"))
     if child_rc != 0 || parent_still != 0 || parent_after != 1 { return 7 }
+
+    // Parent leaves the frame before the child runs. The child must keep its snapshot.
+    grace_cap_proc_push(__mem.ptr_of("kept"))
+    var held = thread.spawn(|| {
+        if grace_cap_proc_check(__mem.ptr_of("other")) != 0 { return 1 }
+        if grace_cap_proc_check(__mem.ptr_of("kept")) != 1 { return 2 }
+        0
+    })
+    grace_cap_proc_pop()
+    if grace_cap_proc_check(__mem.ptr_of("other")) != 1 { return 10 }
+    if !held.is_valid() { return 11 }
+    if held.join() != 0 { return 12 }
 
     // Fixed seed 12648430. Each case varies the push, pop, and check order on two threads.
     var round: i64 = 0

@@ -167,7 +167,7 @@ fn mach_valid_ro(m: MirMod, id: i64) -> bool {
 
 // LC_MAIN supplies argc, argv, envp in x0..x2 and expects an int result.
 // Save dyld's x28 and return address. The main thread's TLS lives in __bss
-// so it is zeroed, 64-byte aligned and valid even during process teardown.
+// so it is zeroed, 64-byte aligned, 80 bytes, and valid even during process teardown.
 fn mach_arm64_start(entry: i64, init: i64, returns_void: bool) -> Arm64Asm {
     var s = arm64_new()
     a64_emit(mut s, 0xa9bd7bfd) // stp x29, x30, [sp, #-48]!
@@ -1144,7 +1144,7 @@ fn mach_link(
             }
             data_size = end - data
             tls = mach_align(end, 64)
-            end = tls + 64
+            end = tls + 80
         } else {
             // Static `.o` BSS & COMMON inside __DATA,__bss
             ssi = 0

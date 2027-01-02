@@ -62,6 +62,25 @@ test "wasm32 runs Vec, strings, enums, closures, destructors and growing memory 
     }
 }
 
+test "wasm32 capability allow check and pop stays single-threaded" {
+    let dir = scratch("caps")
+    defer { let _ = fs.remove_all(dir) }
+    let src = "use __mem\nuse std.rt_core.{grace_cap_env_push, grace_cap_env_pop, grace_cap_env_check}\n" +
+        "pub fn cap_round() -> i64 {\n" +
+        "    grace_cap_env_push(__mem.ptr_of(\"only\"))\n" +
+        "    let denied = grace_cap_env_check(__mem.ptr_of(\"other\"))\n" +
+        "    let allowed = grace_cap_env_check(__mem.ptr_of(\"only\"))\n" +
+        "    grace_cap_env_pop()\n" +
+        "    let after = grace_cap_env_check(__mem.ptr_of(\"other\"))\n" +
+        "    if denied != 0 || allowed != 1 || after != 1 { return 1 }\n" +
+        "    0\n}\n"
+    let wasm = build_source(dir, "caps", src, "--target wasm32")
+    var sb = WasmSandbox.load(wasm)
+    assert(!sb.trapped(), sb.last_trap())
+    assert sb.call("cap_round", []) == 0
+    assert(!sb.trapped(), sb.last_trap())
+}
+
 test "wasm32 keeps scalar modules small and free of imports, runtime and messages" {
     let dir = scratch("scalar")
     defer { let _ = fs.remove_all(dir) }

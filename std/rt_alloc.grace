@@ -19,7 +19,7 @@ pub static mut g_rt_envp:   i64 = 0
 
 // Runtime ABI shared with MIR lowering and each native startup stub.
 // The first word points to this record; __cpu.thread_ptr() reads its base.
-pub const RT_TLS_SIZE: i64       = 64
+pub const RT_TLS_SIZE: i64       = 80
 pub const RT_ARENA_CUR: i64      = 8
 pub const RT_ARENA_END: i64      = 16
 pub const RT_ERROR_FLAG: i64     = 24
@@ -27,6 +27,7 @@ pub const RT_ARENA_TOP: i64      = 32
 pub const RT_SIM_NOW: i64        = 40
 pub const RT_SIM_ACTIVE: i64     = 48
 pub const RT_CUR_FIBER: i64      = 56
+pub const RT_CAP_STATE: i64      = 64
 
 pub fn rt_tls_init(base: i64) {
     __mem.memset(base, 0, RT_TLS_SIZE)
