@@ -658,13 +658,17 @@ fn mach_sign(mut image: Bytes, uuid: i64, text_size: i64, page_shift: i64) {
     let count = mach_align(limit, page_size) / page_size
     var hashes = Bytes.zeroed(32 * count)
     let npages = (limit + page_size - 1) / page_size
-    // The first SHA-256 call builds shared tables without a lock, so hash once
-    // before any worker starts.
-    let _ = crypto_pure.sha256_raw(image.slice_copy(0, if limit < page_size { limit } else { page_size }))
-    let nw = par_worker_count(npages, 64)
-    let chunk = (npages + nw - 1) / nw
+    // The first SHA-256 call builds shared tables without a lock, so hash page
+    // zero once before any worker starts and keep its digest.
+    if npages > 0 {
+        let first_len = if limit < page_size { limit } else { page_size }
+        hashes.copy_from(0, crypto_pure.sha256_raw(image.slice_copy(0, first_len)), 0, 32)
+    }
+    let rest = npages - 1
+    let nw = par_worker_count(rest, 64)
+    let chunk = (rest + nw - 1) / nw
     par_run(nw, |wid: i64| {
-        var pg = wid * chunk
+        var pg = 1 + wid * chunk
         var pg_end = pg + chunk
         if pg_end > npages { pg_end = npages }
         while pg < pg_end {
