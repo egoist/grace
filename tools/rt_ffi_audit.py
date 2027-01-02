@@ -409,11 +409,6 @@ def _scan_char_literal(src: str, pos: int, rel_path: str, line: int) -> tuple[in
 
 
 def tokenize(src: str, rel_path: str) -> list[Tok]:
-    """Lex `src`. `--selftest` swaps in `_tokenize_cached`, which reuses tokens only for an exact (text, path) match."""
-    return _tokenize_impl(src, rel_path)
-
-
-def _tokenize_uncached(src: str, rel_path: str) -> list[Tok]:
     """Character-by-character Grace lexer (nested block comments, all string forms)."""
     tokens: list[Tok] = []
     n = len(src)
@@ -593,10 +588,6 @@ def _tokenize_uncached(src: str, rel_path: str) -> list[Tok]:
         raise AuditError("lex_error", f"unrecognized source character {ch!r}", f"{rel_path}:{line}")
 
     return tokens
-
-
-_tokenize_cached = functools.cache(_tokenize_uncached)
-_tokenize_impl = _tokenize_uncached
 
 
 def match_close(tokens: list[Tok], start: int, opener: str, closer: str, rel_path: str) -> int:
@@ -1055,9 +1046,9 @@ def _skip_fn_clauses_before_body(tokens: list[Tok], pos: int, end: int, rel_path
     return pos
 
 
-def parse_rt_file(path: Path, rel_path: str) -> dict:
+def parse_rt_file(path: Path, rel_path: str, lex=tokenize) -> dict:
     src = path.read_text(encoding="utf-8")
-    tokens = tokenize(src, rel_path)
+    tokens = lex(src, rel_path)
     n = len(tokens)
 
     blocks: list[dict] = []
@@ -1453,7 +1444,7 @@ def _block_key(b: dict) -> tuple:
     )
 
 
-def compare(baseline: dict, root: Path) -> list[dict]:
+def compare(baseline: dict, root: Path, lex=tokenize) -> list[dict]:
     validate_baseline(baseline, "baseline.json")
     diffs: list[dict] = []
 
@@ -1471,7 +1462,7 @@ def compare(baseline: dict, root: Path) -> list[dict]:
         if name not in base_files:
             add("rt_file_added", f"{name}:1", "source file has no baseline entry (run --update-baseline after review)")
             continue
-        cur = parse_rt_file(actual_paths[name], name)
+        cur = parse_rt_file(actual_paths[name], name, lex)
         base = base_files[name]
         lines_map = cur["_lines"]
 
@@ -1578,6 +1569,8 @@ def check(root: Path, baseline_path: Path) -> int:
 def selftest(baseline_path: Path = DEFAULT_BASELINE) -> int:
     """Exercise all parser bypasses, tamper checks, signature pins, and M4 effect rules."""
     base_baseline = load_baseline(baseline_path)
+    # Reuses tokens only for an exact (text, path) match; owned by this run.
+    lex = functools.cache(tokenize)
 
     def _edit(root: Path, rel_file: str, fn):
         p = root / rel_file
@@ -1797,7 +1790,7 @@ def selftest(baseline_path: Path = DEFAULT_BASELINE) -> int:
             bpath = root / "baseline.json"
             bpath.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
             try:
-                diffs = compare(baseline, root)
+                diffs = compare(baseline, root, lex)
             except AuditError as exc:
                 diffs = [{"code": exc.code, "location": exc.location, "detail": exc.message}]
             passed = (not diffs) if expect_pass else (code is not None and any(d["code"] == code for d in diffs))
@@ -1847,13 +1840,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.selftest or args.command == "selftest":
-        global _tokenize_impl
-        _tokenize_impl = _tokenize_cached
-        try:
-            return selftest(args.baseline)
-        finally:
-            _tokenize_impl = _tokenize_uncached
-            _tokenize_cached.cache_clear()
+        return selftest(args.baseline)
     if args.update_baseline or args.command == "update-baseline":
         try:
             data = build_baseline(args.root)
