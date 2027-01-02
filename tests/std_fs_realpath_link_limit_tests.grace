@@ -3,6 +3,8 @@
 // instead of a path that still names a link.
 
 use std.fs
+use std.sqlite
+use std.sqlite.{Sqlite}
 use std.str
 use std.sys
 
@@ -14,7 +16,10 @@ fn link_dir(target: str, link: str) -> bool with fs.Read + fs.Write {
     var argv = StrVec.new()
     argv.push("cmd")
     argv.push("/c")
-    argv.push("mklink /J " + link + " " + target)
+    argv.push("mklink")
+    argv.push("/J")
+    argv.push(link)
+    argv.push(target)
     sys.exec_capture(argv) == 0
 }
 
@@ -71,6 +76,29 @@ test "realpath refuses links the system gives up on" {
     assert link_dir(b, a) && link_dir(a, b)
     assert str.eq(fs.realpath(a), "")
     assert str.eq(fs.realpath(fs.path_join(a, "new.txt")), "")
+
+    // Sqlite must fail closed when realpath/abs_path returns "" on a link-limit or loop path.
+    let db_file = fs.path_join(outside, "secret.db")
+    var seed = Sqlite.open(db_file)
+    assert seed.is_valid()
+    assert seed.exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES('ok')")
+    seed.close()
+
+    for bad_db in [fs.path_join(deep, "secret.db"), fs.path_join(a, "secret.db")] {
+        assert str.eq(fs.abs_path(bad_db), "")
+        var db = Sqlite.open(bad_db)
+        assert !db.valid && !db.is_valid() && db.last_code == sqlite.SQLITE_CANTOPEN
+        assert !db.exec("CREATE TABLE leak(x INT)")
+        db.close()
+
+        var ro = Sqlite.open_readonly(bad_db)
+        assert !ro.valid && !ro.is_valid() && ro.last_code == sqlite.SQLITE_CANTOPEN
+        ro.close()
+
+        var snap = Sqlite.open_snapshot(bad_db)
+        assert !snap.valid && !snap.is_valid() && snap.last_code == sqlite.SQLITE_CANTOPEN
+        snap.close()
+    }
 
     // Such a link can still be removed, and only the link goes
     let before = fs.list_dir(root).len()
