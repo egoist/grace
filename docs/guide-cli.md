@@ -157,7 +157,7 @@ All helpers in [std.cli](../std/cli.html) (`cli.bold`, `cli.dim`, `cli.red`, `cl
 - `term.is_tty_fd(0)` (with `use std.term`) checks whether stdin is a terminal. See [std.term](../std/term.html).
 - `cli.is_tty()` — `true` if stdout is an interactive terminal.
 - `cli.term_width()` — current terminal width in columns (defaults to `80`).
-- `cli.strip_ansi(s)` — strips ANSI CSI escape codes for clean width measurement or logging.
+- `cli.strip_ansi(s)` — strips ANSI CSI and OSC escape codes for clean width measurement or logging.
 - `cli.prompt("Name: ")` — prints label and reads a line from stdin.
 - `cli.confirm("Continue?", true)` — interactive yes/no confirmation with default.
 

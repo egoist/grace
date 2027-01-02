@@ -868,10 +868,10 @@ test "strict errors().contains(), errors().lines(), and repeated strict-error pa
 }
 
 // ===========================================================================
-// 5. `std.cli` ANSI Styling, 24-bit RGB, strip_ansi & Terminal Env Helpers
+// 5. `std.cli` ANSI Styling, strip_ansi & Terminal Env Helpers
 // ===========================================================================
 
-test "cli: ANSI styling, 24-bit rgb truecolor, NO_COLOR/FORCE_COLOR/TERM/COLUMNS, strip_ansi" {
+test "cli: ANSI styling, NO_COLOR/FORCE_COLOR/TERM/COLUMNS, strip_ansi" {
     // Save existing env state
     let had_nc = sys.has_env("NO_COLOR")
     let old_nc = sys.env("NO_COLOR")
@@ -882,14 +882,14 @@ test "cli: ANSI styling, 24-bit rgb truecolor, NO_COLOR/FORCE_COLOR/TERM/COLUMNS
     let had_cols = sys.has_env("COLUMNS")
     let old_cols = sys.env("COLUMNS")
 
-    // 1. FORCE_COLOR=1 enables ANSI SGR & 24-bit RGB
+    // 1. FORCE_COLOR=1 enables ANSI SGR styling
     let _ = sys.unset_env("NO_COLOR")
     assert sys.set_env("FORCE_COLOR", "1")
     assert cli.color_enabled()
 
     let r = cli.red("boom")
     assert str.eq(r, "\x1b[31mboom\x1b[0m")
-    assert str.eq(r, cli.red("boom"))
+    assert str.eq(cli.strip_ansi(r), "boom")
     assert str.eq(cli.bold("hi"), "\x1b[1mhi\x1b[0m")
     assert str.eq(cli.dim("lo"), "\x1b[2mlo\x1b[0m")
     assert str.eq(cli.green("ok"), "\x1b[32mok\x1b[0m")
@@ -904,8 +904,7 @@ test "cli: ANSI styling, 24-bit rgb truecolor, NO_COLOR/FORCE_COLOR/TERM/COLUMNS
     let tc = cli.style("38;2;255;128;0", "fire")
     assert str.eq(tc, "\x1b[38;2;255;128;0mfire\x1b[0m")
 
-    // strip_ansi on CSI, 24-bit RGB, nested styles, cursor codes, OSC hyperlinks, truncated ESC
-    assert str.eq(cli.strip_ansi(r), "boom")
+    // strip_ansi on CSI, SGR sequences, nested styles, cursor codes, OSC hyperlinks, truncated ESC
     assert str.eq(cli.strip_ansi(tc), "fire")
     let nested = str.concat(cli.bold(cli.red("ERR")), str.concat(": ", cli.style("38;2;10;200;50", "fixed")))
     assert str.eq(cli.strip_ansi(nested), "ERR: fixed")
@@ -1051,8 +1050,10 @@ test "Cli stress & edge cases: 200 re-parses, multiple '=', negative values, mis
     cmd.opt("offset", "o", "10", "Signed offset")
     cmd.opt("port", "p", "3000", "Port")
 
-    // Empty description omits the description line.
+    // Empty description omits the description line; subcommand is empty before parsing.
     assert str.starts_with(cmd.help_text(), "tool 2.0.0\n\nUSAGE:")
+    assert str.eq(cmd.subcommand(), "")
+    assert str.starts_with(Cli.new("tmp", "0.1.0", "ephemeral").help_text(), "tmp 0.1.0\nephemeral\n\nUSAGE:")
 
     // Multiple '=' signs, negative values, trailing option without value
     var args = StrVec.new()
@@ -1082,6 +1083,7 @@ test "Cli stress & edge cases: 200 re-parses, multiple '=', negative values, mis
         assert cmd.get_list("define").len() == 1
         assert cmd.pos_count() == 1
         assert str.eq(cmd.pos(0), "pos-" + str.from_i64(iter))
+        assert str.eq(cmd.subcommand(), "pos-" + str.from_i64(iter))
         iter += 1
     }
 

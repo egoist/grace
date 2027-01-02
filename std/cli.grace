@@ -607,7 +607,8 @@ impl Cli {
 
     /// Returns the first positional argument (subcommand), or `""`.
     pub fn subcommand(self) -> str {
-        self.pos(0)
+        if self.pos_str.len() == 0 { return str.concat("", "") }
+        cli_slab_str(self.dyn_slab, self.pos_str[0])
     }
 
     /// Returns `true` if `-h` or `--help` was passed.
