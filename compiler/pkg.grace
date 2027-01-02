@@ -558,6 +558,179 @@ fn pk_ast_validate_ffi(mut p: PkgAstParser, node: i64) {
     pk_ast_fail_at(mut p, p.lines[node], "invalid `ffi` policy; expected `.Deny`, `.SandboxWasm`, or `.TrustedNative([\"lib\", ...])`")
 }
 
+fn pkg_is_alnum(c: i64) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn pkg_git_forbidden_byte(s: str) -> bool {
+    var i: i64 = 0
+    while i < str.len(s) {
+        let c = str.byte_at(s, i)
+        if c < 32 || c == 127 || c == 92 { return true }
+        i += 1
+    }
+    false
+}
+
+/// A git ref may be a tag, branch, or commit id. It must not be an option.
+pub fn pkg_git_ref_ok(gref: str) -> bool {
+    let n = str.len(gref)
+    if n == 0 || n > 256 { return false }
+    let c0 = str.byte_at(gref, 0)
+    if c0 == 45 || c0 == 47 { return false }
+    if pkg_git_forbidden_byte(gref) { return false }
+    if str.contains(gref, "..") || str.contains(gref, "@{") { return false }
+    if str.ends_with(gref, ".") || str.ends_with(gref, ".lock") { return false }
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(gref, i)
+        if c == 32 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 { return false }
+        i += 1
+    }
+    true
+}
+
+fn pkg_git_host_ok(host: str) -> bool {
+    let n = str.len(host)
+    if n == 0 || str.byte_at(host, 0) == 45 { return false }
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(host, i)
+        if c == 64 || c == 47 || c == 58 || c == 32 { return false }
+        i += 1
+    }
+    true
+}
+
+fn pkg_git_port_ok(url: str, start: i64, end: i64) -> bool {
+    if start >= end { return false }
+    var i = start
+    while i < end {
+        let c = str.byte_at(url, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+fn pkg_git_url_rest_ok(url: str, prefix: i64) -> bool {
+    let n = str.len(url)
+    if n <= prefix || str.contains(url, "::") { return false }
+    if str.byte_at(url, prefix) == 45 { return false }
+    if str.starts_with(url, "file://") {
+        return str.len(str.slice(url, prefix, n)) > 0
+    }
+    let slash_rel = str.find(str.slice(url, prefix, n), "/")
+    let auth_end = if slash_rel < 0 { n } else { prefix + slash_rel }
+    if auth_end <= prefix { return false }
+    let auth = str.slice(url, prefix, auth_end)
+    let at_rel = str.find(auth, "@")
+    var host_start = prefix
+    if at_rel >= 0 {
+        if at_rel == 0 { return false }
+        if str.find(str.slice(auth, at_rel + 1, str.len(auth)), "@") >= 0 { return false }
+        host_start = prefix + at_rel + 1
+        if host_start >= auth_end { return false }
+    }
+    var host_end = host_start
+    while host_end < auth_end && str.byte_at(url, host_end) != 58 {
+        host_end += 1
+    }
+    if !pkg_git_host_ok(str.slice(url, host_start, host_end)) { return false }
+    if host_end >= auth_end { return true }
+    pkg_git_port_ok(url, host_end + 1, auth_end)
+}
+
+fn pkg_git_scp_ok(url: str) -> bool {
+    if str.contains(url, "::") { return false }
+    let colon = str.find(url, ":")
+    if colon < 5 || colon + 1 >= str.len(url) { return false }
+    if str.find(str.slice(url, 4, str.len(url)), "@") >= 0 { return false }
+    if str.byte_at(url, colon + 1) == 45 || str.byte_at(url, colon + 1) == 58 { return false }
+    pkg_git_host_ok(str.slice(url, 4, colon))
+}
+
+/// Allows http, https, git, ssh, and file URLs, plus git@host:path.
+/// Rejects leading hyphens and every other scheme.
+pub fn pkg_git_url_ok(url: str) -> bool {
+    let n = str.len(url)
+    if n == 0 || n > 512 { return false }
+    if str.byte_at(url, 0) == 45 { return false }
+    if pkg_git_forbidden_byte(url) || str.contains(url, " ") { return false }
+    if str.starts_with(url, "https://") { return pkg_git_url_rest_ok(url, 8) }
+    if str.starts_with(url, "http://") { return pkg_git_url_rest_ok(url, 7) }
+    if str.starts_with(url, "git://") { return pkg_git_url_rest_ok(url, 6) }
+    if str.starts_with(url, "ssh://") { return pkg_git_url_rest_ok(url, 6) }
+    if str.starts_with(url, "file://") { return pkg_git_url_rest_ok(url, 7) }
+    if str.starts_with(url, "git@") { return pkg_git_scp_ok(url) }
+    false
+}
+
+fn pkg_github_owner_ok(s: str) -> bool {
+    let n = str.len(s)
+    if n < 1 || n > 39 { return false }
+    if !pkg_is_alnum(str.byte_at(s, 0)) || !pkg_is_alnum(str.byte_at(s, n - 1)) { return false }
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if !(pkg_is_alnum(c) || c == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+fn pkg_github_repo_ok(s: str) -> bool {
+    let n = str.len(s)
+    if n < 1 || n > 100 { return false }
+    if !pkg_is_alnum(str.byte_at(s, 0)) { return false }
+    if str.contains(s, "..") { return false }
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if !(pkg_is_alnum(c) || c == 45 || c == 46 || c == 95) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `owner/repo` with one slash and no leading hyphen in either part.
+pub fn pkg_github_slug_ok(slug: str) -> bool {
+    let n = str.len(slug)
+    if n == 0 || n > 140 { return false }
+    if pkg_git_forbidden_byte(slug) || str.contains(slug, " ") { return false }
+    let slash = str.find(slug, "/")
+    if slash <= 0 || slash >= n - 1 { return false }
+    if str.find(str.slice(slug, slash + 1, n), "/") >= 0 { return false }
+    pkg_github_owner_ok(str.slice(slug, 0, slash)) && pkg_github_repo_ok(str.slice(slug, slash + 1, n))
+}
+
+/// `git clone --quiet -- <url> <dest>`. The `--` keeps the URL from being an option.
+pub fn pkg_git_clone_argv(url: str, dest: str) -> StrVec {
+    var cl = StrVec.with_capacity(8)
+    cl.push("git")
+    cl.push("clone")
+    cl.push("--quiet")
+    cl.push("--")
+    cl.push(url)
+    cl.push(dest)
+    cl
+}
+
+/// `git -C <repo> checkout --quiet <ref> --`. The trailing `--` makes git read the ref as a
+/// revision, never a path. `pkg_git_ref_ok` keeps it from being an option: `--end-of-options`
+/// cannot, because `git checkout` in git 2.39 reads that as a path.
+pub fn pkg_git_checkout_argv(repo: str, gref: str) -> StrVec {
+    var co = StrVec.with_capacity(8)
+    co.push("git")
+    co.push("-C")
+    co.push(repo)
+    co.push("checkout")
+    co.push("--quiet")
+    co.push(gref)
+    co.push("--")
+    co
+}
+
 fn pk_ast_validate_dep(mut p: PkgAstParser, node: i64, alias: str) {
     if !p.ok || node < 0 { return }
     if p.kinds[node] != PKG_AST_STRUCT || !str.eq(p.texts.get(node), "Dep") {
@@ -578,11 +751,24 @@ fn pk_ast_validate_dep(mut p: PkgAstParser, node: i64, alias: str) {
                 pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `Dep.source` value `", str.concat(vt, "`")))
                 return
             }
-        } else if str.eq(key, "path") || str.eq(key, "github") || str.eq(key, "git") ||
-                  str.eq(key, "rev") || str.eq(key, "tag") || str.eq(key, "branch")
-        {
+        } else if str.eq(key, "path") {
             if p.kinds[vn] != PKG_AST_STR || str.len(p.texts.get(vn)) == 0 {
-                pk_ast_fail_at(mut p, p.lines[vn], str.concat("`Dep.", str.concat(key, "` must be a non-empty string")))
+                pk_ast_fail_at(mut p, p.lines[vn], "`Dep.path` must be a non-empty string")
+                return
+            }
+        } else if str.eq(key, "github") {
+            if p.kinds[vn] != PKG_AST_STR || !pkg_github_slug_ok(p.texts.get(vn)) {
+                pk_ast_fail_at(mut p, p.lines[vn], "`Dep.github` must be an `owner/repo` slug with no leading hyphen")
+                return
+            }
+        } else if str.eq(key, "git") {
+            if p.kinds[vn] != PKG_AST_STR || !pkg_git_url_ok(p.texts.get(vn)) {
+                pk_ast_fail_at(mut p, p.lines[vn], "`Dep.git` must be an http, https, git, ssh, or file URL, or git@host:path, and must not start with `-`")
+                return
+            }
+        } else if str.eq(key, "rev") || str.eq(key, "tag") || str.eq(key, "branch") {
+            if p.kinds[vn] != PKG_AST_STR || !pkg_git_ref_ok(p.texts.get(vn)) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("`Dep.", str.concat(key, "` must be a non-empty ref that does not start with `-`")))
                 return
             }
         } else if str.eq(key, "caps") {
@@ -1894,8 +2080,12 @@ pub fn pkg_resolve_module_path(use_path: str, from_dir: str) -> str with fs.Read
 // ---------------------------------------------------------------------------
 // Fetching Git Dependencies & Writing `grace.lock` / `package.grace`
 // ---------------------------------------------------------------------------
-fn pkg_fetch_git(alias: str, url: str, target_ref: str, locked_rev: str) -> str with fs.Read + fs.Write {
+pub fn pkg_fetch_git(alias: str, url: str, target_ref: str, locked_rev: str) -> str with fs.Read + fs.Write {
     let checkout_ref = if str.len(locked_rev) > 0 { locked_rev } else { target_ref }
+    if !pkg_git_url_ok(url) || (str.len(checkout_ref) > 0 && !pkg_git_ref_ok(checkout_ref)) {
+        io.eprintln(str.concat("error: refusing git dependency `", str.concat(alias, "`: URL or ref is not allowed")))
+        return ""
+    }
     let cache_dir = pkg_git_cache_dir_ro(alias, url, checkout_ref)
     let pkgs_parent = fs.path_parent(cache_dir)
     let _ = fs.mkdir_all(pkgs_parent)
@@ -1913,12 +2103,7 @@ fn pkg_fetch_git(alias: str, url: str, target_ref: str, locked_rev: str) -> str 
     }
 
     if !fs.is_dir(cache_dir) {
-        var cl = StrVec.with_capacity(6)
-        cl.push("git")
-        cl.push("clone")
-        cl.push("--quiet")
-        cl.push(url)
-        cl.push(cache_dir)
+        let cl = pkg_git_clone_argv(url, cache_dir)
         let rc = sys.exec_capture(cl)
         if rc != 0 {
             io.eprintln(str.concat("error: git clone failed for `", str.concat(url, str.concat("`:\n", sys.last_stderr()))))
@@ -1927,13 +2112,7 @@ fn pkg_fetch_git(alias: str, url: str, target_ref: str, locked_rev: str) -> str 
     }
 
     if str.len(checkout_ref) > 0 {
-        var co = StrVec.with_capacity(6)
-        co.push("git")
-        co.push("-C")
-        co.push(cache_dir)
-        co.push("checkout")
-        co.push("--quiet")
-        co.push(checkout_ref)
+        let co = pkg_git_checkout_argv(cache_dir, checkout_ref)
         let rc = sys.exec_capture(co)
         if rc != 0 {
             // Try fetching tags/refs first in case cache pre-existed
@@ -1965,21 +2144,12 @@ fn pkg_fetch_git(alias: str, url: str, target_ref: str, locked_rev: str) -> str 
     if str.len(sha) > 0 && !str.eq(checkout_ref, sha) {
         let sha_dir = pkg_git_cache_dir_ro(alias, url, sha)
         if !fs.is_dir(sha_dir) {
-            var cl2 = StrVec.with_capacity(6)
-            cl2.push("git")
-            cl2.push("clone")
-            cl2.push("--quiet")
-            cl2.push(cache_dir)
-            cl2.push(sha_dir)
-            if sys.exec_capture(cl2) == 0 {
-                var co2 = StrVec.with_capacity(6)
-                co2.push("git")
-                co2.push("-C")
-                co2.push(sha_dir)
-                co2.push("checkout")
-                co2.push("--quiet")
-                co2.push(sha)
-                let _ = sys.exec_capture(co2)
+            if pkg_is_hex40(sha) {
+                let cl2 = pkg_git_clone_argv(cache_dir, sha_dir)
+                if sys.exec_capture(cl2) == 0 {
+                    let co2 = pkg_git_checkout_argv(sha_dir, sha)
+                    let _ = sys.exec_capture(co2)
+                }
             }
         }
     }
@@ -3654,10 +3824,19 @@ pub fn cmd_pkg_add(argc: i64, start_idx: i64) -> i64 with fs.Read + fs.Write {
     var dep_line: str = ""
     let is_github = str.starts_with(spec, "github:")
     let is_git_url = str.starts_with(spec, "https://") || str.starts_with(spec, "http://") ||
+        str.starts_with(spec, "git://") || str.starts_with(spec, "ssh://") ||
         str.starts_with(spec, "git@") || str.starts_with(spec, "file://") || str.ends_with(spec, ".git")
+    if str.len(ref_kind) > 0 && !pkg_git_ref_ok(ref_val) {
+        io.eprintln("error: dependency ref must be a non-empty ref that does not start with `-`")
+        return 1
+    }
 
     if is_github {
         let repo = str.slice(spec, 7, str.len(spec))
+        if !pkg_github_slug_ok(repo) {
+            io.eprintln("error: `github:` dependency must be an `owner/repo` slug")
+            return 1
+        }
         var sb = StringBuilder.with_capacity(96)
         sb.push_str("\""); sb.push_str(alias); sb.push_str("\": Dep { github: \""); sb.push_str(repo); sb.push_str("\"")
         if str.len(ref_kind) > 0 {
@@ -3666,6 +3845,10 @@ pub fn cmd_pkg_add(argc: i64, start_idx: i64) -> i64 with fs.Read + fs.Write {
         sb.push_str(" }")
         dep_line = sb.finish()
     } else if is_git_url {
+        if !pkg_git_url_ok(spec) {
+            io.eprintln("error: git dependency URL is not an allowed http, https, git, ssh, or file URL, or git@host:path")
+            return 1
+        }
         var sb = StringBuilder.with_capacity(96)
         sb.push_str("\""); sb.push_str(alias); sb.push_str("\": Dep { git: \""); sb.push_str(spec); sb.push_str("\"")
         if str.len(ref_kind) > 0 {
