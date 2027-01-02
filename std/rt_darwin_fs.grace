@@ -789,18 +789,11 @@ pub fn fs_glob(dir: str, pattern: str) -> StrVec {
     var out = StrVec.new()
     if str.len(dir) == 0 || str.len(pattern) == 0 { return out }
     let all = grace_fs_walk_dir(dir)
-    var dlen = str.len(dir)
-    while dlen > 1 && str.byte_at(dir, dlen - 1) == 47 {
-        dlen -= 1
-    }
     let n = all.len()
     var i: i64 = 0
     while i < n {
         let full = all.get(i)
-        var rel = full
-        if str.len(full) > dlen + 1 && str.byte_at(full, dlen) == 47 {
-            rel = str.slice(full, dlen + 1, str.len(full))
-        }
+        let rel = grace_fs_walk_rel(dir, full)
         if grace_fs_glob_match(pattern, rel) != 0 || grace_fs_glob_match(pattern, full) != 0 {
             out.push(full)
         }
