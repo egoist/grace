@@ -54,6 +54,7 @@ window.__graceBootWeb = async function (options) {
   // messages travel only on that port while the same document is mounted.
   const bridges = new WeakMap();
   const concreteParentOrigin = () => {
+    if (location.protocol !== "http:" && location.protocol !== "https:") return null;
     const origin = location.origin;
     if (typeof origin !== "string" || origin === "" || origin === "null") return null;
     return origin;
@@ -66,7 +67,7 @@ window.__graceBootWeb = async function (options) {
     return hex;
   }
   function isMountedView(frame, view) {
-    if (!frame || !view || !root.contains(view)) return false;
+    if (!frame || !view || !root.contains(view) || !view.hasAttribute("data-gr-view")) return false;
     if (frame === view) return true;
     return Boolean(view.shadowRoot?.contains(frame));
   }
@@ -85,8 +86,7 @@ window.__graceBootWeb = async function (options) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
     if (node.localName === "iframe") dropBridge(node);
     else if (node.shadowRoot) {
-      const frame = node.shadowRoot.querySelector("iframe");
-      if (frame) dropBridge(frame);
+      for (const frame of node.shadowRoot.querySelectorAll("iframe")) dropBridge(frame);
     }
     for (const child of node.childNodes || []) revokeTree(child);
   }
@@ -111,6 +111,10 @@ window.__graceBootWeb = async function (options) {
     }
     const data = ev.data;
     if (!data || data.nonce !== expectedBridge.nonce) return;
+    if (data.graceBridge === "end") {
+      dropBridge(frame);
+      return;
+    }
     if (typeof data.grace === "string") message(expectedBridge.view, data.grace);
   }
   function loadHTML(frame, html, base, view) {
@@ -133,12 +137,16 @@ window.__graceBootWeb = async function (options) {
     frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
     frame.srcdoc = (base ? prefix.outerHTML : "") + `<script>(()=>{
       "use strict";
+      if (typeof document !== "undefined" && document.currentScript) document.currentScript.remove();
       const nonce = ${JSON.stringify(bridge.nonce)};
       const parentOrigin = ${JSON.stringify(origin)};
       const channel = parentOrigin ? new MessageChannel() : null;
       let port = channel ? channel.port1 : null;
-      window.grace = { postMessage(m) { if (port) port.postMessage({ grace: String(m), nonce }); } };
+      const postPort = port ? port.postMessage.bind(port) : null;
+      window.grace = { postMessage(m) { if (port) postPort({ grace: String(m), nonce }); } };
       if (!channel) return;
+      const closePort = port.close.bind(port);
+      const postParent = parent.postMessage.bind(parent);
       port.onmessage = ev => {
         const data = ev.data;
         if (!data || data.nonce !== nonce) return;
@@ -152,22 +160,34 @@ window.__graceBootWeb = async function (options) {
         port = null;
         if (p) {
           p.onmessage = null;
-          try { p.close(); } catch {}
+          try { postPort({ graceBridge: "end", nonce }); } catch {}
+          try { closePort(); } catch {}
         }
-        parent.postMessage({ graceBridge: "end", nonce }, parentOrigin);
-      });
-      parent.postMessage({ graceBridge: "bind", nonce }, parentOrigin, [channel.port2]);
+        try { postParent({ graceBridge: "end", nonce }, parentOrigin); } catch {}
+      }, { capture: true });
+      postParent({ graceBridge: "bind", nonce }, parentOrigin, [channel.port2]);
     })();<\/script>` + html;
   }
   const contents = new WeakMap();
   function webview(el, model) {
     const markup = model.dataset.grHtml ?? model.firstElementChild?.innerHTML;
-    if (markup == null || contents.get(el) === markup) return;
+    if (markup == null) {
+      if (el.localName === "iframe" && (contents.has(el) || model.hasAttribute("src"))) {
+        dropBridge(el);
+        if (el.hasAttribute("srcdoc")) el.removeAttribute("srcdoc");
+        contents.delete(el);
+      }
+      return;
+    }
+    if (contents.get(el) === markup) return;
     const first = !contents.has(el);
     contents.set(el, markup);
     if (el.localName === "iframe") return loadHTML(el, markup);
     const shadow = el.shadowRoot || el.attachShadow({ mode: "open" });
-    if (!shadow.childNodes.length || !first || !hydrating) shadow.innerHTML = markup;
+    if (!shadow.childNodes.length || !first || !hydrating) {
+      revokeTree(el);
+      shadow.innerHTML = markup;
+    }
     for (const code of shadow.querySelectorAll("pre > code")) {
       const button = document.createElement("button");
       button.className = "copy-btn";
@@ -208,7 +228,7 @@ window.__graceBootWeb = async function (options) {
         keyed.delete(id);
       }
       if (!old || old.nodeName !== next.nodeName || (key(old) && key(old) !== id) ||
-          (old.shadowRoot && !next.hasAttribute("data-gr-view"))) {
+          ((old.shadowRoot || bridges.has(old)) && !next.hasAttribute("data-gr-view"))) {
         const node = next.cloneNode(false);
         if (old) {
           revokeTree(old);
@@ -354,7 +374,8 @@ window.__graceBootWeb = async function (options) {
         const bridge = bridges.get(frame);
         if (bridge && bridge.state === "bound") {
           loadHTML(frame, bridge.html, bridge.base, bridge.view);
-        } else if (!bridge || bridge.state === "closed") {
+        } else if ((!bridge || bridge.state === "closed") &&
+                   !frame.hasAttribute("srcdoc") && frame.hasAttribute("src")) {
           frame.src = frame.src;
         }
       } else {
@@ -410,7 +431,9 @@ window.__graceBootWeb = async function (options) {
       if (!concreteParentOrigin()) return;
       for (const el of root.querySelectorAll("[data-gr-view]")) {
         const frame = el.localName === "iframe" ? el : el.shadowRoot?.querySelector("iframe");
-        if (!frame || frame.contentWindow !== e.source) continue;
+        if (!frame) continue;
+        const sourceMatch = frame.contentWindow != null && frame.contentWindow === e.source;
+        if (data.graceBridge === "bind" ? !sourceMatch : (!sourceMatch && e.source !== null)) continue;
         const bridge = bridges.get(frame);
         if (!bridge || bridge.state === "closed" || data.nonce !== bridge.nonce) continue;
         if (!isMountedView(frame, bridge.view)) {

@@ -86,6 +86,8 @@ class Elem {
   setAttribute(name, value) {
     const str = String(value);
     this._attrs.set(name, str);
+    if (name === "src") this._src = str;
+    if (name === "srcdoc") this._srcdoc = str;
     if (name.startsWith("data-")) {
       const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       this.dataset[key] = str;
@@ -96,6 +98,11 @@ class Elem {
   removeAttribute(name) {
     this._attrs.delete(name);
     if (name === "srcdoc") this._srcdoc = "";
+    if (name === "src") this._src = "";
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      delete this.dataset[key];
+    }
   }
   addEventListener(type, fn) {
     const list = this.listeners.get(type) || [];
@@ -106,12 +113,26 @@ class Elem {
     for (const fn of this.listeners.get(type) || []) fn({ target: this });
   }
   get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
   get nextSibling() {
     if (!this.parentNode) return null;
     const i = this.parentNode.childNodes.indexOf(this);
     return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
   }
   get children() { return this.childNodes.filter(n => n.nodeType === NODE_ELEMENT); }
+  attachShadow() {
+    const sr = new Elem("shadow-root");
+    Object.defineProperty(sr, "innerHTML", {
+      get() { return sr._inner || ""; },
+      set(v) {
+        sr._inner = String(v);
+        const frag = parseMiniHTML(sr._inner);
+        sr.replaceChildren(...frag.childNodes);
+      },
+    });
+    this.shadowRoot = sr;
+    return sr;
+  }
   append(node) {
     node.remove();
     node.parentNode = this;
@@ -187,6 +208,7 @@ class Elem {
   get srcdoc() { return this._srcdoc; }
   set src(value) {
     this._src = String(value);
+    this._attrs.set("src", this._src);
     this.dispatch("load");
   }
   get src() { return this._src; }
@@ -194,7 +216,7 @@ class Elem {
 
 function parseMiniHTML(html) {
   const frag = new Elem("template-content");
-  const re = /<(\/)?([a-z0-9-]+)([^>]*)>/gi;
+  const re = /<(\/)?([a-z0-9-]+)((?:[^">]|"[^"]*")*)>/gi;
   const stack = [frag];
   let m;
   while ((m = re.exec(html)) !== null) {
@@ -305,7 +327,7 @@ function freshFrame(posts) {
   return frame;
 }
 
-async function bootHost(origin = PARENT_ORIGIN) {
+async function bootHost(origin = PARENT_ORIGIN, protocol = origin === "null" || origin === "file://" ? "file:" : "https:") {
   const slot = { posts: [], frame: null };
   slot.frame = freshFrame(slot.posts);
   const root = new Elem("div");
@@ -337,9 +359,9 @@ async function bootHost(origin = PARENT_ORIGIN) {
     document,
     Node: { ELEMENT_NODE: NODE_ELEMENT, TEXT_NODE: NODE_TEXT },
     location: {
-      protocol: origin === "null" ? "file:" : "https:",
+      protocol,
       origin,
-      href: origin === "null" ? "file:///app.html" : origin + "/",
+      href: protocol === "file:" ? "file:///app.html" : origin + "/",
       pathname: "/",
       search: "",
       hash: "",
@@ -466,6 +488,8 @@ async function runInjectedScriptTests(srcdoc) {
   const openChannels = [];
   let back = 0;
   let reloaded = 0;
+  let scriptRemoved = false;
+  let pagehideOpts = null;
   class TrackedChannel extends MessageChannel {
     constructor() {
       super();
@@ -473,6 +497,11 @@ async function runInjectedScriptTests(srcdoc) {
     }
   }
   const sandbox = {
+    document: {
+      currentScript: {
+        remove() { scriptRemoved = true; },
+      },
+    },
     parent: {
       postMessage(data, origin, transfer) {
         parentPosts.push({ data, origin, ports: transfer || [] });
@@ -481,20 +510,29 @@ async function runInjectedScriptTests(srcdoc) {
     history: { back() { back += 1; }, forward() {} },
     location: { reload() { reloaded += 1; } },
     MessageChannel: TrackedChannel,
-    addEventListener(type, fn) { sandbox["on_" + type] = fn; },
+    addEventListener(type, fn, opts) {
+      sandbox["on_" + type] = fn;
+      if (type === "pagehide") pagehideOpts = opts;
+    },
     console,
   };
   sandbox.window = sandbox;
   const ctx = vm.createContext(sandbox);
   try {
     vm.runInContext(script, ctx, { filename: "srcdoc.js" });
-    // App scripts must be able to declare nonce, parentOrigin and port.
+    assert.equal(scriptRemoved, true, "injected script must remove itself from DOM");
+    assert.equal(pagehideOpts?.capture, true, "pagehide must register in capture phase");
+    // App scripts must be able to declare nonce, parentOrigin and port, and
+    // clobbering parent/port methods must not break init-captured bridge calls.
     vm.runInContext(
       'const nonce = "app-nonce"; const parentOrigin = "app-origin"; let port = "app-port";' +
-      'if (nonce !== "app-nonce" || parentOrigin !== "app-origin" || port !== "app-port") throw new Error("scope leaked");',
+      'if (nonce !== "app-nonce" || parentOrigin !== "app-origin" || port !== "app-port") throw new Error("scope leaked");' +
+      'parent.postMessage = () => { throw new Error("clobbered parent.postMessage"); };',
       ctx,
       { filename: "app.js" }
     );
+    openChannels[0].port1.postMessage = () => { throw new Error("clobbered port.postMessage"); };
+    openChannels[0].port1.close = () => { throw new Error("clobbered port.close"); };
     assert.equal(parentPosts.length, 1);
     assert.equal(parentPosts[0].origin, PARENT_ORIGIN);
     assert.notEqual(parentPosts[0].origin, "*");
@@ -526,16 +564,21 @@ async function runInjectedScriptTests(srcdoc) {
     await tick();
     assert.deepEqual(got.map(d => d.grace), ["early-1", "early-2", "after-bfcache"]);
 
-    // Non-persisted pagehide sends end to the concrete parent origin and disables the port.
+    // Non-persisted pagehide sends end on the MessagePort and to the concrete
+    // parent origin using init-captured bindings, then disables the port.
     sandbox.on_pagehide({ persisted: false });
     assert.equal(parentPosts.length, 2);
     assert.equal(parentPosts[1].data.graceBridge, "end");
+    assert.equal(parentPosts[1].data.nonce, parentPosts[0].data.nonce);
     assert.equal(parentPosts[1].origin, PARENT_ORIGIN);
     sandbox.window.grace.postMessage("after-hide");
     await tick();
-    assert.equal(got.length, 3);
+    assert.equal(got.length, 4);
+    assert.deepEqual(got[3], { graceBridge: "end", nonce: parentPosts[0].data.nonce });
   } finally {
     for (const ch of openChannels) {
+      delete ch.port1.postMessage;
+      delete ch.port1.close;
       ch.port1.onmessage = null;
       ch.port2.onmessage = null;
       ch.port1.close();
@@ -761,7 +804,77 @@ async function runInjectedScriptTests(srcdoc) {
   afterEnd.framePort.postMessage({ grace: "post-end", nonce: endedNonce });
   assert.equal(host.messages.length, beforeEnd);
 
-  // 4. Reconciliation removal / replacement revokes queued port callbacks even if data-gr is reused.
+  // 3b. pagehide "end" over MessagePort, e.source === null, and reload guard on closed srcdoc.
+  host.reset();
+  const portEnd = establish(host, "<p>port-end</p>");
+  // Wrong-nonce "end" over MessagePort must not close the bridge.
+  portEnd.port.postMessage({ graceBridge: "end", nonce: "0".repeat(32) });
+  assert.equal(portEnd.hostPort.closed, false);
+  // Authenticated "end" over MessagePort immediately closes the bridge.
+  portEnd.port.postMessage({ graceBridge: "end", nonce: portEnd.nonce });
+  assert.equal(portEnd.hostPort.closed, true);
+  assert.equal(portEnd.hostPort.onmessage, null);
+  const beforePortEnd = host.messages.length;
+  portEnd.port.postMessage({ grace: "after-port-end", nonce: portEnd.nonce });
+  assert.equal(host.messages.length, beforePortEnd);
+  // Reload on a closed srcdoc frame must NOT re-inject a bridge and must NOT set src="".
+  assert.equal(host.frame.hasAttribute("srcdoc"), true);
+  assert.equal(host.frame.hasAttribute("src"), false);
+  command(host, "reload");
+  assert.equal(nonceOf(host.frame), portEnd.nonce, "reload on closed srcdoc must not rebind");
+  assert.equal(host.frame.hasAttribute("src"), false, "reload on closed srcdoc must not set src=''");
+
+  // Reload on a closed URL frame (no srcdoc, has src) DOES reload src.
+  let urlReloads = 0;
+  command(host, "load_url", "https://example.test/reload-url");
+  host.frame.addEventListener("load", () => { urlReloads += 1; });
+  command(host, "reload");
+  assert.equal(urlReloads, 1, "reload on URL frame should reload src");
+
+  // e.source === null is accepted ONLY for nonce-matched "end" (with origin === "null"),
+  // never for "bind", and never affects sibling frames with different nonces.
+  host.reset();
+  const sibPosts = [];
+  const frame2 = freshFrame(sibPosts);
+  frame2.setAttribute("id", "wv2");
+  frame2.dataset.gr = "2";
+  host.root.append(frame2);
+  const firstFrameBind = establish(host, "<p>one</p>");
+  // Load and bind second frame too.
+  {
+    const base = Number(host.wasm.state.bump);
+    const raw = host.wasm.raw;
+    host.grace.grace_js_webview_cmd(
+      writeCString(raw, base, "wv2"),
+      writeCString(raw, base + 16, "load_html"),
+      writeCString(raw, base + 48, "<p>two</p>"),
+      writeCString(raw, base + 256, "")
+    );
+  }
+  const nonce2 = nonceOf(frame2);
+  // "bind" with e.source === null must be rejected and must not poison pending state.
+  const nullBindCh = new SyncChannel();
+  host.dispatch({ graceBridge: "bind", nonce: nonce2 }, null, "null", [nullBindCh.port2]);
+  const beforeNullBind = host.messages.length;
+  nullBindCh.port1.postMessage({ grace: "null-source-bind", nonce: nonce2 });
+  assert.equal(host.messages.length, beforeNullBind);
+  // Valid bind for frame2 succeeds.
+  const bind2 = bindChannel(host, nonce2, frame2.contentWindow, "null");
+  bind2.framePort.postMessage({ grace: "two-live", nonce: nonce2 });
+  assert.deepEqual(host.messages.slice(beforeNullBind).map(m => m.text), ["two-live"]);
+  // "end" with e.source === null and non-"null" origin must be ignored.
+  host.dispatch({ graceBridge: "end", nonce: firstFrameBind.nonce }, null, PARENT_ORIGIN);
+  assert.equal(firstFrameBind.hostPort.closed, false);
+  // "end" with e.source === null and e.origin === "null" closes ONLY frame1 (matched by nonce).
+  host.dispatch({ graceBridge: "end", nonce: firstFrameBind.nonce }, null, "null");
+  assert.equal(firstFrameBind.hostPort.closed, true);
+  assert.equal(bind2.hostPort.closed, false, "e.source===null end must not close sibling frame");
+  const beforeSibMsg = host.messages.length;
+  firstFrameBind.port.postMessage({ grace: "one-dead", nonce: firstFrameBind.nonce });
+  bind2.framePort.postMessage({ grace: "two-still-live", nonce: nonce2 });
+  assert.deepEqual(host.messages.slice(beforeSibMsg).map(m => m.text), ["two-still-live"]);
+
+  // 4. Reconciliation removal / replacement, html->url switch, data-gr-view removal, and shadow overwrite.
   host.reset();
   const mounted = establish(host);
   const mountedHandler = mounted.hostPort.onmessage;
@@ -774,18 +887,123 @@ async function runInjectedScriptTests(srcdoc) {
   mountedHandler({ data: { grace: "after-remove-queued", nonce: mounted.nonce } });
   assert.equal(host.messages.length, beforeRemove);
 
-  // 5. File origin disables messaging with a clear warning, without posting to "*" or "null".
-  const fileHost = await bootHost("null");
-  command(fileHost, "load_html", "<p>file</p>", "");
-  assert.ok(fileHost.warnings.some(w => /http:\/\//.test(w) && /https:\/\//.test(w)), "expected clear warning on opaque origin");
-  assert.match(fileHost.frame.srcdoc, /const parentOrigin = null/);
-  assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
-  assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']null["']/);
-  const fileNonce = nonceOf(fileHost.frame);
-  const fileBind = bindChannel(fileHost, fileNonce);
-  const beforeFile = fileHost.messages.length;
-  fileBind.framePort.postMessage({ grace: "file-msg", nonce: fileNonce });
-  assert.equal(fileHost.messages.length, beforeFile);
+  // 4b. Declarative html: -> url: switch drops bridge, removes srcdoc, and clears contents cache.
+  host.reset();
+  const declHtmlBody = writeCString(
+    host.wasm.raw,
+    560,
+    '<iframe id="wv" data-gr-view data-gr="1" data-gr-html="<p>decl</p>"></iframe>'
+  );
+  host.grace.grace_js_commit(cssPtr, declHtmlBody);
+  const declFrame = host.document.getElementById("wv");
+  declFrame.contentWindow = { postMessage() {} };
+  host.frame = declFrame;
+  const declNonce1 = nonceOf(declFrame);
+  const declBind1 = bindChannel(host, declNonce1, declFrame.contentWindow, "null");
+  const declHandler1 = declBind1.hostPort.onmessage;
+  const beforeDeclSwitch = host.messages.length;
+  declBind1.framePort.postMessage({ grace: "decl-live", nonce: declNonce1 });
+  assert.deepEqual(host.messages.slice(beforeDeclSwitch).map(m => m.text), ["decl-live"]);
+  // Switch declaratively to WebView(url: ...).
+  const declUrlBody = writeCString(
+    host.wasm.raw,
+    560,
+    '<iframe id="wv" data-gr-view data-gr="1" src="https://example.test/ext"></iframe>'
+  );
+  host.grace.grace_js_commit(cssPtr, declUrlBody);
+  assert.equal(declBind1.hostPort.closed, true, "html->url switch must close old port");
+  assert.equal(declFrame.hasAttribute("srcdoc"), false, "html->url switch must remove srcdoc");
+  assert.equal(declFrame.getAttribute("src"), "https://example.test/ext");
+  const afterDeclSwitch = host.messages.length;
+  declBind1.framePort.postMessage({ grace: "after-html-to-url", nonce: declNonce1 });
+  declHandler1({ data: { grace: "after-html-to-url-queued", nonce: declNonce1 } });
+  assert.equal(host.messages.length, afterDeclSwitch);
+  // Switching back to the same html: markup must re-load with a fresh nonce (contents cache cleared).
+  const declHtmlBodyAgain = writeCString(
+    host.wasm.raw,
+    560,
+    '<iframe id="wv" data-gr-view data-gr="1" data-gr-html="<p>decl</p>"></iframe>'
+  );
+  host.grace.grace_js_commit(cssPtr, declHtmlBodyAgain);
+  assert.equal(declFrame.hasAttribute("srcdoc"), true);
+  const declNonce2 = nonceOf(declFrame);
+  assert.notEqual(declNonce2, declNonce1, "switching back to html: must generate a fresh nonce");
+  const declBind2 = bindChannel(host, declNonce2, declFrame.contentWindow, "null");
+  declBind2.framePort.postMessage({ grace: "decl-again", nonce: declNonce2 });
+  assert.deepEqual(host.messages.slice(afterDeclSwitch).map(m => m.text), ["decl-again"]);
+
+  // 4c. Removing data-gr-view from an <iframe> during reconciliation replaces and revokes it.
+  const stripHandler = declBind2.hostPort.onmessage;
+  const stripBody = writeCString(host.wasm.raw, 560, '<iframe id="wv" data-gr="1"></iframe>');
+  host.grace.grace_js_commit(cssPtr, stripBody);
+  const strippedFrame = host.document.getElementById("wv");
+  assert.notEqual(strippedFrame, declFrame, "removing data-gr-view from iframe must replace element");
+  assert.equal(strippedFrame.hasAttribute("data-gr-view"), false);
+  assert.equal(strippedFrame.hasAttribute("srcdoc"), false);
+  assert.equal(declBind2.hostPort.closed, true, "removing data-gr-view must close old port");
+  const afterStrip = host.messages.length;
+  declBind2.framePort.postMessage({ grace: "after-strip", nonce: declNonce2 });
+  stripHandler({ data: { grace: "after-strip-queued", nonce: declNonce2 } });
+  assert.equal(host.messages.length, afterStrip);
+
+  // Direct DOM removal of data-gr-view also causes isMountedView() to fail closed.
+  host.reset();
+  const directStrip = establish(host, "<p>direct-strip</p>");
+  host.frame.removeAttribute("data-gr-view");
+  const beforeDirectStrip = host.messages.length;
+  directStrip.port.postMessage({ grace: "after-direct-strip", nonce: directStrip.nonce });
+  assert.equal(host.messages.length, beforeDirectStrip);
+  assert.equal(directStrip.hostPort.closed, true);
+
+  // 4d. Overwriting shadow DOM on <div data-gr-view> proactively revokes child iframe port.
+  host.reset();
+  const shadowBody1 = writeCString(
+    host.wasm.raw,
+    560,
+    '<div id="wv" data-gr-view data-gr="1" data-gr-html="<p>v1</p>"></div>'
+  );
+  host.grace.grace_js_commit(cssPtr, shadowBody1);
+  command(host, "load_html", "<p>shadow-frame</p>", "");
+  const shadowDiv = host.document.getElementById("wv");
+  const shadowIframe = shadowDiv.shadowRoot.querySelector("iframe");
+  assert.ok(shadowIframe, "expected imperative child iframe in shadow root");
+  shadowIframe.contentWindow = { postMessage() {} };
+  const shadowNonce = nonceOf(shadowIframe);
+  const shadowBind = bindChannel(host, shadowNonce, shadowIframe.contentWindow, "null");
+  const beforeShadowOverwrite = host.messages.length;
+  shadowBind.framePort.postMessage({ grace: "shadow-live", nonce: shadowNonce });
+  assert.deepEqual(host.messages.slice(beforeShadowOverwrite).map(m => m.text), ["shadow-live"]);
+  const shadowBody2 = writeCString(
+    host.wasm.raw,
+    560,
+    '<div id="wv" data-gr-view data-gr="1" data-gr-html="<p>v2</p>"></div>'
+  );
+  host.grace.grace_js_commit(cssPtr, shadowBody2);
+  assert.equal(shadowBind.hostPort.closed, true, "shadow overwrite must proactively close child iframe port");
+  const afterShadowOverwrite = host.messages.length;
+  shadowBind.framePort.postMessage({ grace: "shadow-stale", nonce: shadowNonce });
+  assert.equal(host.messages.length, afterShadowOverwrite);
+
+  // 5. File origin disables messaging with a clear warning, both for origin "null" and Chrome's origin "file://".
+  for (const [label, origin, proto] of [
+    ["opaque-null", "null", "file:"],
+    ["chrome-file-origin", "file://", "file:"],
+  ]) {
+    const fileHost = await bootHost(origin, proto);
+    command(fileHost, "load_html", "<p>file</p>", "");
+    assert.ok(
+      fileHost.warnings.some(w => /http:\/\//.test(w) && /https:\/\//.test(w)),
+      `expected clear warning on ${label}`
+    );
+    assert.match(fileHost.frame.srcdoc, /const parentOrigin = null/, `expected null parentOrigin on ${label}`);
+    assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
+    assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']null["']/);
+    const fileNonce = nonceOf(fileHost.frame);
+    const fileBind = bindChannel(fileHost, fileNonce);
+    const beforeFile = fileHost.messages.length;
+    fileBind.framePort.postMessage({ grace: "file-msg", nonce: fileNonce });
+    assert.equal(fileHost.messages.length, beforeFile, `${label} must reject messages`);
+  }
 
   // 6. Guest string read/alloc tests with independent hardcoded fixtures (no copied oracle).
   const strHost = await bootHost();
