@@ -129,6 +129,7 @@ const ST_SIZE: i64 = 96
 const S_IFMT: i64 = 0xF000
 const S_IFREG: i64 = 0x8000
 const S_IFDIR: i64 = 0x4000
+const ELOOP: i64 = 62
 const DT_UNKNOWN: i64 = 0
 const DT_DIR: i64 = 4
 const DT_REG: i64 = 8
@@ -721,10 +722,13 @@ pub fn grace_fs_remove_all(path: str) -> i64 {
     0
 }
 
+/// Resolves links for as much of `path` as exists. Returns `""` when the system gives up on them
+/// (`ELOOP`): a path that still names a link is not where it leads.
 pub fn grace_fs_abs_path(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let buf = __mem.stack_alloc(4096)
     if realpath(__mem.ptr_of(path), buf) != 0 { return copy_cstr(buf) }
+    if last_error() == ELOOP { return dup_str("") }
     // Output paths often have missing parents. Resolve existing components
     // (including /tmp -> /private/tmp) and normalize the remainder lexically.
     var base = if str.starts_with(path, "/") { dup_str("/") } else { grace_sys_cwd() }
@@ -738,7 +742,11 @@ pub fn grace_fs_abs_path(path: str) -> str {
             base = grace_fs_path_parent(base)
         } else {
             base = grace_fs_path_join(base, part)
-            if realpath(__mem.ptr_of(base), buf) != 0 { base = copy_cstr(buf) }
+            if realpath(__mem.ptr_of(base), buf) != 0 {
+                base = copy_cstr(buf)
+            } else if last_error() == ELOOP {
+                return dup_str("")
+            }
         }
     }
     base
