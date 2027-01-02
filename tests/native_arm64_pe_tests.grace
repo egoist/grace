@@ -130,6 +130,7 @@ test "Windows ARM64 startup, DIR64 globals, zero-fill and CreateThread preserve 
     let first = b.read_u32_le(text + 20)
     let start = first + b.read_u32_le(opt + 16) - b.read_u32_le(text + 12)
     let end = first + b.read_u32_le(text + 8)
+    assert b.read_u32_le(start + 8) == 0xd10203e3  // sub x3, sp, #128 (covers 80B TLS)
     assert b.read_u32_le(start + 12) == 0x927ae463 // align TLS down to 64
     assert b.read_u32_le(start + 64) == 0x910003e3 // mov x3, sp
     assert b.read_u32_le(start + 68) == 0xf9001643 // str x3, [x18,#40]

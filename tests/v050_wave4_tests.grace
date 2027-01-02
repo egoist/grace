@@ -511,7 +511,8 @@ fn assert_capability_denied(res: CmdRes) {
     assert !str.contains(res.stdout, "SHOULD_DENY")
 }
 
-// Bounded cases: every named proc and net entry point, one program each.
+// Bounded cases for the tested proc and net entry points, one program each.
+// exec_replace, spawn_ex, and exec_capture_stdin share guards and are not separate cases here.
 // Expected denial comes from the allowlist rule, not from the runtime's parser.
 test "wave4: proc and net capability checks before resolution" {
     let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cap_paths_", str.from_i64(sys.pid())))
@@ -547,6 +548,13 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = sys.exec_capture(av)\n" +
         proc_tail)
     assert_capability_denied(run_grace2("run", p_cap))
+    let p_cap_miss = fs.path_join(dir, "proc_capture_missing.grace")
+    let _ = fs.write_text(p_cap_miss,
+        proc_head +
+        "        var av = StrVec.new(); av.push(\"grace-no-such-bin\")\n" +
+        "        let _ = sys.exec_capture(av)\n" +
+        proc_tail)
+    assert_capability_denied(run_grace2("run", p_cap_miss))
     if str.len(saved_filter) > 0 { let _ = sys.set_env("GRACE_TEST_FILTER", saved_filter) }
     let p_par = fs.path_join(dir, "proc_parallel.grace")
     let _ = fs.write_text(p_par,
@@ -555,6 +563,13 @@ test "wave4: proc and net capability checks before resolution" {
         "        let _ = sys.exec_parallel(cmds, 1)\n" +
         proc_tail)
     assert_capability_denied(run_grace2("run", p_par))
+    let p_par_miss = fs.path_join(dir, "proc_parallel_missing.grace")
+    let _ = fs.write_text(p_par_miss,
+        proc_head +
+        "        var cmds = StrVec.new(); cmds.push(\"grace-no-such-bin\")\n" +
+        "        let _ = sys.exec_parallel(cmds, 1)\n" +
+        proc_tail)
+    assert_capability_denied(run_grace2("run", p_par_miss))
     let p_spawn = fs.path_join(dir, "proc_spawn.grace")
     let linux_rt = str.eq(sys.os(), "linux") || str.eq(sys.os(), "android")
     if linux_rt {
