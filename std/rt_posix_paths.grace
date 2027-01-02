@@ -90,6 +90,19 @@ pub fn grace_fs_path_join(a: str, b: str) -> str {
     sb.finish()
 }
 
+/// Returns the part of `full`, a path found by walking `dir`, below `dir`, without a leading
+/// `/` however `dir` is spelled (`/`, `a`, `a/`, `a//`). A `dir` that is itself the file
+/// found has nothing below it and returns `full`.
+pub fn grace_fs_walk_rel(dir: str, full: str) -> str {
+    let n = str.len(full)
+    var start = str.len(dir)
+    while start < n && str.byte_at(full, start) == 47 {
+        start += 1
+    }
+    if start >= n { return dup_str(full) }
+    str.slice(full, start, n)
+}
+
 fn glob_match_rec(pat: str, pi_in: i64, plen: i64, txt: str, ti_in: i64, tlen: i64) -> bool {
     var pi = pi_in
     var ti = ti_in
