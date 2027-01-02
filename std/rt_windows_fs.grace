@@ -1851,6 +1851,19 @@ pub fn grace_sys_sigint_disable() {
 }
 pub fn grace_sys_exec_replace(argv: StrVec) -> i64 { let _ = argv; -1 }
 
+// Win32 has no process-level equivalent of `rlimit` for cumulative CPU seconds
+// or open descriptors, and a process cannot reliably assign itself to a
+// limiting Job object. Fail closed for any non-zero quota; never pretend success.
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    0
+}
+
 fn find_in_custom_path(path_val: str, bin: str) -> str {
     if str.len(bin) == 0 || str.len(path_val) == 0 { return dup_str("") }
     if root_len(bin) != 0 || str.contains(bin, "/") || str.contains(bin, "\\") {

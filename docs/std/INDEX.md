@@ -44,7 +44,7 @@
 | [`std.sse`](sse.md) | 35 | Pure-Grace WHATWG Server-Sent Events (`std.sse`) — Streaming Client & Server. |
 | [`std.str`](str.md) | 75 | Grace UTF-8 Strings & Zero-Copy Text Utilities (`std.str`). |
 | [`std.sync`](sync.md) | 132 | Grace Synchronization, Atomics & Shared Concurrency Primitives (`std.sync`). |
-| [`std.sys`](sys.md) | 76 | Grace OS, CLI Arguments, Environment, Process & Stdio (`std.sys`). |
+| [`std.sys`](sys.md) | 79 | Grace OS, CLI Arguments, Environment, Process & Stdio (`std.sys`). |
 | [`std.task`](task.md) | 13 | Grace Library-Level Structured Concurrency (`std.task`). |
 | [`std.term`](term.md) | 23 | Terminal raw mode, window dimensions, controlling TTY I/O, and stdio pipe capture (`std.term`). |
 | [`std.test`](test.md) | 13 | Grace Testing & Assertion Utilities (`std.test`). |

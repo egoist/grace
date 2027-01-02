@@ -13,7 +13,7 @@ and seamlessly mockable in tests with `with fs.memory(...)`.
 
 ## Types & Structs
 
-### `DirCap` · [L173](https://github.com/egoist/grace/blob/master/std/fs.grace#L173)
+### `DirCap` · [L174](https://github.com/egoist/grace/blob/master/std/fs.grace#L174)
 
 ```grace
 pub struct DirCap {
@@ -30,7 +30,7 @@ lexically, and on POSIX holds an open directory fd so every traversal uses
 `close()` when done to release the descriptor. Windows/Web fall back to the
 lexical checks only.
 
-### `DirEntries` · [L274](https://github.com/egoist/grace/blob/master/std/fs.grace#L274)
+### `DirEntries` · [L275](https://github.com/egoist/grace/blob/master/std/fs.grace#L275)
 
 ```grace
 pub struct DirEntries {
@@ -43,7 +43,7 @@ Typed directory listing backed by POSIX `d_type` (avoids per-entry `stat`).
 
 ## Constants
 
-### `ENTRY_OTHER` · [L265](https://github.com/egoist/grace/blob/master/std/fs.grace#L265)
+### `ENTRY_OTHER` · [L266](https://github.com/egoist/grace/blob/master/std/fs.grace#L266)
 
 ```grace
 pub const ENTRY_OTHER: i64 = 0
@@ -51,7 +51,7 @@ pub const ENTRY_OTHER: i64 = 0
 
 Directory entry kind returned by `read_dir_entries`.
 
-### `ENTRY_FILE` · [L267](https://github.com/egoist/grace/blob/master/std/fs.grace#L267)
+### `ENTRY_FILE` · [L268](https://github.com/egoist/grace/blob/master/std/fs.grace#L268)
 
 ```grace
 pub const ENTRY_FILE: i64  = 1
@@ -59,7 +59,7 @@ pub const ENTRY_FILE: i64  = 1
 
 Regular file entry kind.
 
-### `ENTRY_DIR` · [L269](https://github.com/egoist/grace/blob/master/std/fs.grace#L269)
+### `ENTRY_DIR` · [L270](https://github.com/egoist/grace/blob/master/std/fs.grace#L270)
 
 ```grace
 pub const ENTRY_DIR: i64   = 2
@@ -67,7 +67,7 @@ pub const ENTRY_DIR: i64   = 2
 
 Directory entry kind.
 
-### `ENTRY_LINK` · [L271](https://github.com/egoist/grace/blob/master/std/fs.grace#L271)
+### `ENTRY_LINK` · [L272](https://github.com/egoist/grace/blob/master/std/fs.grace#L272)
 
 ```grace
 pub const ENTRY_LINK: i64  = 3
@@ -300,7 +300,7 @@ pub fn walk_dir(root: str) -> StrVec with fs.Read
 
 Recursively walks `root` and returns sorted file paths as an owned `StrVec`.
 
-### `abs_path` · [L124](https://github.com/egoist/grace/blob/master/std/fs.grace#L124)
+### `abs_path` · [L125](https://github.com/egoist/grace/blob/master/std/fs.grace#L125)
 
 ```grace
 pub fn abs_path(path: str) -> str with fs.Read
@@ -309,9 +309,10 @@ pub fn abs_path(path: str) -> str with fs.Read
 **Effects:** `with fs.Read`
 
 Resolves `path` to an absolute filesystem path.
-On macOS and Windows, returns `""` when the system gives up on its links: too many, or a circle.
+Returns `""` on link loops or when resolving `path` exceeds the OS link limit
+(`> 40` symlinks on Linux, `ELOOP` on macOS, `ERROR_CANT_RESOLVE_FILENAME` on Windows).
 
-### `glob_match` · [L129](https://github.com/egoist/grace/blob/master/std/fs.grace#L129)
+### `glob_match` · [L130](https://github.com/egoist/grace/blob/master/std/fs.grace#L130)
 
 ```grace
 pub fn glob_match(pattern: str, text: str) -> bool
@@ -319,7 +320,7 @@ pub fn glob_match(pattern: str, text: str) -> bool
 
 Matches `text` against a glob `pattern` supporting `*`, `**`, `?`, and `[a-z]`.
 
-### `path_parent` · [L134](https://github.com/egoist/grace/blob/master/std/fs.grace#L134)
+### `path_parent` · [L135](https://github.com/egoist/grace/blob/master/std/fs.grace#L135)
 
 ```grace
 pub fn path_parent(path: str) -> str
@@ -327,7 +328,7 @@ pub fn path_parent(path: str) -> str
 
 Returns parent directory of `path`.
 
-### `path_stem` · [L139](https://github.com/egoist/grace/blob/master/std/fs.grace#L139)
+### `path_stem` · [L140](https://github.com/egoist/grace/blob/master/std/fs.grace#L140)
 
 ```grace
 pub fn path_stem(path: str) -> str
@@ -335,7 +336,7 @@ pub fn path_stem(path: str) -> str
 
 Returns filename stem without extension.
 
-### `path_ext` · [L144](https://github.com/egoist/grace/blob/master/std/fs.grace#L144)
+### `path_ext` · [L145](https://github.com/egoist/grace/blob/master/std/fs.grace#L145)
 
 ```grace
 pub fn path_ext(path: str) -> str
@@ -343,7 +344,7 @@ pub fn path_ext(path: str) -> str
 
 Returns file extension without leading dot.
 
-### `path_join` · [L149](https://github.com/egoist/grace/blob/master/std/fs.grace#L149)
+### `path_join` · [L150](https://github.com/egoist/grace/blob/master/std/fs.grace#L150)
 
 ```grace
 pub fn path_join(a: str, b: str) -> str
@@ -351,7 +352,7 @@ pub fn path_join(a: str, b: str) -> str
 
 Joins two path segments.
 
-### `lock_file` · [L157](https://github.com/egoist/grace/blob/master/std/fs.grace#L157)
+### `lock_file` · [L158](https://github.com/egoist/grace/blob/master/std/fs.grace#L158)
 
 ```grace
 pub fn lock_file(path: str, exclusive: bool) -> i64 with fs.Read + fs.Write
@@ -364,7 +365,7 @@ Uses `flock`/`fcntl` on POSIX and `LockFileEx` on Windows.
 Returns a descriptor `>= 0` on success or `-1` when the lock is held or
 unsupported (Web). Release with `unlock_file(fd)`.
 
-### `unlock_file` · [L162](https://github.com/egoist/grace/blob/master/std/fs.grace#L162)
+### `unlock_file` · [L163](https://github.com/egoist/grace/blob/master/std/fs.grace#L163)
 
 ```grace
 pub fn unlock_file(fd: i64) with fs.Write
@@ -374,7 +375,7 @@ pub fn unlock_file(fd: i64) with fs.Write
 
 Releases a file lock and closes the descriptor returned by `lock_file`.
 
-### `dir` · [L179](https://github.com/egoist/grace/blob/master/std/fs.grace#L179)
+### `dir` · [L180](https://github.com/egoist/grace/blob/master/std/fs.grace#L180)
 
 ```grace
 pub fn dir(root: str) -> DirCap with fs.Read
@@ -384,7 +385,7 @@ pub fn dir(root: str) -> DirCap with fs.Read
 
 Returns a directory-scoped capability rooted at `root`.
 
-### `chmod` · [L300](https://github.com/egoist/grace/blob/master/std/fs.grace#L300)
+### `chmod` · [L301](https://github.com/egoist/grace/blob/master/std/fs.grace#L301)
 
 ```grace
 pub fn chmod(path: str, mode: i64) -> bool with fs.Write
@@ -394,7 +395,7 @@ pub fn chmod(path: str, mode: i64) -> bool with fs.Write
 
 Sets POSIX file permission bits (e.g. `0o600`, `0o755`) on `path`.
 
-### `write_text_mode` · [L305](https://github.com/egoist/grace/blob/master/std/fs.grace#L305)
+### `write_text_mode` · [L306](https://github.com/egoist/grace/blob/master/std/fs.grace#L306)
 
 ```grace
 pub fn write_text_mode(path: str, content: str, mode: i64) -> bool with fs.Write
@@ -404,7 +405,7 @@ pub fn write_text_mode(path: str, content: str, mode: i64) -> bool with fs.Write
 
 Writes UTF-8 text to `path` with explicit POSIX permission bits `mode`.
 
-### `write_bytes_mode` · [L310](https://github.com/egoist/grace/blob/master/std/fs.grace#L310)
+### `write_bytes_mode` · [L311](https://github.com/egoist/grace/blob/master/std/fs.grace#L311)
 
 ```grace
 pub fn write_bytes_mode(path: str, content: Bytes, mode: i64) -> bool with fs.Write
@@ -414,7 +415,7 @@ pub fn write_bytes_mode(path: str, content: Bytes, mode: i64) -> bool with fs.Wr
 
 Writes raw bytes to `path` with explicit POSIX permission bits `mode`.
 
-### `symlink` · [L315](https://github.com/egoist/grace/blob/master/std/fs.grace#L315)
+### `symlink` · [L316](https://github.com/egoist/grace/blob/master/std/fs.grace#L316)
 
 ```grace
 pub fn symlink(target: str, link_path: str) -> bool with fs.Write
@@ -424,7 +425,7 @@ pub fn symlink(target: str, link_path: str) -> bool with fs.Write
 
 Creates a symbolic link at `link_path` pointing to `target`.
 
-### `readlink` · [L320](https://github.com/egoist/grace/blob/master/std/fs.grace#L320)
+### `readlink` · [L321](https://github.com/egoist/grace/blob/master/std/fs.grace#L321)
 
 ```grace
 pub fn readlink(path: str) -> str with fs.Read
@@ -434,7 +435,7 @@ pub fn readlink(path: str) -> str with fs.Read
 
 Reads the target of symbolic link `path`, or `""` on error.
 
-### `is_symlink` · [L325](https://github.com/egoist/grace/blob/master/std/fs.grace#L325)
+### `is_symlink` · [L326](https://github.com/egoist/grace/blob/master/std/fs.grace#L326)
 
 ```grace
 pub fn is_symlink(path: str) -> bool with fs.Read
@@ -444,7 +445,7 @@ pub fn is_symlink(path: str) -> bool with fs.Read
 
 Returns `true` if `path` exists as a symbolic link (does not follow links).
 
-### `is_executable` · [L330](https://github.com/egoist/grace/blob/master/std/fs.grace#L330)
+### `is_executable` · [L331](https://github.com/egoist/grace/blob/master/std/fs.grace#L331)
 
 ```grace
 pub fn is_executable(path: str) -> bool with fs.Read
@@ -454,7 +455,7 @@ pub fn is_executable(path: str) -> bool with fs.Read
 
 Returns `true` if `path` is an executable regular file.
 
-### `mtime_ns` · [L335](https://github.com/egoist/grace/blob/master/std/fs.grace#L335)
+### `mtime_ns` · [L336](https://github.com/egoist/grace/blob/master/std/fs.grace#L336)
 
 ```grace
 pub fn mtime_ns(path: str) -> i64 with fs.Read
@@ -464,7 +465,7 @@ pub fn mtime_ns(path: str) -> i64 with fs.Read
 
 Returns modification time of `path` in Unix nanoseconds, or `0` on error.
 
-### `file_id` · [L342](https://github.com/egoist/grace/blob/master/std/fs.grace#L342)
+### `file_id` · [L343](https://github.com/egoist/grace/blob/master/std/fs.grace#L343)
 
 ```grace
 pub fn file_id(path: str) -> str with fs.Read
@@ -476,7 +477,7 @@ Names the file or directory that `path` leads to, whatever it is called there: t
 the same `file_id` are one file, also through hard links, network shares of this machine and
 second mounts. Empty when nothing is there.
 
-### `link_count` · [L349](https://github.com/egoist/grace/blob/master/std/fs.grace#L349)
+### `link_count` · [L350](https://github.com/egoist/grace/blob/master/std/fs.grace#L350)
 
 ```grace
 pub fn link_count(path: str) -> i64 with fs.Read
@@ -486,7 +487,7 @@ pub fn link_count(path: str) -> i64 with fs.Read
 
 Number of hard links to the file `path` leads to, or `0` when nothing is there.
 
-### `realpath` · [L356](https://github.com/egoist/grace/blob/master/std/fs.grace#L356)
+### `realpath` · [L359](https://github.com/egoist/grace/blob/master/std/fs.grace#L359)
 
 ```grace
 pub fn realpath(path: str) -> str with fs.Read
@@ -495,9 +496,11 @@ pub fn realpath(path: str) -> str with fs.Read
 **Effects:** `with fs.Read`
 
 Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
-On macOS and Windows, returns `""` when the system gives up on its links: too many, or a circle.
+Returns `""` rather than a path still naming an unexpanded link on link loops or when
+resolving `path` exceeds the OS link limit (`> 40` symlinks on Linux, `ELOOP` on macOS,
+`ERROR_CANT_RESOLVE_FILENAME` on Windows).
 
-### `read_dir_entries` · [L362](https://github.com/egoist/grace/blob/master/std/fs.grace#L362)
+### `read_dir_entries` · [L365](https://github.com/egoist/grace/blob/master/std/fs.grace#L365)
 
 ```grace
 pub fn read_dir_entries(path: str) -> DirEntries with fs.Read
@@ -508,7 +511,7 @@ pub fn read_dir_entries(path: str) -> DirEntries with fs.Read
 Lists directory `path` with entry kinds (`ENTRY_FILE`, `ENTRY_DIR`, `ENTRY_LINK`)
 directly from `d_type`, avoiding per-entry `stat()` syscalls.
 
-### `open_readonly` · [L371](https://github.com/egoist/grace/blob/master/std/fs.grace#L371)
+### `open_readonly` · [L374](https://github.com/egoist/grace/blob/master/std/fs.grace#L374)
 
 ```grace
 pub fn open_readonly(path: str) -> i64 with fs.Read
@@ -519,7 +522,7 @@ pub fn open_readonly(path: str) -> i64 with fs.Read
 Opens an existing file read-only and returns a raw handle (`< 0` on error).
 Close it with `close_fd`.
 
-### `close_fd` · [L376](https://github.com/egoist/grace/blob/master/std/fs.grace#L376)
+### `close_fd` · [L379](https://github.com/egoist/grace/blob/master/std/fs.grace#L379)
 
 ```grace
 pub fn close_fd(fd: i64)
@@ -527,7 +530,7 @@ pub fn close_fd(fd: i64)
 
 Closes a raw handle returned by `open_readonly`.
 
-### `fd_size` · [L381](https://github.com/egoist/grace/blob/master/std/fs.grace#L381)
+### `fd_size` · [L384](https://github.com/egoist/grace/blob/master/std/fs.grace#L384)
 
 ```grace
 pub fn fd_size(fd: i64) -> i64 with fs.Read
@@ -537,7 +540,7 @@ pub fn fd_size(fd: i64) -> i64 with fs.Read
 
 Returns the byte length of the open file handle (`-1` on error).
 
-### `read_at_into` · [L387](https://github.com/egoist/grace/blob/master/std/fs.grace#L387)
+### `read_at_into` · [L390](https://github.com/egoist/grace/blob/master/std/fs.grace#L390)
 
 ```grace
 pub fn read_at_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool with fs.Read
@@ -550,7 +553,7 @@ Reads `n` bytes starting at byte offset `off` from `fd` directly into `out`
 
 ## Methods
 
-### `DirCap.close` · [L190](https://github.com/egoist/grace/blob/master/std/fs.grace#L190)
+### `DirCap.close` · [L191](https://github.com/egoist/grace/blob/master/std/fs.grace#L191)
 
 ```grace
 pub fn close(self) with fs.Read
@@ -560,7 +563,7 @@ pub fn close(self) with fs.Read
 
 Releases the underlying directory descriptor (no-op on Windows/Web).
 
-### `DirCap.resolve` · [L195](https://github.com/egoist/grace/blob/master/std/fs.grace#L195)
+### `DirCap.resolve` · [L196](https://github.com/egoist/grace/blob/master/std/fs.grace#L196)
 
 ```grace
 pub fn resolve(self, rel: str) -> str with fs.Read
@@ -570,7 +573,7 @@ pub fn resolve(self, rel: str) -> str with fs.Read
 
 Resolves `rel` inside this capability, or returns `""` if it escapes.
 
-### `DirCap.read_text` · [L215](https://github.com/egoist/grace/blob/master/std/fs.grace#L215)
+### `DirCap.read_text` · [L216](https://github.com/egoist/grace/blob/master/std/fs.grace#L216)
 
 ```grace
 pub fn read_text(self, rel: str) -> str with fs.Read
@@ -580,7 +583,7 @@ pub fn read_text(self, rel: str) -> str with fs.Read
 
 Reads a UTF-8 file relative to this capability root.
 
-### `DirCap.read_bytes` · [L222](https://github.com/egoist/grace/blob/master/std/fs.grace#L222)
+### `DirCap.read_bytes` · [L223](https://github.com/egoist/grace/blob/master/std/fs.grace#L223)
 
 ```grace
 pub fn read_bytes(self, rel: str) -> Bytes with fs.Read
@@ -590,7 +593,7 @@ pub fn read_bytes(self, rel: str) -> Bytes with fs.Read
 
 Reads raw bytes relative to this capability root.
 
-### `DirCap.exists` · [L229](https://github.com/egoist/grace/blob/master/std/fs.grace#L229)
+### `DirCap.exists` · [L230](https://github.com/egoist/grace/blob/master/std/fs.grace#L230)
 
 ```grace
 pub fn exists(self, rel: str) -> bool with fs.Read
@@ -600,7 +603,7 @@ pub fn exists(self, rel: str) -> bool with fs.Read
 
 Returns `true` if `rel` exists inside this capability root.
 
-### `DirCap.write_text` · [L236](https://github.com/egoist/grace/blob/master/std/fs.grace#L236)
+### `DirCap.write_text` · [L237](https://github.com/egoist/grace/blob/master/std/fs.grace#L237)
 
 ```grace
 pub fn write_text(self, rel: str, content: str) -> bool with fs.Read + fs.Write
@@ -610,7 +613,7 @@ pub fn write_text(self, rel: str, content: str) -> bool with fs.Read + fs.Write
 
 Writes UTF-8 `content` to `rel`; returns `false` if `rel` escapes.
 
-### `DirCap.mkdir` · [L243](https://github.com/egoist/grace/blob/master/std/fs.grace#L243)
+### `DirCap.mkdir` · [L244](https://github.com/egoist/grace/blob/master/std/fs.grace#L244)
 
 ```grace
 pub fn mkdir(self, rel: str) -> bool with fs.Read + fs.Write
@@ -620,7 +623,7 @@ pub fn mkdir(self, rel: str) -> bool with fs.Read + fs.Write
 
 Creates a directory (and missing parents) relative to this capability root.
 
-### `DirCap.list_dir` · [L250](https://github.com/egoist/grace/blob/master/std/fs.grace#L250)
+### `DirCap.list_dir` · [L251](https://github.com/egoist/grace/blob/master/std/fs.grace#L251)
 
 ```grace
 pub fn list_dir(self, rel: str) -> StrVec with fs.Read
@@ -630,7 +633,7 @@ pub fn list_dir(self, rel: str) -> StrVec with fs.Read
 
 Lists a directory relative to this capability root.
 
-### `DirCap.remove` · [L257](https://github.com/egoist/grace/blob/master/std/fs.grace#L257)
+### `DirCap.remove` · [L258](https://github.com/egoist/grace/blob/master/std/fs.grace#L258)
 
 ```grace
 pub fn remove(self, rel: str) -> bool with fs.Read + fs.Write
@@ -640,7 +643,7 @@ pub fn remove(self, rel: str) -> bool with fs.Read + fs.Write
 
 Removes a file relative to this capability root.
 
-### `DirEntries.len` · [L281](https://github.com/egoist/grace/blob/master/std/fs.grace#L281)
+### `DirEntries.len` · [L282](https://github.com/egoist/grace/blob/master/std/fs.grace#L282)
 
 ```grace
 pub fn len(self) -> i64
@@ -648,7 +651,7 @@ pub fn len(self) -> i64
 
 Returns the number of entries in this listing.
 
-### `DirEntries.name` · [L284](https://github.com/egoist/grace/blob/master/std/fs.grace#L284)
+### `DirEntries.name` · [L285](https://github.com/egoist/grace/blob/master/std/fs.grace#L285)
 
 ```grace
 pub fn name(self, i: i64) -> str
@@ -656,7 +659,7 @@ pub fn name(self, i: i64) -> str
 
 Returns the entry name at index `i`.
 
-### `DirEntries.kind` · [L287](https://github.com/egoist/grace/blob/master/std/fs.grace#L287)
+### `DirEntries.kind` · [L288](https://github.com/egoist/grace/blob/master/std/fs.grace#L288)
 
 ```grace
 pub fn kind(self, i: i64) -> i64
@@ -664,7 +667,7 @@ pub fn kind(self, i: i64) -> i64
 
 Returns the `ENTRY_*` kind at index `i`.
 
-### `DirEntries.is_file` · [L290](https://github.com/egoist/grace/blob/master/std/fs.grace#L290)
+### `DirEntries.is_file` · [L291](https://github.com/egoist/grace/blob/master/std/fs.grace#L291)
 
 ```grace
 pub fn is_file(self, i: i64) -> bool
@@ -672,7 +675,7 @@ pub fn is_file(self, i: i64) -> bool
 
 Returns `true` if entry `i` is a regular file.
 
-### `DirEntries.is_dir` · [L293](https://github.com/egoist/grace/blob/master/std/fs.grace#L293)
+### `DirEntries.is_dir` · [L294](https://github.com/egoist/grace/blob/master/std/fs.grace#L294)
 
 ```grace
 pub fn is_dir(self, i: i64) -> bool
@@ -680,7 +683,7 @@ pub fn is_dir(self, i: i64) -> bool
 
 Returns `true` if entry `i` is a directory.
 
-### `DirEntries.is_symlink` · [L296](https://github.com/egoist/grace/blob/master/std/fs.grace#L296)
+### `DirEntries.is_symlink` · [L297](https://github.com/egoist/grace/blob/master/std/fs.grace#L297)
 
 ```grace
 pub fn is_symlink(self, i: i64) -> bool

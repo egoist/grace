@@ -73,6 +73,13 @@ pub const SIGPIPE: i64 = 13
 pub const SIGTERM: i64 = 15
 pub const SIG_IGN: i64 = 1
 
+// Linux `struct rlimit64` resource ids (asm-generic/resource.h) and the
+// 16-byte `{ rlim_cur: u64, rlim_max: u64 }` layout used by `prlimit64`.
+const RLIMIT_CPU: i64 = 0
+const RLIMIT_NOFILE: i64 = 7
+const RLIMIT_AS: i64 = 9
+const RLIMIT_STRUCT_SIZE: i64 = 16
+
 // `access` mode bits
 pub const F_OK: i64 = 0
 pub const X_OK: i64 = 1
@@ -826,6 +833,7 @@ fn build_abs_from_parts(parts: StrVec) -> str {
 
 /// Resolves `path` to a normalized absolute filesystem path, expanding symlinks
 /// via `SYS_readlink` (pure Grace `realpath` + lexical fallback for non-existent paths).
+/// Returns `""` when the path needs more than `MAX_SYMLINK_DEPTH` (40) symlinks, as the kernel does.
 pub fn grace_fs_abs_path(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     var initial: str = ""
@@ -856,18 +864,18 @@ pub fn grace_fs_abs_path(path: str) -> str {
             continue
         }
         resolved.push(seg)
-        if symlinks_followed < MAX_SYMLINK_DEPTH {
-            let cand = build_abs_from_parts(resolved)
-            let nr = __sys.call4(SYS_READLINKAT, AT_FDCWD, __mem.ptr_of(cand), lbptr, 4096)
-            if nr > 0 {
-                symlinks_followed += 1
-                let _ = resolved.pop()
-                let target = link_buf.slice_str(0, nr)
-                if str.len(target) > 0 && str.byte_at(target, 0) == 47 {
-                    resolved.clear()
-                }
-                push_path_parts_rev(target, mut pending)
+        let cand = build_abs_from_parts(resolved)
+        let nr = __sys.call4(SYS_READLINKAT, AT_FDCWD, __mem.ptr_of(cand), lbptr, 4096)
+        if nr > 0 {
+            // Refuse targets that filled the readlink buffer (possible truncation) or exceed ELOOP depth.
+            if nr >= 4096 || symlinks_followed >= MAX_SYMLINK_DEPTH { return dup_str("") }
+            symlinks_followed += 1
+            let _ = resolved.pop()
+            let target = link_buf.slice_str(0, nr)
+            if str.len(target) > 0 && str.byte_at(target, 0) == 47 {
+                resolved.clear()
             }
+            push_path_parts_rev(target, mut pending)
         }
     }
 
@@ -3571,6 +3579,61 @@ pub fn grace_sys_env_entries() -> StrVec {
 
 pub fn grace_sys_setsid() -> i64 {
     __sys.call0(SYS_SETSID)
+}
+
+// Reads the current `{ rlim_cur, rlim_max }` pair for `resource` into `rl` via
+// `prlimit64(0, resource, NULL, rl)` (works across Linux x64/arm64 and Android
+// arm64 seccomp filters). Returns `1` on success, `0` on syscall failure.
+fn linux_get_rlimit(resource: i64, rl: i64) -> i64 {
+    __mem.store_i64(rl, 0, 0)
+    __mem.store_i64(rl, 8, 0)
+    if __sys.call4(SYS_PRLIMIT64, 0, resource, 0, rl) != 0 { return 0 }
+    1
+}
+
+// Returns `1` if `value` (positive i64) does not exceed the current hard limit
+// of `resource`, `0` otherwise. Unsigned `rlim_max >= 2^63` (including Linux
+// `RLIM_INFINITY = ~0u64`, which reads back as `-1` in signed i64) has
+// `hard < 0`, so any positive finite `value` is strictly below it.
+fn linux_rlimit_allows(resource: i64, value: i64) -> i64 {
+    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if linux_get_rlimit(resource, rl) == 0 { return 0 }
+    let hard = __mem.load_i64(rl, 8)
+    if hard >= 0 && value > hard { return 0 }
+    1
+}
+
+// Lowers both soft and hard limits of `resource` to `value` (positive i64) via
+// `prlimit64(0, resource, rl, NULL)`. Returns `1` on success, `0` on error.
+fn linux_lower_rlimit(resource: i64, value: i64) -> i64 {
+    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if linux_get_rlimit(resource, rl) == 0 { return 0 }
+    let hard = __mem.load_i64(rl, 8)
+    if hard >= 0 && value > hard { return 0 }
+    __mem.store_i64(rl, 0, value)
+    __mem.store_i64(rl, 8, value)
+    if __sys.call4(SYS_PRLIMIT64, 0, resource, rl, 0) != 0 { return 0 }
+    1
+}
+
+/// Applies explicit process-level resource quotas on Linux/Android via
+/// `prlimit64`. Every requested limit is pre-checked against the current hard
+/// limit before any is lowered; returns `1` only if all requested limits
+/// succeeded, and `0` on any unsupported or failing limit (fail-closed).
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    if max_rss_bytes > 0 && linux_rlimit_allows(RLIMIT_AS, max_rss_bytes) == 0 { return 0 }
+    if max_cpu_seconds > 0 && linux_rlimit_allows(RLIMIT_CPU, max_cpu_seconds) == 0 { return 0 }
+    if max_open_files > 0 && linux_rlimit_allows(RLIMIT_NOFILE, max_open_files) == 0 { return 0 }
+    if max_rss_bytes > 0 && linux_lower_rlimit(RLIMIT_AS, max_rss_bytes) == 0 { return 0 }
+    if max_cpu_seconds > 0 && linux_lower_rlimit(RLIMIT_CPU, max_cpu_seconds) == 0 { return 0 }
+    if max_open_files > 0 && linux_lower_rlimit(RLIMIT_NOFILE, max_open_files) == 0 { return 0 }
+    1
 }
 
 pub fn grace_sys_ignore_sigpipe() {

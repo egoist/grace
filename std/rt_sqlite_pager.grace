@@ -15,6 +15,7 @@ const SHARED: i64 = 0x40000002
 const BUSY: i64 = 5
 const IOERR: i64 = 10
 const CORRUPT: i64 = 11
+const CANTOPEN: i64 = 14
 const MAGIC: i64 = 0xd9d505f920a163d7
 const MARK_HDR_LEN: i64 = 192
 const MARK_SYNCED: i64 = 1
@@ -74,11 +75,16 @@ fn publish_wal(wal: str, frames: Bytes, sync: bool) -> bool {
     sql_sync_parent(wal)
 }
 
-pub fn pager_path(path: str) -> str { __rt.fs_abs_path(path) }
+pub fn pager_path(path: str) -> str {
+    if path == "" { return "" }
+    __rt.fs_abs_path(path)
+}
 pub fn pager_exists(path: str) -> bool { __rt.fs_exists(path) }
 
 pub fn pager_backup(source: str, path: str, data: Bytes) -> bool {
-    if path == "" || source == pager_path(path) || data.len() == 0 { return false }
+    if path == "" || data.len() == 0 { return false }
+    let target = pager_path(path)
+    if target == "" || source == target { return false }
     // Keep the destination inode stable for peers that have it open.
     let fd = pager_reserve(path, 0)
     if fd < 0 { return false }
@@ -793,6 +799,7 @@ fn mark_store_delete(mut mark: Bytes, fd: i64, after: Bytes, need_hash: bool) {
 // Fast read-only probe for `PRAGMA journal_mode` (bytes 18..19 of page 1).
 // Returns 1 (delete), 2 (wal), 0 (new/empty file), -1 (fallback to full refresh), or -errcode.
 pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 {
+    if path == "" { return -CANTOPEN }
     if !__rt.fs_exists(path) { return 0 }
     if has_file(path, "-journal") || has_file(path, "-wal") || has_file(path, "-shm") {
         return -1
@@ -866,6 +873,7 @@ fn index_unchanged(hdr: Bytes, mark: Bytes) -> bool {
 }
 
 fn has_file(path: str, suffix: str) -> bool {
+    if path == "" { return false }
     let name = path + suffix
     __rt.fs_exists(name)
 }
@@ -873,6 +881,7 @@ fn has_file(path: str, suffix: str) -> bool {
 // Open the database and take the locks of a snapshot reader.
 fn open_locked(path: str, mut map: PageMap) -> i64 {
     map.header.clear()
+    if path == "" { return CANTOPEN }
     let fd = sql_open(path, 0)
     if fd < 0 { return IOERR }
     if !sql_lock(fd, PENDING, 1, 1) { sql_close(fd); return BUSY }
@@ -923,9 +932,10 @@ fn unchanged(path: str, previous: Bytes, mark: Bytes, map: PageMap) -> bool {
 fn index_appeared(path: str, map: PageMap) -> bool { map.index < 0 && has_file(path, "-shm") }
 
 fn read_once(path: str, readonly: bool, previous: Bytes, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 {
+    if path == "" { return CANTOPEN }
     let hot = has_file(path, "-journal")
     if !__rt.fs_exists(path) {
-        if readonly || hot || has_file(path, "-wal") || has_file(path, "-shm") { return 14 }
+        if readonly || hot || has_file(path, "-wal") || has_file(path, "-shm") { return CANTOPEN }
         return -2
     }
     if hot && readonly { return BUSY }
@@ -988,6 +998,7 @@ pub fn pager_open_pages(path: str, readonly: bool, ms: i64, previous: Bytes, mut
 }
 
 fn reserve_once(path: str) -> i64 {
+    if path == "" { return -CANTOPEN }
     let fd = sql_open(path, 1)
     if fd < 0 { return -IOERR }
     if !sql_lock(fd, RESERVED, 1, 2) { sql_close(fd); return -BUSY }
@@ -1020,6 +1031,7 @@ fn remember_commit(mut mark: Bytes, frames: Bytes, previous: i64, size: i64) {
 // Collect a read-only WAL status while holding the same database and
 // WAL-index locks as a snapshot reader. Never repair or retire a sidecar.
 pub fn pager_wal_status(path: str, mut counts: Vec[i64]) -> i64 {
+    if path == "" { return CANTOPEN }
     if counts.len() < 2 { return IOERR }
     let fd = sql_open(path, 0)
     if fd < 0 { return IOERR }

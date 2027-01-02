@@ -237,6 +237,52 @@ grace pkg verify
 sh tools/security_baseline.sh
 ```
 
+## Explicit process resource quotas (`sys.set_resource_limits`)
+
+`std.http.ServerLimits` caps a server's requests; it does not cap the process.
+For an explicit process-level quota, opt in with `std.sys`:
+
+```grace
+use std.sys.{ResourceLimits}
+
+let ok = sys.set_resource_limits(ResourceLimits {
+    max_rss_bytes: 4294967296,   // 4 GiB address-space / data cap; 0 = unset
+    max_cpu_seconds: 3600,       // cumulative CPU seconds; 0 = unset
+    max_open_files: 512,         // open file descriptors; 0 = unset
+})
+```
+
+`ResourceLimits.new()` returns all-zero fields. **Every `0` field leaves that OS
+limit completely untouched** — no syscall, no implicit cost, no behavior change.
+`set_resource_limits` returns `true` only when every requested (non-zero) limit
+was installed; negative values, unsupported platforms and failing syscalls
+return `false` (fail-closed, never a silent downgrade). All-zero limits make no
+OS calls and return `true` on every platform.
+
+On POSIX targets, requested values are pre-checked against the current hard
+limit (`prlimit64` on Linux/Android, `getrlimit` on macOS/iOS), then both the
+soft and hard limits are lowered to the requested value (`prlimit64` on
+Linux/Android, `setrlimit` on macOS/iOS). A lowered hard limit cannot be raised
+again without `CAP_SYS_RESOURCE`, so the call is irreversible for the lifetime
+of the process; requesting a larger value later returns `false`. `RLIMIT_CPU`
+delivers `SIGXCPU` at the soft limit and `SIGKILL` at the hard limit.
+
+| Target | `max_rss_bytes` | `max_cpu_seconds` | `max_open_files` |
+| --- | --- | --- | --- |
+| Linux x64 / arm64 (`linux-*`, `android-arm64`, musl) | `RLIMIT_AS` (virtual address space, not RSS) | `RLIMIT_CPU` | `RLIMIT_NOFILE` |
+| macOS / iOS x64 & arm64 | `RLIMIT_DATA`; modern macOS returns `EINVAL` when lowering from `RLIM_INFINITY`, so this field fails closed | `RLIMIT_CPU` | `RLIMIT_NOFILE` |
+| Windows x64 / arm64 | unsupported (`false`) | unsupported (`false`) | unsupported (`false`) |
+| `wasm32` / `web` | unsupported (`false`) | unsupported (`false`) | unsupported (`false`) |
+
+**Limitations:** there is no cgroup `memory.max` / `cpu.max` integration and no
+Windows Job Object or `SetProcessInformation(ProcessMemoryLimit)` support; the
+API does not raise limits, reserve memory, or isolate individual fibers. On
+Windows and WebAssembly any non-zero quota fails closed with `false`. If an
+unexpected kernel error occurs after earlier limits in the same call were
+already applied, `set_resource_limits` still returns `false` without rolling
+back those already-lowered hard limits. See `tests/sys_limits_tests.grace` for
+the platform-gated behavior matrix.
+
 ## Static audit of platform runtimes (`std/rt_*.grace`)
 
 The 43 trusted host-ABI modules under `std/rt_*.grace` declare raw `extern "C"` symbols and a small number of `with` effects. Instead of excluding the whole directory from static checks, `sh tools/ci_check.sh` applies a **layered, explicit baseline**:
