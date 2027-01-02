@@ -13,25 +13,29 @@ const CHAIN: i64 = 70
 
 fn link_dir(target: str, link: str) -> bool with fs.Read + fs.Write {
     if !str.eq(sys.os(), "windows") { return fs.symlink(target, link) }
+    let win_link = str.replace_all(link, "/", "\\")
+    let win_target = str.replace_all(target, "/", "\\")
     var argv = StrVec.new()
     argv.push("cmd")
     argv.push("/c")
     argv.push("mklink")
     argv.push("/J")
-    argv.push(link)
-    argv.push(target)
+    argv.push(win_link)
+    argv.push(win_target)
     sys.exec_capture(argv) == 0
 }
 
 // Links `<dir>/l70 -> l69 -> ... -> l1 -> target`, so that `l<n>` needs n links.
+// Build from the outer link inward so `next` is never already an over-limit chain:
+// on Windows, `mklink /J` resolves the target's volume (via GetVolumePathName), which
+// follows existing junctions and fails once `next` exceeds Windows' reparse limit.
 fn link_chain(dir: str, target: str) with fs.Read + fs.Write {
-    var next = target
-    var n: i64 = 1
-    while n <= CHAIN {
-        let link = fs.path_join(dir, "l" + str.from_i64(n))
-        assert link_dir(next, link)
-        next = link
-        n += 1
+    var n: i64 = CHAIN
+    while n >= 1 {
+        let link = nth(dir, target, n)
+        let next = nth(dir, target, n - 1)
+        assert(link_dir(next, link), "link_dir failed at n=" + str.from_i64(n) + ": " + sys.last_stderr() + sys.last_stdout())
+        n -= 1
     }
 }
 
@@ -73,7 +77,8 @@ test "realpath refuses links the system gives up on" {
 
     let a = fs.path_join(root, "circle_a")
     let b = fs.path_join(root, "circle_b")
-    assert link_dir(b, a) && link_dir(a, b)
+    assert(link_dir(b, a), "link_dir(b, a) failed: " + sys.last_stderr() + sys.last_stdout())
+    assert(link_dir(a, b), "link_dir(a, b) failed: " + sys.last_stderr() + sys.last_stdout())
     assert str.eq(fs.realpath(a), "")
     assert str.eq(fs.realpath(fs.path_join(a, "new.txt")), "")
 
