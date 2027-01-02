@@ -332,6 +332,7 @@ async function bootHost(origin = PARENT_ORIGIN) {
       return { instance: { exports: wasm } };
     },
   };
+  const warnings = [];
   const window = {
     document,
     Node: { ELEMENT_NODE: NODE_ELEMENT, TEXT_NODE: NODE_TEXT },
@@ -364,7 +365,7 @@ async function bootHost(origin = PARENT_ORIGIN) {
     Uint8Array,
     BigInt,
     URL,
-    console,
+    console: { ...console, warn: (...args) => warnings.push(args.join(" ")) },
     setTimeout,
     clearTimeout,
     requestAnimationFrame() { return 0; },
@@ -392,6 +393,7 @@ async function bootHost(origin = PARENT_ORIGIN) {
     get frame() { return slot.frame; },
     set frame(f) { slot.frame = f; },
     get posts() { return slot.posts; },
+    warnings,
     messages,
     inputs,
     wasm,
@@ -712,9 +714,10 @@ async function runInjectedScriptTests(srcdoc) {
   mountedHandler({ data: { grace: "after-remove-queued", nonce: mounted.nonce } });
   assert.equal(host.messages.length, beforeRemove);
 
-  // 5. File origin disables messaging without throwing or posting to "*" or "null".
+  // 5. File origin disables messaging with a clear warning, without posting to "*" or "null".
   const fileHost = await bootHost("null");
   command(fileHost, "load_html", "<p>file</p>", "");
+  assert.ok(fileHost.warnings.some(w => /http:\/\//.test(w) && /https:\/\//.test(w)), "expected clear warning on opaque origin");
   assert.match(fileHost.frame.srcdoc, /const parentOrigin = null/);
   assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']\*["']/);
   assert.doesNotMatch(fileHost.frame.srcdoc, /postMessage\([^)]*["']null["']/);

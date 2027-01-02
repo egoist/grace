@@ -122,6 +122,9 @@ window.__graceBootWeb = async function (options) {
     if (base) prefix.href = base;
     dropBridge(frame);
     const origin = concreteParentOrigin();
+    if (!origin) {
+      console.warn("grace webview: inline WebView messaging requires serving over http:// or https:// (disabled on opaque origin)");
+    }
     const bridge = {
       nonce: newNonce(),
       view: view || frame,
