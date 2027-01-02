@@ -4658,33 +4658,58 @@ fn fast_std_hash64_sym(canon_sym: i64, src: str) -> str {
     sb.finish()
 }
 
+// True when the real path of `path`, symlinks followed, is strictly inside directory `dir`.
+fn link_real_inside(path: str, dir: str) -> bool with fs.Read {
+    let rd = link_norm_slashes(fs.realpath(dir))
+    let rp = link_norm_slashes(fs.realpath(path))
+    if str.len(rd) == 0 || str.len(rp) == 0 || str.eq(rp, rd) { return false }
+    str.starts_with(rp, str.concat(rd, "/"))
+}
+
+fn link_fallback_ok(cand: str, dep_root: str) -> bool with fs.Read {
+    if !fs.exists(cand) { return false }
+    str.len(dep_root) == 0 || link_real_inside(cand, dep_root)
+}
+
 fn resolve_local_module_ex(use_path: str, entry_dir: str, parent_mid: i64) -> PkgModRes with fs.Read {
     let p_chain = if parent_mid >= 0 && parent_mid < g_mod_dep_chain.len() { g_mod_dep_chain.get(parent_mid) } else { "" }
+    // Imports from a module inside a dependency stay inside that dependency's directory,
+    // which is what `grace.lock` pins and digests.
+    let dep_root = link_dep_root(parent_mid)
     // 1. Check `package.grace` dependencies (`use dep` / `use dep.submod`) and project `src/`
     let pkg_res = pkg_resolve_module_with_context(use_path, entry_dir, g_link_root_pkg, p_chain)
     if str.len(pkg_res.err) > 0 { return pkg_res }
-    if str.len(pkg_res.path) > 0 { return pkg_res }
+    // A `deps:` hit belongs to that dependency. Any other hit must stay inside the importing
+    // dependency, whose nearest `package.grace` can be an enclosing package's.
+    if str.len(pkg_res.path) > 0 &&
+        (str.len(dep_root) == 0 || str.len(pkg_res.dep_alias) > 0 || link_real_inside(pkg_res.path, dep_root))
+    {
+        return pkg_res
+    }
 
-    // 2. Fallback to direct relative filesystem paths
+    // 2. Fallback to direct relative filesystem paths: the working directory (never from a
+    // dependency), the importing file's directory, and its parent.
     let rel_slashes = str.replace_all(use_path, ".", "/")
     let cand1 = str.concat(rel_slashes, ".grace")
-    if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
     let cand1_mod = fs.path_join(rel_slashes, "mod.grace")
-    if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
+    if str.len(dep_root) == 0 {
+        if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+        if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+    }
     if str.len(entry_dir) > 0 {
         let cand2 = fs.path_join(entry_dir, cand1)
-        if fs.exists(cand2) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
+        if link_fallback_ok(cand2, dep_root) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
         let cand2_mod = fs.path_join(entry_dir, cand1_mod)
-        if fs.exists(cand2_mod) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
+        if link_fallback_ok(cand2_mod, dep_root) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
         let parent = fs.path_parent(entry_dir)
         if str.len(parent) > 0 {
             let cand3 = fs.path_join(parent, cand1)
-            if fs.exists(cand3) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
+            if link_fallback_ok(cand3, dep_root) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
             let cand3_mod = fs.path_join(parent, cand1_mod)
-            if fs.exists(cand3_mod) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
+            if link_fallback_ok(cand3_mod, dep_root) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
         }
     }
-    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" }
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" }
 }
 
 fn parser_emit_manifest_err_once(err_msg: str) {
@@ -4769,6 +4794,8 @@ static mut g_link_has_cycle: i64 = 0
 static mut g_link_root_pkg: str = ""
 static mut g_link_visiting: Vec = 0
 static mut g_link_v_inited: i64 = 0
+static mut g_link_dep_roots: StrVec = 0 // mod_id -> directory of the dependency it belongs to ("" for the project)
+static mut g_link_dr_inited: i64 = 0
 
 fn link_reset_visiting() {
     if g_link_v_inited == 1 {
@@ -4777,6 +4804,26 @@ fn link_reset_visiting() {
     }
     g_link_visiting = Vec.with_capacity(64)
     g_link_v_inited = 1
+}
+
+fn link_reset_dep_roots() {
+    if g_link_dr_inited == 1 {
+        g_link_dep_roots.clear()
+        return
+    }
+    g_link_dep_roots = StrVec.with_capacity(64)
+    g_link_dr_inited = 1
+}
+
+fn link_set_dep_root(mid: i64, dir: str) {
+    if g_link_dr_inited == 0 { link_reset_dep_roots() }
+    while g_link_dep_roots.len() <= mid { g_link_dep_roots.push("") }
+    g_link_dep_roots.set(mid, dir)
+}
+
+fn link_dep_root(mid: i64) -> str {
+    if g_link_dr_inited == 0 || mid < 0 || mid >= g_link_dep_roots.len() { return "" }
+    g_link_dep_roots.get(mid)
 }
 
 fn link_set_visiting(mid: i64, val: i64) {
@@ -4828,6 +4875,7 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
     var src: str = ""
     var orig: i64 = MOD_ORIGIN_ROOT
     var dep_chain: str = ""
+    var dep_root: str = ""
     if str.starts_with(mod_path, "std.") {
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 } // `std.fs.foo` is a symbol, not a module!
@@ -4847,6 +4895,7 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
         let oc = link_classify_origin(parent_mid, lres, mod_path)
         orig = oc.0
         dep_chain = oc.1
+        dep_root = if str.len(lres.dep_alias) > 0 { lres.dep_dir } else { link_dep_root(parent_mid) }
         src = fs.read_text(fpath)
     }
 
@@ -4857,7 +4906,10 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
         crypto.sha256_str(src)
     }
     mod_set_fpath(mid, fpath)
-    if !is_std { mod_set_origin(mid, orig, dep_chain) }
+    if !is_std {
+        mod_set_origin(mid, orig, dep_chain)
+        link_set_dep_root(mid, dep_root)
+    }
     g_mod_src_hash.set(mid, src_hash)
     link_set_visiting(mid, 1)
 
@@ -5269,6 +5321,7 @@ fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut d
     var src: str = ""
     var orig: i64 = MOD_ORIGIN_ROOT
     var dep_chain: str = ""
+    var dep_root: str = ""
     if str.starts_with(mod_path, "std.") {
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 }
@@ -5288,12 +5341,16 @@ fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut d
         let oc = link_classify_origin(parent_mid, lres, mod_path)
         orig = oc.0
         dep_chain = oc.1
+        dep_root = if str.len(lres.dep_alias) > 0 { lres.dep_dir } else { link_dep_root(parent_mid) }
         src = fs.read_text(fpath)
     }
 
     let mid = mod_register_module(canon)
     mod_set_fpath(mid, fpath)
-    if is_std == 0 { mod_set_origin(mid, orig, dep_chain) }
+    if is_std == 0 {
+        mod_set_origin(mid, orig, dep_chain)
+        link_set_dep_root(mid, dep_root)
+    }
     var fdir: str = ""
     if is_std == 0 { fdir = fs.path_parent(fpath) }
     var dep_dir: str = entry_dir
@@ -5773,6 +5830,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
     }
     g_link_platform = target
     link_reset_visiting()
+    link_reset_dep_roots()
     g_link_allow_gmeta = if allow_gmeta && mode_key == "check" && !sys.has_env("GRACE_NO_CACHE") { 1 } else { 0 }
     g_link_has_cycle = 0
     let entry_dir = fs.path_parent(entry_path)

@@ -138,6 +138,8 @@ Given `use foo` or `use foo.bar` inside a file:
 2. **Declared `package.grace` dependencies** — if `foo` matches a key in the nearest `package.grace`'s `deps`, resolves inside that dependency's directory (`entry` / `src/lib.grace` / `lib.grace` for root; `src/bar.grace` / `src/bar/mod.grace` / `bar.grace` for submodules). Dependencies can have their own `package.grace` for transitive imports!
 3. **Project modules** — `<pkg_root>/src/foo/bar.grace` or `<pkg_root>/foo/bar.grace`, then paths relative to the current file.
 
+Inside a dependency, project modules and relative paths (step 3) stay inside that dependency's directory, the tree whose digest `grace.lock` records. The working directory is not searched, and a match must have a real path (symlinks followed) inside the dependency directory. So a dependency cannot import files in the directory it sits in, the enclosing project's sources (when the dependency has no `package.grace` of its own), or a file reached through a symlink that leaves it. Such an import is `error[module_not_found]`. Imports through the dependency's own `deps:` aliases work as in step 2.
+
 ### How dependencies affect the build cache
 
 Grace parses the reachable module graph, including imported package sources. A change to a dependency’s implementation or an embedded file changes the whole-program cache key, even when its public signatures stay the same.

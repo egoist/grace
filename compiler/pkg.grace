@@ -1571,6 +1571,8 @@ pub struct PkgModRes {
     pub path: str,
     pub dep_alias: str,
     pub pkg_root: str,
+    // Directory of the declared dependency `path` was found in; empty when not found through `deps:`.
+    pub dep_dir: str,
     pub err: str,
 }
 
@@ -1584,11 +1586,11 @@ pub fn pkg_resolve_module_with_context(
     parent_chain: str
 ) -> PkgModRes with fs.Read {
     let pkg_root = pkg_find_root(from_dir)
-    if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "", err: "" } }
+    if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "", dep_dir: "", err: "" } }
 
     let ast = pkg_ast_load(pkg_root)
     if !ast.ok {
-        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: pkg_ast_format_error(pkg_root, ast) }
+        return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: pkg_ast_format_error(pkg_root, ast) }
     }
 
     let dot = str.find(use_path, ".")
@@ -1612,7 +1614,7 @@ pub fn pkg_resolve_module_with_context(
     while i < aliases.len() {
         if str.eq(aliases.get(i), head) {
             let kind = kinds.get(i)
-            if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" } }
+            if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
             let chain_alias = if str.len(parent_chain) > 0 {
                 str.concat(parent_chain, str.concat("/", head))
             } else {
@@ -1622,38 +1624,38 @@ pub fn pkg_resolve_module_with_context(
                 pkg_root, head, chain_alias, kind, specs.get(i), refs.get(i), root_pkg, in_dep
             )
             if str.len(dep_dir) == 0 || !fs.is_dir(dep_dir) {
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
             }
             let dep_ast = pkg_ast_load(dep_dir)
             if !dep_ast.ok {
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: pkg_ast_format_error(dep_dir, dep_ast) }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: pkg_ast_format_error(dep_dir, dep_ast) }
             }
             if str.len(tail) == 0 {
                 let dep_entry = pkg_ast_read_entry(dep_ast)
                 if str.len(dep_entry) > 0 {
                     let p0 = fs.path_join(dep_dir, dep_entry)
-                    if fs.is_file(p0) { return PkgModRes { path: p0, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                    if fs.is_file(p0) { return PkgModRes { path: p0, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 }
                 let p1 = fs.path_join(dep_dir, "src/lib.grace")
-                if fs.is_file(p1) { return PkgModRes { path: p1, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if fs.is_file(p1) { return PkgModRes { path: p1, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p2 = fs.path_join(dep_dir, "lib.grace")
-                if fs.is_file(p2) { return PkgModRes { path: p2, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if fs.is_file(p2) { return PkgModRes { path: p2, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p3 = fs.path_join(dep_dir, str.concat("src/", str.concat(head, ".grace")))
-                if fs.is_file(p3) { return PkgModRes { path: p3, dep_alias: head, pkg_root: pkg_root, err: "" } }
+                if fs.is_file(p3) { return PkgModRes { path: p3, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
                 let p4 = fs.path_join(dep_dir, str.concat(head, ".grace"))
-                if fs.is_file(p4) { return PkgModRes { path: p4, dep_alias: head, pkg_root: pkg_root, err: "" } }
-                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+                if fs.is_file(p4) { return PkgModRes { path: p4, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
             }
             let rel_sl = str.replace_all(tail, ".", "/")
             let c1 = fs.path_join(dep_dir, str.concat("src/", str.concat(rel_sl, ".grace")))
-            if fs.is_file(c1) { return PkgModRes { path: c1, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if fs.is_file(c1) { return PkgModRes { path: c1, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c2 = fs.path_join(dep_dir, str.concat("src/", fs.path_join(rel_sl, "mod.grace")))
-            if fs.is_file(c2) { return PkgModRes { path: c2, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if fs.is_file(c2) { return PkgModRes { path: c2, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c3 = fs.path_join(dep_dir, str.concat(rel_sl, ".grace"))
-            if fs.is_file(c3) { return PkgModRes { path: c3, dep_alias: head, pkg_root: pkg_root, err: "" } }
+            if fs.is_file(c3) { return PkgModRes { path: c3, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
             let c4 = fs.path_join(dep_dir, fs.path_join(rel_sl, "mod.grace"))
-            if fs.is_file(c4) { return PkgModRes { path: c4, dep_alias: head, pkg_root: pkg_root, err: "" } }
-            return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+            if fs.is_file(c4) { return PkgModRes { path: c4, dep_alias: head, pkg_root: pkg_root, dep_dir: dep_dir, err: "" } }
+            return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
         }
         i += 1
     }
@@ -1661,14 +1663,14 @@ pub fn pkg_resolve_module_with_context(
     // 2. Fallback: project-root-relative modules (`<pkg_root>/src/<mod>.grace` or `<pkg_root>/<mod>.grace`)
     let rel = str.replace_all(use_path, ".", "/")
     let s1 = fs.path_join(pkg_root, str.concat("src/", str.concat(rel, ".grace")))
-    if fs.is_file(s1) { return PkgModRes { path: s1, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s1) { return PkgModRes { path: s1, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
     let s2 = fs.path_join(pkg_root, str.concat("src/", fs.path_join(rel, "mod.grace")))
-    if fs.is_file(s2) { return PkgModRes { path: s2, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s2) { return PkgModRes { path: s2, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
     let s3 = fs.path_join(pkg_root, str.concat(rel, ".grace"))
-    if fs.is_file(s3) { return PkgModRes { path: s3, dep_alias: "", pkg_root: pkg_root, err: "" } }
+    if fs.is_file(s3) { return PkgModRes { path: s3, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
     let s4 = fs.path_join(pkg_root, fs.path_join(rel, "mod.grace"))
-    if fs.is_file(s4) { return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root, err: "" } }
-    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+    if fs.is_file(s4) { return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" } }
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, dep_dir: "", err: "" }
 }
 
 // Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
