@@ -32,11 +32,11 @@ fn startup_args(mut a: Arm64Asm) {
 fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, exit: i64, returns_void: bool) {
     a64_emit(mut a, 0xA9BF7BFD) // stp fp, lr, [sp, #-16]!
     a64_addr(mut a, 29, 31, 0)
-    a64_addr(mut a, 3, 31, -64)
+    a64_addr(mut a, 3, 31, -128)
     a64_emit(mut a, 0x927AE463) // and x3, x3, #-64
     a64_addr(mut a, 31, 3, 0)
     var i = 0
-    while i < 4 {
+    while i < 8 {
         a64_emit(mut a, 0xA9007FFF | (i << 16)) // stp xzr, xzr, [sp, #16*i]
         i += 1
     }

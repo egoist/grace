@@ -3106,7 +3106,7 @@ pub fn grace_channel_free(ch: i64) {
     grace_free(ch)
 }
 
-// Three words follow the TLS block of a thread record.
+// Four words follow the TLS block of a thread record.
 const RT_THREAD_DONE: i64 = RT_THREAD_TLS + RT_TLS_SIZE // the body has returned
 const RT_THREAD_NEXT: i64 = RT_THREAD_DONE + 8          // next detached thread
 const RT_THREAD_FREE: i64 = RT_THREAD_DONE + 16         // callback copy to free, or 0
@@ -4284,11 +4284,7 @@ fn rt_cap_drop_if_idle(st: i64) {
 
 fn rt_cap_push(stk_off: i64, csv: i64) {
     let st = rt_cap_ensure()
-    var stk = __mem.load_i64(st, stk_off)
-    if stk == 0 {
-        stk = grace_vec_new()
-        __mem.store_i64(st, stk_off, stk)
-    }
+    let stk = __mem.load_i64(st, stk_off)
     grace_vec_push(stk, rt_cap_dup_cstr(csv))
 }
 

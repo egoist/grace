@@ -868,11 +868,14 @@ fn net_cap_require_loopback() {
 /// Resolves `host` to a packed network-order IPv4 `u32` (returns `-1` on failure).
 /// Checks literals, localhost and the local hosts file before querying the configured DNS servers.
 pub fn net_dns_resolve_v4(host: str) -> i64 {
-    if str.len(host) == 0 || str_ascii_ieq(host, "localhost") {
+    if str.len(host) == 0 {
         net_cap_require_loopback()
         return IPV4_LOOPBACK
     }
     net_cap_require(host)
+    if str_ascii_ieq(host, "localhost") {
+        return IPV4_LOOPBACK
+    }
     if str.eq(host, "0.0.0.0") {
         return IPV4_ANY
     }
@@ -887,12 +890,16 @@ pub fn net_dns_resolve_v4(host: str) -> i64 {
 /// Resolves `host` to all IPv4 addresses as dotted-quad strings.
 pub fn net_dns_lookup(host: str) -> StrVec {
     var out = StrVec.new()
-    if str.len(host) == 0 || str_ascii_ieq(host, "localhost") {
+    if str.len(host) == 0 {
         net_cap_require_loopback()
         out.push("127.0.0.1")
         return out
     }
     net_cap_require(host)
+    if str_ascii_ieq(host, "localhost") {
+        out.push("127.0.0.1")
+        return out
+    }
     let lit = net_parse_ipv4(host)
     if lit >= 0 {
         out.push(net_format_ipv4(lit))
@@ -917,7 +924,6 @@ pub fn net_dns_lookup_type(host: str, qtype: i64) -> StrVec {
         let _ = dns_lookup_hosts_type(host, DNS_QTYPE_AAAA, mut out)
         if out.len() > 0 { return out }
         if str_ascii_ieq(host, "localhost") {
-            net_cap_require("::1")
             out.push("::1")
             return out
         }
@@ -930,14 +936,12 @@ pub fn net_dns_lookup_type(host: str, qtype: i64) -> StrVec {
 pub fn net_dns_lookup_all(host: str) -> StrVec {
     var out = StrVec.new()
     if str.len(host) == 0 { return out }
+    net_cap_require(host)
     if str_ascii_ieq(host, "localhost") {
-        net_cap_require_loopback()
-        net_cap_require("::1")
         out.push("127.0.0.1")
         out.push("::1")
         return out
     }
-    net_cap_require(host)
     let lit4 = net_parse_ipv4(host)
     if lit4 >= 0 { out.push(net_format_ipv4(lit4)); return out }
     if net_is_ipv6_literal(host) { out.push(host); return out }
@@ -946,15 +950,8 @@ pub fn net_dns_lookup_all(host: str) -> StrVec {
     let _ = dns_lookup_hosts_type(host, DNS_QTYPE_A, mut v4)
     let _ = dns_lookup_hosts_type(host, DNS_QTYPE_AAAA, mut v6)
     if v4.len() == 0 && v6.len() == 0 {
-        if str_ascii_ieq(host, "localhost") {
-            net_cap_require_loopback()
-            net_cap_require("::1")
-            v4.push("127.0.0.1")
-            v6.push("::1")
-        } else {
-            let _ = dns_query_udp(host, DNS_QTYPE_A, mut v4)
-            let _ = dns_query_udp(host, DNS_QTYPE_AAAA, mut v6)
-        }
+        let _ = dns_query_udp(host, DNS_QTYPE_A, mut v4)
+        let _ = dns_query_udp(host, DNS_QTYPE_AAAA, mut v6)
     }
     var i: i64 = 0
     while i < v4.len() || i < v6.len() {
