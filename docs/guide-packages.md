@@ -144,7 +144,13 @@ Given `use foo` or `use foo.bar` inside a file:
 2. **Declared `package.grace` dependencies** — if `foo` matches a key in the nearest `package.grace`'s `deps`, resolves inside that dependency's directory (`entry` / `src/lib.grace` / `lib.grace` for root; `src/bar.grace` / `src/bar/mod.grace` / `bar.grace` for submodules). Dependencies can have their own `package.grace` for transitive imports!
 3. **Project modules** — `<pkg_root>/src/foo/bar.grace` or `<pkg_root>/foo/bar.grace`, then paths relative to the current file.
 
-Inside a dependency, project modules and relative paths (step 3) stay inside that dependency's directory, the tree whose digest `grace.lock` records. The working directory is not searched, and a match must have a real path (symlinks followed) inside the dependency directory. So a dependency cannot import files in the directory it sits in, the enclosing project's sources (when the dependency has no `package.grace` of its own), or a file reached through a symlink that leaves it. Such an import is `error[module_not_found]`. Imports through the dependency's own `deps:` aliases work as in step 2.
+Dependency resolution is strictly confined to each dependency's own directory (the tree whose digest `grace.lock` records), with symlinks followed via canonical real paths:
+
+- **Relative & project-module imports (step 3):** inside a dependency, the working directory is never searched, and any match must have a real path strictly inside that dependency's directory (`error[module_not_found]` otherwise).
+- **Declared `deps:` entrypoints, submodules, and manifests (step 2):** `entry:`, default entrypoints (`src/lib.grace`, `lib.grace`, etc.), `dep.submod` files, and the dependency's `package.grace` itself must all resolve inside `dep_dir` (blocking `../`, absolute paths, and outward symlinks; an escaping `package.grace` fails with `error[manifest_parse]`).
+- **Bounded manifest discovery:** a manifest-less dependency never climbs above its own directory to read an enclosing package's `package.grace`, so it cannot inherit sibling `deps:` or have its own local modules hijacked by the root project's `deps:`.
+- **Module cache isolation:** non-`std.*` imports always run full path resolution and confinement before deduplicating by canonical real path, and dependency modules use disambiguated canonical keys/symbol prefixes so root and sibling dependencies with identical `use` names (`helper`, `main`, etc.) never leak into or shadow one another.
+- **Compile-time includes:** `include_str(...)` and `include_bytes(...)` inside a dependency never probe the working directory or accept absolute paths, and require the resolved real path to lie inside the dependency directory (`error[include_str_confined]` / `error[include_bytes_confined]` or `*_missing`). Root-package `include_str`/`include_bytes` behavior is unchanged.
 
 ### How dependencies affect the build cache
 

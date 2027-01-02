@@ -2401,21 +2401,56 @@ fn record_include_str(mid: i64, fpath: str, content: str) with fs.Read {
     else { g_mod_incs_str.set(mid, str.concat(prev, str.concat("\n", entry))) }
 }
 
-fn resolve_include_str(rel: str, cur_dir: str, st: i64, en: i64) -> str with fs.Read {
-    if fs.exists(rel) {
-        let c = fs.read_text(rel)
-        record_include_str(g_cur_parse_mod, rel, c)
-        return c
+fn resolve_include_path(rel: str, cur_dir: str, dep_root: str) -> (str, i64) with fs.Read {
+    if str.len(dep_root) == 0 {
+        if fs.exists(rel) { return (str.concat("", rel), 0) }
+        if str.len(cur_dir) > 0 {
+            let cand = fs.path_join(cur_dir, rel)
+            if fs.exists(cand) { return (cand, 0) }
+        }
+        return ("", 1)
     }
+    // Inside a dependency: never probe CWD, never allow absolute paths, and require
+    // the resolved real path (symlinks followed) to lie strictly inside `dep_root`.
+    if str.len(rel) == 0 { return ("", 1) }
+    if pkg_is_abs_path(rel) { return ("", 2) }
     if str.len(cur_dir) > 0 {
         let cand = fs.path_join(cur_dir, rel)
-        if fs.exists(cand) {
-            let c = fs.read_text(cand)
-            record_include_str(g_cur_parse_mod, cand, c)
-            return c
-        }
+        if !link_real_inside(cand, dep_root) { return ("", 2) }
+        if fs.is_file(cand) { return (cand, 0) }
+        if fs.is_symlink(cand) { return ("", 2) }
+        if pkg_path_escapes_lexically(rel) { return ("", 1) }
     }
-    diag_error("include_str_missing", str.concat("cannot read include_str file: ", rel), st, en, "")
+    let cand_root = fs.path_join(dep_root, rel)
+    if !link_real_inside(cand_root, dep_root) { return ("", 2) }
+    if fs.is_file(cand_root) { return (cand_root, 0) }
+    if fs.is_symlink(cand_root) { return ("", 2) }
+    ("", 1)
+}
+
+fn emit_include_err(is_bytes: bool, status: i64, rel: str, st: i64, en: i64) {
+    if is_bytes {
+        if status == 2 {
+            diag_error("include_bytes_confined", str.concat("include_bytes path escapes dependency directory: ", rel), st, en, "keep included files inside the dependency directory")
+        } else {
+            diag_error("include_bytes_missing", str.concat("cannot read include_bytes file: ", rel), st, en, "")
+        }
+    } else if status == 2 {
+        diag_error("include_str_confined", str.concat("include_str path escapes dependency directory: ", rel), st, en, "keep included files inside the dependency directory")
+    } else {
+        diag_error("include_str_missing", str.concat("cannot read include_str file: ", rel), st, en, "")
+    }
+}
+
+fn resolve_include_str(rel: str, cur_dir: str, st: i64, en: i64) -> str with fs.Read {
+    let dep_root = link_dep_root(g_cur_parse_mod)
+    let hit = resolve_include_path(rel, cur_dir, dep_root)
+    if hit.1 == 0 {
+        let c = fs.read_text(hit.0)
+        record_include_str(g_cur_parse_mod, hit.0, c)
+        return c
+    }
+    emit_include_err(false, hit.1, rel, st, en)
     ""
 }
 
@@ -2431,25 +2466,19 @@ fn record_include_bytes(mid: i64, fpath: str, content: Bytes) with fs.Read {
 }
 
 fn resolve_include_bytes(rel: str, cur_dir: str, st: i64, en: i64) -> Bytes with fs.Read {
-    if fs.exists(rel) {
-        let c = fs.read_bytes(rel)
-        record_include_bytes(g_cur_parse_mod, rel, c)
+    let dep_root = link_dep_root(g_cur_parse_mod)
+    let hit = resolve_include_path(rel, cur_dir, dep_root)
+    if hit.1 == 0 {
+        let c = fs.read_bytes(hit.0)
+        record_include_bytes(g_cur_parse_mod, hit.0, c)
         return c
     }
-    if str.len(cur_dir) > 0 {
-        let cand = fs.path_join(cur_dir, rel)
-        if fs.exists(cand) {
-            let c = fs.read_bytes(cand)
-            record_include_bytes(g_cur_parse_mod, cand, c)
-            return c
-        }
-    }
-    diag_error("include_bytes_missing", str.concat("cannot read include_bytes file: ", rel), st, en, "")
+    emit_include_err(true, hit.1, rel, st, en)
     Bytes.new()
 }
 
 struct IncResult {
-    found: i64,
+    status: i64,
     use_p: str,
     hash: str,
     content: str,
@@ -2458,11 +2487,13 @@ struct IncResult {
 
 fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.Read {
     if g_p_has_include == 0 { return }
+    let mid = g_cur_parse_mod
     var inc_ids = Vec[i64].with_capacity(16)
     var inc_rels = StrVec.with_capacity(16)
     var inc_is_bytes = Vec[i64].with_capacity(16)
     var id: i64 = start_id
     while id < end_id {
+        if g_n_mod[id] != mid { id += 1; continue }
         if g_n_kind[id] == NK_CALL && ast_clen(id) == 1 {
             let callee: i64 = g_n_i0[id]
             if callee >= 0 && g_n_kind[callee] == NK_PATH &&
@@ -2500,11 +2531,12 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
         return
     }
     // Parallel file read + sha256 for large include_str / include_bytes batches
+    let dep_root = link_dep_root(mid)
     let _ = crypto.sha256_str("")
     var res = Vec[IncResult].with_capacity(n_inc)
     var i: i64 = 0
     while i < n_inc {
-        res.push(IncResult { found: 0, use_p: "", hash: "", content: "", raw: Bytes.new() })
+        res.push(IncResult { status: 1, use_p: "", hash: "", content: "", raw: Bytes.new() })
         i += 1
     }
     let nw = par_worker_count(n_inc, 2)
@@ -2514,27 +2546,21 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
             let k = next_i.fetch_add(1)
             if k >= n_inc { break }
             let rel = inc_rels.get(k)
-            var fpath: str = ""
-            if fs.exists(rel) {
-                fpath = rel
-            } else if str.len(cur_dir) > 0 {
-                let cand = fs.path_join(cur_dir, rel)
-                if fs.exists(cand) { fpath = cand }
-            }
-            if str.len(fpath) > 0 {
+            let hit = resolve_include_path(rel, cur_dir, dep_root)
+            res[k].status = hit.1
+            if hit.1 == 0 {
+                let fpath = hit.0
                 let abs = fs.abs_path(fpath)
                 let use_p = if str.len(abs) > 0 { abs } else { fpath }
                 if inc_is_bytes[k] != 0 {
                     let b = fs.read_bytes(fpath)
                     let h = crypto.sha256_bytes(b)
-                    res[k].found = 1
                     res[k].use_p = use_p
                     res[k].hash = h
                     res[k].raw = b
                 } else {
                     let c = fs.read_text(fpath)
                     let h = crypto.sha256_str(c)
-                    res[k].found = 1
                     res[k].use_p = use_p
                     res[k].hash = h
                     res[k].content = c
@@ -2544,14 +2570,13 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
     })
     next_i.free()
 
-    let mid = g_cur_parse_mod
     let prev = g_mod_incs_str.get(mid)
     var sb = StringBuilder.with_capacity(str.len(prev) + n_inc * 96)
     if str.len(prev) > 0 { sb.push_str(prev) }
     i = 0
     while i < n_inc {
         let nid = inc_ids[i]
-        if res[i].found != 0 {
+        if res[i].status == 0 {
             if sb.len() > 0 { sb.push_byte(10) }
             sb.push_str(gmeta_escape(res[i].use_p))
             sb.push_byte(124)
@@ -2565,11 +2590,11 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
                 ast_set_lit0(nid, res[i].content)
             }
         } else if inc_is_bytes[i] != 0 {
-            diag_error("include_bytes_missing", str.concat("cannot read include_bytes file: ", inc_rels.get(i)), g_n_start[nid], g_n_end[nid], "")
+            emit_include_err(true, res[i].status, inc_rels.get(i), g_n_start[nid], g_n_end[nid])
             g_n_kind[nid] = NK_LIT_BYTES
             g_n_i0[nid] = ast_blit_put(Bytes.new())
         } else {
-            diag_error("include_str_missing", str.concat("cannot read include_str file: ", inc_rels.get(i)), g_n_start[nid], g_n_end[nid], "")
+            emit_include_err(false, res[i].status, inc_rels.get(i), g_n_start[nid], g_n_end[nid])
             g_n_kind[nid] = NK_LIT_STR
             ast_set_lit0(nid, "")
         }
@@ -4876,14 +4901,11 @@ fn fast_std_hash64_sym(canon_sym: i64, src: str) -> str {
 
 // True when the real path of `path`, symlinks followed, is strictly inside directory `dir`.
 fn link_real_inside(path: str, dir: str) -> bool with fs.Read {
-    let rd = link_norm_slashes(fs.realpath(dir))
-    let rp = link_norm_slashes(fs.realpath(path))
-    if str.len(rd) == 0 || str.len(rp) == 0 || str.eq(rp, rd) { return false }
-    str.starts_with(rp, str.concat(rd, "/"))
+    pkg_real_inside(path, dir)
 }
 
 fn link_fallback_ok(cand: str, dep_root: str) -> bool with fs.Read {
-    if !fs.exists(cand) { return false }
+    if !fs.is_file(cand) { return false }
     str.len(dep_root) == 0 || link_real_inside(cand, dep_root)
 }
 
@@ -4893,15 +4915,24 @@ fn resolve_local_module_ex(use_path: str, entry_dir: str, parent_mid: i64) -> Pk
     // which is what `grace.lock` pins and digests.
     let dep_root = link_dep_root(parent_mid)
     // 1. Check `package.grace` dependencies (`use dep` / `use dep.submod`) and project `src/`
-    let pkg_res = pkg_resolve_module_with_context(use_path, entry_dir, g_link_root_pkg, p_chain)
-    if str.len(pkg_res.err) > 0 { return pkg_res }
-    // A `deps:` hit belongs to that dependency. Any other hit must stay inside the importing
-    // dependency, whose nearest `package.grace` can be an enclosing package's.
-    if str.len(pkg_res.path) > 0 &&
-        (str.len(dep_root) == 0 || str.len(pkg_res.dep_alias) > 0 || link_real_inside(pkg_res.path, dep_root))
-    {
-        return pkg_res
+    let pkg_res = pkg_resolve_module_with_context_bounded(use_path, entry_dir, g_link_root_pkg, p_chain, dep_root)
+    let pkg_in_bound = str.len(dep_root) == 0 ||
+        (str.len(pkg_res.pkg_root) > 0 && pkg_real_eq_or_inside(pkg_res.pkg_root, dep_root))
+    if pkg_in_bound {
+        if str.len(pkg_res.err) > 0 { return pkg_res }
+        // A `deps:` hit must resolve strictly inside that dependency's own `dep_dir`.
+        // Any project-module hit inside a dependency must stay inside `dep_root`.
+        if str.len(pkg_res.path) > 0 {
+            if str.len(pkg_res.dep_alias) > 0 {
+                if str.len(pkg_res.dep_dir) > 0 && link_real_inside(pkg_res.path, pkg_res.dep_dir) {
+                    return pkg_res
+                }
+            } else if str.len(dep_root) == 0 || link_real_inside(pkg_res.path, dep_root) {
+                return pkg_res
+            }
+        }
     }
+    let out_pkg_root = if pkg_in_bound { pkg_res.pkg_root } else { "" }
 
     // 2. Fallback to direct relative filesystem paths: the working directory (never from a
     // dependency), the importing file's directory, and its parent.
@@ -4909,23 +4940,23 @@ fn resolve_local_module_ex(use_path: str, entry_dir: str, parent_mid: i64) -> Pk
     let cand1 = str.concat(rel_slashes, ".grace")
     let cand1_mod = fs.path_join(rel_slashes, "mod.grace")
     if str.len(dep_root) == 0 {
-        if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
-        if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+        if fs.is_file(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
+        if fs.is_file(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
     }
     if str.len(entry_dir) > 0 {
         let cand2 = fs.path_join(entry_dir, cand1)
-        if link_fallback_ok(cand2, dep_root) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+        if link_fallback_ok(cand2, dep_root) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
         let cand2_mod = fs.path_join(entry_dir, cand1_mod)
-        if link_fallback_ok(cand2_mod, dep_root) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+        if link_fallback_ok(cand2_mod, dep_root) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
         let parent = fs.path_parent(entry_dir)
         if str.len(parent) > 0 {
             let cand3 = fs.path_join(parent, cand1)
-            if link_fallback_ok(cand3, dep_root) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+            if link_fallback_ok(cand3, dep_root) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
             let cand3_mod = fs.path_join(parent, cand1_mod)
-            if link_fallback_ok(cand3_mod, dep_root) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" } }
+            if link_fallback_ok(cand3_mod, dep_root) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" } }
         }
     }
-    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root, dep_dir: "", err: "" }
+    PkgModRes { path: "", dep_alias: "", pkg_root: out_pkg_root, dep_dir: "", err: "" }
 }
 
 fn parser_emit_manifest_err_once(err_msg: str) {
@@ -4940,11 +4971,33 @@ fn parser_emit_manifest_err_once(err_msg: str) {
 }
 
 fn link_norm_slashes(p: str) -> str {
-    var s = str.replace_all(p, "\\", "/")
-    while str.len(s) > 1 && str.ends_with(s, "/") {
-        s = str.slice(s, 0, str.len(s) - 1)
+    pkg_norm_slashes(p)
+}
+
+fn link_canon_realpath(fpath: str) -> str with fs.Read {
+    if str.len(fpath) == 0 || str.eq(fpath, "<repl>") { return "" }
+    let rp = fs.realpath(fpath)
+    if str.len(rp) > 0 { return pkg_norm_slashes(rp) }
+    ""
+}
+
+fn link_local_canon_key(mod_path: str, dep_alias: str, dep_chain: str) -> str {
+    var base = mod_path
+    if str.len(dep_chain) > 0 {
+        if str.len(dep_alias) > 0 {
+            if str.eq(mod_path, dep_alias) {
+                base = dep_chain
+            } else if str.starts_with(mod_path, str.concat(dep_alias, ".")) {
+                let tail = str.slice(mod_path, str.len(dep_alias), str.len(mod_path))
+                base = str.concat(dep_chain, tail)
+            } else {
+                base = str.concat(dep_chain, str.concat("/", mod_path))
+            }
+        } else {
+            base = str.concat(dep_chain, str.concat("/", mod_path))
+        }
     }
-    s
+    mod_alloc_unique_key(base)
 }
 
 fn link_is_inside_root_pkg(fpath: str, root_pkg: str) -> bool with fs.Read {
@@ -5079,20 +5132,23 @@ fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
 fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i64 with fs.Read {
     let mod_path = platform_module(g_link_platform, request)
     if str.len(mod_path) == 0 { return -1 }
-    // Fast O(1) cache hit BEFORE touching the filesystem or slicing `std.*`!
-    if g_mod_by_key.contains(mod_path) {
-        let ex = g_mod_by_key.get_or(mod_path, -1)
-        if ex >= 0 && ex < g_link_visiting.len() && g_link_visiting[ex] == 1 { g_link_has_cycle = 1 }
-        return ex
-    }
     var is_std = false
     var canon: str = mod_path
     var fpath: str = ""
+    var real_key: str = ""
     var src: str = ""
     var orig: i64 = MOD_ORIGIN_ROOT
     var dep_chain: str = ""
     var dep_root: str = ""
     if str.starts_with(mod_path, "std.") {
+        // Fast O(1) cache hit only for embedded `std.*` modules; local imports must
+        // always resolve through `resolve_local_module_ex` so dependency confinement
+        // cannot be bypassed via another module's `g_mod_by_key` entry.
+        if g_mod_by_key.contains(mod_path) {
+            let ex = g_mod_by_key.get_or(mod_path, -1)
+            if ex >= 0 && ex < g_link_visiting.len() && g_link_visiting[ex] == 1 { g_link_has_cycle = 1 }
+            return ex
+        }
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 } // `std.fs.foo` is a symbol, not a module!
         if !embedded_has_std(rest) { return -1 }
@@ -5108,10 +5164,18 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
         }
         fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
+        real_key = link_canon_realpath(fpath)
+        if str.len(real_key) == 0 { return -1 }
+        if g_mod_by_realpath.contains(real_key) {
+            let ex = g_mod_by_realpath.get_or(real_key, -1)
+            if ex >= 0 && ex < g_link_visiting.len() && g_link_visiting[ex] == 1 { g_link_has_cycle = 1 }
+            return ex
+        }
         let oc = link_classify_origin(parent_mid, lres, mod_path)
         orig = oc.0
         dep_chain = oc.1
         dep_root = if str.len(lres.dep_alias) > 0 { lres.dep_dir } else { link_dep_root(parent_mid) }
+        canon = link_local_canon_key(mod_path, lres.dep_alias, dep_chain)
         src = fs.read_text(fpath)
     }
 
@@ -5123,6 +5187,7 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
     }
     mod_set_fpath(mid, fpath)
     if !is_std {
+        g_mod_by_realpath.insert(real_key, mid)
         mod_set_origin(mid, orig, dep_chain)
         link_set_dep_root(mid, dep_root)
     }
@@ -5528,17 +5593,18 @@ fn discover_module_dfs(request: str, entry_dir: str, mut dm: DiscoveredMods) -> 
 fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut dm: DiscoveredMods) -> i64 with fs.Read {
     let mod_path = platform_module(g_link_platform, request)
     if str.len(mod_path) == 0 { return -1 }
-    if g_mod_by_key.contains(mod_path) {
-        return g_mod_by_key.get_or(mod_path, -1)
-    }
     var is_std: i64 = 0
     var canon: str = mod_path
     var fpath: str = ""
+    var real_key: str = ""
     var src: str = ""
     var orig: i64 = MOD_ORIGIN_ROOT
     var dep_chain: str = ""
     var dep_root: str = ""
     if str.starts_with(mod_path, "std.") {
+        if g_mod_by_key.contains(mod_path) {
+            return g_mod_by_key.get_or(mod_path, -1)
+        }
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 }
         if !embedded_has_std(rest) { return -1 }
@@ -5554,16 +5620,23 @@ fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut d
         }
         fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
+        real_key = link_canon_realpath(fpath)
+        if str.len(real_key) == 0 { return -1 }
+        if g_mod_by_realpath.contains(real_key) {
+            return g_mod_by_realpath.get_or(real_key, -1)
+        }
         let oc = link_classify_origin(parent_mid, lres, mod_path)
         orig = oc.0
         dep_chain = oc.1
         dep_root = if str.len(lres.dep_alias) > 0 { lres.dep_dir } else { link_dep_root(parent_mid) }
+        canon = link_local_canon_key(mod_path, lres.dep_alias, dep_chain)
         src = fs.read_text(fpath)
     }
 
     let mid = mod_register_module(canon)
     mod_set_fpath(mid, fpath)
     if is_std == 0 {
+        g_mod_by_realpath.insert(real_key, mid)
         mod_set_origin(mid, orig, dep_chain)
         link_set_dep_root(mid, dep_root)
     }
@@ -6058,6 +6131,10 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         // Legacy `.gmeta` stub-hydration path (used by native_cache_tests)
         let root_mid = mod_register_module("main")
         mod_set_fpath(root_mid, entry_path)
+        if fs.is_file(entry_path) {
+            let root_real = link_canon_realpath(entry_path)
+            if str.len(root_real) > 0 { g_mod_by_realpath.insert(root_real, root_mid) }
+        }
         g_mod_src_hash.set(root_mid, crypto.sha256_str(entry_src))
         link_set_visiting(root_mid, 1)
         ast_register_source(0, str.len(entry_src), entry_path, entry_src)
@@ -6073,6 +6150,10 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         var dm = dm_new()
         let root_mid = mod_register_module("main")
         mod_set_fpath(root_mid, entry_path)
+        if fs.is_file(entry_path) {
+            let root_real = link_canon_realpath(entry_path)
+            if str.len(root_real) > 0 { g_mod_by_realpath.insert(root_real, root_mid) }
+        }
         dm.mods.push(ModDisc {
             is_std: 0,
             fdir: entry_dir,

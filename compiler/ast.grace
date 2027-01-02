@@ -601,6 +601,8 @@ pub static mut g_mod_dep_chain: StrVec    = 0 // mod_id -> "" (root), "alias" (d
 pub static mut g_mod_intrinsics: Vec      = 0 // mod_id -> bitmask of opted-in intrinsics (`use __mem`, ...)
 pub static mut g_mod_pfx_empty: Vec       = 0 // mod_id -> 1 if prefix is ""
 pub static mut g_mod_by_key: StrMap       = 0 // key -> mod_id
+pub static mut g_mod_by_realpath: StrMap  = 0 // canonical realpath -> mod_id
+pub static mut g_mod_by_prefix: StrMap    = 0 // symbol prefix -> mod_id
 pub static mut g_mod_sym_node: StrMap     = 0 // legacy (unused internally)
 pub static mut g_mod_sym_pub: StrMap      = 0 // legacy (unused internally)
 pub static mut g_mod_alias_target: StrMap = 0 // legacy (unused internally)
@@ -1678,6 +1680,8 @@ pub fn ast_init() {
         g_mod_intrinsics.clear()
         g_mod_pfx_empty.clear()
         g_mod_by_key.clear()
+        g_mod_by_realpath.clear()
+        g_mod_by_prefix.clear()
         g_mod_sym_node.clear()
         g_mod_sym_pub.clear()
         g_mod_alias_target.clear()
@@ -1837,6 +1841,8 @@ pub fn ast_init() {
     g_mod_intrinsics      = Vec.with_capacity(32)
     g_mod_pfx_empty       = Vec.with_capacity(32)
     g_mod_by_key          = StrMap.with_capacity(32)
+    g_mod_by_realpath     = StrMap.with_capacity(32)
+    g_mod_by_prefix       = StrMap.with_capacity(32)
     g_mod_sym_node        = StrMap.with_capacity(4)
     g_mod_sym_pub         = StrMap.with_capacity(4)
     g_mod_alias_target    = StrMap.with_capacity(4)
@@ -2284,7 +2290,31 @@ pub fn mod_register_module(key: str) -> i64 {
     g_mod_intrinsics.push(0)
     g_mod_pfx_empty.push(if str.len(pfx) == 0 { 1 } else { 0 })
     g_mod_by_key.insert(key, id)
+    if str.len(pfx) > 0 {
+        g_mod_by_prefix.insert(pfx, id)
+    }
     id
+}
+
+pub fn mod_alloc_unique_key(base: str) -> str {
+    var cand = base
+    if str.starts_with(cand, "std.") {
+        cand = str.concat("local/", cand)
+    }
+    let pfx = mod_sym_prefix(cand)
+    if !g_mod_by_key.contains(cand) && (str.len(pfx) == 0 || !g_mod_by_prefix.contains(pfx)) {
+        return cand
+    }
+    var n: i64 = 2
+    while true {
+        let try_k = str.concat(cand, str.concat("-", str.from_i64(n)))
+        let try_p = mod_sym_prefix(try_k)
+        if !g_mod_by_key.contains(try_k) && !g_mod_by_prefix.contains(try_p) {
+            return try_k
+        }
+        n += 1
+    }
+    cand
 }
 
 pub fn mod_set_fpath(mid: i64, fpath: str) {

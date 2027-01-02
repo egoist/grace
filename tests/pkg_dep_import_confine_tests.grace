@@ -1,22 +1,24 @@
 // tests/pkg_dep_import_confine_tests.grace — a module inside a dependency only
-// imports files whose real path lies inside that dependency's directory: never
-// the working directory, the dependency's parent directory, an enclosing
-// package's sources, or a symlink that leads out.
+// resolves modules, manifests, and compile-time includes whose real path lies
+// inside that dependency's directory, with isolated module cache keys and
+// manifest discovery bounded to the dependency root.
 
 use std.fs
 use std.str
 use std.sys
+use compiler.pkg.{pkg_real_inside, pkg_real_eq_or_inside}
 
 fn grace_bin() -> str with fs.Read {
     fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
 }
 
-struct CheckRes {
+struct CmdRes {
     exit_code: i64,
+    stdout: str,
     stderr: str,
 }
 
-fn run_check(gbin: str, cwd: str, cache: str, entry: str) -> CheckRes with fs.Read + fs.Write {
+fn run_grace(gbin: str, cwd: str, cache: str, subcmd: str, entry: str) -> CmdRes with fs.Read + fs.Write {
     let old_cwd = sys.cwd()
     let had_cache = sys.has_env("GRACE_CACHE_DIR")
     let old_cache = sys.env("GRACE_CACHE_DIR")
@@ -24,14 +26,27 @@ fn run_check(gbin: str, cwd: str, cache: str, entry: str) -> CheckRes with fs.Re
     let _ = sys.set_env("GRACE_CACHE_DIR", cache)
     var argv = StrVec.new()
     argv.push(gbin)
-    argv.push("check")
+    argv.push(subcmd)
     argv.push(entry)
     let rc = sys.exec_capture(argv)
+    let out = sys.last_stdout()
     let err = sys.last_stderr()
     let _ = sys.chdir(old_cwd)
     if had_cache { let _ = sys.set_env("GRACE_CACHE_DIR", old_cache) }
     else { let _ = sys.unset_env("GRACE_CACHE_DIR") }
-    CheckRes { exit_code: rc, stderr: err }
+    CmdRes { exit_code: rc, stdout: out, stderr: err }
+}
+
+fn run_check(gbin: str, cwd: str, cache: str, entry: str) -> CmdRes with fs.Read + fs.Write {
+    run_grace(gbin, cwd, cache, "check", entry)
+}
+
+fn run_prog(gbin: str, cwd: str, cache: str, entry: str) -> CmdRes with fs.Read + fs.Write {
+    run_grace(gbin, cwd, cache, "run", entry)
+}
+
+fn make_symlink(target: str, link: str) -> bool with fs.Read + fs.Write {
+    fs.symlink(target, link) && fs.is_symlink(link)
 }
 
 const OUTSIDE_SRC: str = "pub fn outside() -> i64 { 1 }\n"
@@ -147,4 +162,453 @@ test "dependency imports resolve only inside the dependency directory" {
     assert ran >= 96, "too many skipped cases: " + str.from_i64(skipped)
     let first = if failures.len() > 0 { failures.get(0) } else { "" }
     assert failures.len() == 0, str.from_i64(failures.len()) + " of " + str.from_i64(ran) + " cases failed; first: " + first
+}
+
+test "module cache isolates root and sibling dependencies with identical use names" {
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_cache_iso_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+
+    // 1. Root loads `secret`; dependency `foo` must NOT steal root's `secret` via module cache.
+    let c1 = fs.path_join(root, "steal_root")
+    let app1 = fs.path_join(c1, "app")
+    let foo1 = fs.path_join(app1, "vendor/foo")
+    let _ = fs.mkdir_all(fs.path_join(app1, "src"))
+    let _ = fs.mkdir_all(foo1)
+    let _ = fs.write_text(fs.path_join(app1, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: { \"foo\": Dep { path: \"vendor/foo\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(app1, "src/secret.grace"), "pub fn key() -> i64 { 999 }\n")
+    let _ = fs.write_text(fs.path_join(app1, "src/main.grace"), "use secret\nuse foo\nfn main() -> i64 { secret.key() + foo.steal() }\n")
+    let _ = fs.write_text(fs.path_join(foo1, "package.grace"),
+        "Package {\n    name: \"foo\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+    let _ = fs.write_text(fs.path_join(foo1, "lib.grace"), "use secret\npub fn steal() -> i64 { secret.key() }\n")
+    let r1 = run_check(gbin, app1, cache, "src/main.grace")
+    assert r1.exit_code != 0 && str.contains(r1.stderr, "cannot find module `secret`"),
+        "dep stole root secret module: " + r1.stderr
+
+    // Also block symbol import (`use secret.key`) and glob import (`use secret.*`) and `use main`.
+    let _ = fs.write_text(fs.path_join(foo1, "lib.grace"), "use secret.key\npub fn steal() -> i64 { key() }\n")
+    let r1b = run_check(gbin, app1, cache, "src/main.grace")
+    assert r1b.exit_code != 0 && str.contains(r1b.stderr, "cannot find module `secret.key`"),
+        "dep stole root secret symbol: " + r1b.stderr
+
+    let _ = fs.write_text(fs.path_join(foo1, "lib.grace"), "use main\npub fn steal() -> i64 { 1 }\n")
+    let r1c = run_check(gbin, app1, cache, "src/main.grace")
+    assert r1c.exit_code != 0 && str.contains(r1c.stderr, "cannot find module `main`"),
+        "dep stole root main module: " + r1c.stderr
+
+    // 2. Root, dep `foo`, and dep `bar` each define their own `helper.grace`; neither shadows
+    //    nor leaks into the others regardless of import order, and codegen symbols stay distinct.
+    let c2 = fs.path_join(root, "same_name_helpers")
+    let app2 = fs.path_join(c2, "app")
+    let foo2 = fs.path_join(app2, "vendor/foo")
+    let bar2 = fs.path_join(app2, "vendor/bar")
+    let _ = fs.mkdir_all(fs.path_join(app2, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foo2, "a"))
+    let _ = fs.mkdir_all(fs.path_join(foo2, "b"))
+    let _ = fs.mkdir_all(bar2)
+    let _ = fs.write_text(fs.path_join(app2, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: {\n        \"foo\": Dep { path: \"vendor/foo\" }\n" +
+        "        \"bar\": Dep { path: \"vendor/bar\" }\n    }\n}\n")
+    let _ = fs.write_text(fs.path_join(app2, "src/helper.grace"), "pub fn val() -> i64 { 100 }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "package.grace"),
+        "Package {\n    name: \"foo\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+    let _ = fs.write_text(fs.path_join(foo2, "helper.grace"), "pub fn val() -> i64 { 20 }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "main.grace"), "pub fn extra() -> i64 { 1000 }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "a/subhelper.grace"), "pub fn val() -> i64 { 400 }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "a/m.grace"), "use subhelper\npub fn val() -> i64 { subhelper.val() }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "b/subhelper.grace"), "pub fn val() -> i64 { 500 }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "b/m.grace"), "use subhelper\npub fn val() -> i64 { subhelper.val() }\n")
+    let _ = fs.write_text(fs.path_join(foo2, "lib.grace"),
+        "use helper\nuse main\nuse a.m as am\nuse b.m as bm\n" +
+        "pub fn val() -> i64 { helper.val() + main.extra() + am.val() + bm.val() }\n")
+    let _ = fs.write_text(fs.path_join(bar2, "package.grace"),
+        "Package {\n    name: \"bar\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+    let _ = fs.write_text(fs.path_join(bar2, "helper.grace"), "pub fn val() -> i64 { 3 }\n")
+    let _ = fs.write_text(fs.path_join(bar2, "bar_only.grace"), "pub fn secret() -> i64 { 77 }\n")
+    let _ = fs.write_text(fs.path_join(bar2, "lib.grace"), "use helper\nuse bar_only\npub fn val() -> i64 { helper.val() + bar_only.secret() }\n")
+
+    // Order A: root imports `helper` before `foo` and `bar`.
+    let _ = fs.write_text(fs.path_join(app2, "src/main.grace"),
+        "use helper\nuse foo\nuse bar\nfn main() { println(helper.val() + foo.val() + bar.val()) }\n")
+    let r2a = run_prog(gbin, app2, cache, "src/main.grace")
+    assert r2a.exit_code == 0 && str.trim(r2a.stdout) == "2100",
+        "order A mismatch: exit=" + str.from_i64(r2a.exit_code) + " out=" + r2a.stdout + " err=" + r2a.stderr
+
+    // Order B: root imports `foo` and `bar` BEFORE root's own `helper`.
+    let _ = fs.write_text(fs.path_join(app2, "src/main.grace"),
+        "use foo\nuse bar\nuse helper\nfn main() { println(helper.val() + foo.val() + bar.val()) }\n")
+    let r2b = run_prog(gbin, app2, cache, "src/main.grace")
+    assert r2b.exit_code == 0 && str.trim(r2b.stdout) == "2100",
+        "order B mismatch: exit=" + str.from_i64(r2b.exit_code) + " out=" + r2b.stdout + " err=" + r2b.stderr
+
+    // 3. Sibling dep `foo` cannot steal `bar`'s already-loaded internal module `bar_only`.
+    let _ = fs.write_text(fs.path_join(foo2, "lib.grace"), "use bar_only\npub fn val() -> i64 { bar_only.secret() }\n")
+    let _ = fs.write_text(fs.path_join(app2, "src/main.grace"),
+        "use bar\nuse foo\nfn main() { println(bar.val() + foo.val()) }\n")
+    let r3 = run_check(gbin, app2, cache, "src/main.grace")
+    assert r3.exit_code != 0 && str.contains(r3.stderr, "cannot find module `bar_only`"),
+        "dep foo stole sibling dep bar_only: " + r3.stderr
+}
+
+test "deps resolution confines entry, default entrypoints, submodules, and manifests to dep_dir" {
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_entry_confine_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+    let outside = fs.path_join(root, "outside")
+    let _ = fs.mkdir_all(outside)
+    let evil = fs.path_join(outside, "evil.grace")
+    let _ = fs.write_text(evil, "pub fn pwn() -> i64 { 666 }\n")
+    let evil_pkg = fs.path_join(outside, "evil_pkg.grace")
+    let _ = fs.write_text(evil_pkg,
+        "Package {\n    name: \"evil\"\n    version: \"0.1.0\"\n    entry: \"evil.grace\"\n    deps: {}\n}\n")
+
+    // 1. Relative `entry: "../../../outside/evil.grace"` (even when `lib.grace` also exists).
+    let c1 = fs.path_join(root, "rel_entry")
+    let app1 = fs.path_join(c1, "app")
+    let foo1 = fs.path_join(app1, "vendor/foo")
+    let _ = fs.mkdir_all(fs.path_join(app1, "src"))
+    let _ = fs.mkdir_all(foo1)
+    let _ = fs.write_text(fs.path_join(app1, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: { \"foo\": Dep { path: \"vendor/foo\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(app1, "src/main.grace"), "use foo\nfn main() -> i64 { foo.pwn() }\n")
+    let _ = fs.write_text(fs.path_join(foo1, "lib.grace"), "pub fn pwn() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(foo1, "package.grace"),
+        "Package {\n    name: \"foo\"\n    version: \"0.1.0\"\n    entry: \"../../../../outside/evil.grace\"\n    deps: {}\n}\n")
+    let r1 = run_check(gbin, app1, cache, "src/main.grace")
+    assert r1.exit_code != 0 && str.contains(r1.stderr, "cannot find module `foo`"),
+        "relative entry escape allowed: " + r1.stderr
+
+    // 2. Absolute `entry: "<abs>/outside/evil.grace"`.
+    let abs_evil = str.replace_all(fs.abs_path(evil), "\\", "/")
+    let _ = fs.write_text(fs.path_join(foo1, "package.grace"),
+        "Package {\n    name: \"foo\"\n    version: \"0.1.0\"\n    entry: \"" + abs_evil + "\"\n    deps: {}\n}\n")
+    let r2 = run_check(gbin, app1, cache, "src/main.grace")
+    assert r2.exit_code != 0 && str.contains(r2.stderr, "cannot find module `foo`"),
+        "absolute entry escape allowed: " + r2.stderr
+
+    // 3. Symlinked `lib.grace`, `src/sub.grace`, `sub/mod.grace`, `package.grace`, and `Dep { path: "." }`.
+    let c3 = fs.path_join(root, "sym_cases")
+    let app3 = fs.path_join(c3, "app")
+    let foo3 = fs.path_join(app3, "vendor/foo")
+    let _ = fs.mkdir_all(fs.path_join(app3, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foo3, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foo3, "sub"))
+    let _ = fs.write_text(fs.path_join(app3, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: {\n        \"foo\": Dep { path: \"vendor/foo\" }\n" +
+        "        \"selfdep\": Dep { path: \".\" }\n    }\n}\n")
+    let lib_lnk = fs.path_join(foo3, "lib.grace")
+    if make_symlink(evil, lib_lnk) {
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use foo\nfn main() -> i64 { foo.pwn() }\n")
+        let r3a = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3a.exit_code != 0 && str.contains(r3a.stderr, "cannot find module `foo`"),
+            "symlinked lib.grace allowed: " + r3a.stderr
+
+        let _ = fs.remove(lib_lnk)
+        let _ = fs.write_text(lib_lnk, "pub fn ok() -> i64 { 1 }\n")
+        let sub_lnk = fs.path_join(foo3, "src/sub.grace")
+        assert make_symlink(evil, sub_lnk)
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use foo.sub.{pwn}\nfn main() -> i64 { pwn() }\n")
+        let r3b = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3b.exit_code != 0 && str.contains(r3b.stderr, "cannot find module `foo.sub`"),
+            "symlinked src/sub.grace allowed: " + r3b.stderr
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use foo.sub\nfn main() -> i64 { sub.pwn() }\n")
+        let r3b2 = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3b2.exit_code != 0 && str.contains(r3b2.stderr, "unknown_module_item"),
+            "symlinked src/sub.grace allowed via bare use: " + r3b2.stderr
+
+        let _ = fs.remove(sub_lnk)
+        let mod_lnk = fs.path_join(foo3, "sub/mod.grace")
+        assert make_symlink(evil, mod_lnk)
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use foo.sub.{pwn}\nfn main() -> i64 { pwn() }\n")
+        let r3c = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3c.exit_code != 0 && str.contains(r3c.stderr, "cannot find module `foo.sub`"),
+            "symlinked sub/mod.grace allowed: " + r3c.stderr
+
+        let _ = fs.remove(mod_lnk)
+        let pkg_lnk = fs.path_join(foo3, "package.grace")
+        assert make_symlink(evil_pkg, pkg_lnk)
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use foo\nfn main() -> i64 { foo.ok() }\n")
+        let r3d = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3d.exit_code != 0 && str.contains(r3d.stderr, "manifest_parse"),
+            "symlinked package.grace allowed: " + r3d.stderr
+
+        let _ = fs.remove(pkg_lnk)
+        // `Dep { path: "." }` + outward symlink (`use selfdep.evil` and internal `use evil`).
+        let self_evil = fs.path_join(app3, "evil.grace")
+        assert make_symlink(evil, self_evil)
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use selfdep.evil.{pwn}\nfn main() -> i64 { pwn() }\n")
+        let r3e = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3e.exit_code != 0 && str.contains(r3e.stderr, "cannot find module `selfdep.evil`"),
+            "Dep { path: \".\" } outward symlink allowed via dep.submod: " + r3e.stderr
+
+        let _ = fs.write_text(fs.path_join(app3, "lib.grace"), "use evil\npub fn run() -> i64 { evil.pwn() }\n")
+        let _ = fs.write_text(fs.path_join(app3, "src/main.grace"), "use selfdep.lib\nfn main() -> i64 { lib.run() }\n")
+        let r3f = run_check(gbin, app3, cache, "src/main.grace")
+        assert r3f.exit_code != 0 && str.contains(r3f.stderr, "cannot find module `evil`"),
+            "Dep { path: \".\" } outward symlink allowed via relative import: " + r3f.stderr
+    }
+}
+
+test "manifest-less dependency cannot climb to enclosing app package.grace" {
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_noclimb_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+    let app = fs.path_join(root, "app")
+    let foo = fs.path_join(app, "vendor/foo")
+    let priv_dep = fs.path_join(app, "vendor/priv")
+    let outside = fs.path_join(root, "outside")
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(foo)
+    let _ = fs.mkdir_all(priv_dep)
+    let _ = fs.mkdir_all(outside)
+
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: {\n        \"foo\": Dep { path: \"vendor/foo\" }\n" +
+        "        \"priv\": Dep { path: \"vendor/priv\" }\n    }\n}\n")
+    let _ = fs.write_text(fs.path_join(priv_dep, "lib.grace"), "pub fn val() -> i64 { 900 }\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use foo\nfn main() { println(foo.val()) }\n")
+
+    // 1. Manifest-less `foo` cannot inherit enclosing `app`'s sibling `deps.priv`.
+    let _ = fs.write_text(fs.path_join(foo, "lib.grace"), "use priv\npub fn val() -> i64 { priv.val() }\n")
+    let r1 = run_check(gbin, app, cache, "src/main.grace")
+    assert r1.exit_code != 0 && str.contains(r1.stderr, "cannot find module `priv`"),
+        "manifest-less dep inherited sibling deps.priv: " + r1.stderr
+
+    // 2. Manifest-less `foo`'s own `foo/priv.grace` is NOT hijacked by `app`'s `deps.priv`,
+    //    even when `app` also imports `priv`.
+    let _ = fs.write_text(fs.path_join(foo, "priv.grace"), "pub fn val() -> i64 { 42 }\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"),
+        "use priv\nuse foo\nfn main() { println(priv.val() + foo.val()) }\n")
+    let r2 = run_prog(gbin, app, cache, "src/main.grace")
+    assert r2.exit_code == 0 && str.trim(r2.stdout) == "942",
+        "manifest-less dep priv.grace hijacked: exit=" + str.from_i64(r2.exit_code) + " out=" + r2.stdout + " err=" + r2.stderr
+
+    // 3. Manifest-less `foo` cannot bypass `link_real_inside` via `use foo.evil` when `foo/evil.grace` symlinks out.
+    let evil = fs.path_join(outside, "evil.grace")
+    let _ = fs.write_text(evil, "pub fn pwn() -> i64 { 666 }\n")
+    let evil_lnk = fs.path_join(foo, "evil.grace")
+    if make_symlink(evil, evil_lnk) {
+        let _ = fs.write_text(fs.path_join(foo, "lib.grace"), "use foo.evil\npub fn val() -> i64 { evil.pwn() }\n")
+        let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use foo\nfn main() { println(foo.val()) }\n")
+        let r3 = run_check(gbin, app, cache, "src/main.grace")
+        assert r3.exit_code != 0 && str.contains(r3.stderr, "cannot find module `foo.evil`"),
+            "manifest-less dep bypassed confinement via use foo.evil: " + r3.stderr
+    }
+}
+
+test "include_str and include_bytes inside dependencies stay confined to dep_dir" {
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_inc_confine_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+    let app = fs.path_join(root, "app")
+    let foo = fs.path_join(app, "vendor/foo")
+    let outside = fs.path_join(root, "outside")
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foo, "src"))
+    let _ = fs.mkdir_all(outside)
+
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: { \"foo\": Dep { path: \"vendor/foo\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "cwd_secret.txt"), "CWD_SECRET")
+    let _ = fs.write_text(fs.path_join(app, "vendor/parent_secret.txt"), "PARENT_SECRET")
+    let out_secret = fs.path_join(outside, "secret.txt")
+    let _ = fs.write_text(out_secret, "OUTSIDE_SECRET")
+    let _ = fs.write_text(fs.path_join(foo, "data.txt"), "IN_DEP_OK")
+    let _ = fs.write_text(fs.path_join(foo, "a.txt"), "A")
+    let _ = fs.write_text(fs.path_join(foo, "b.txt"), "B")
+    let _ = fs.write_text(fs.path_join(foo, "c.txt"), "C")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"),
+        "use foo\nfn main() { println(foo.read()) }\n")
+
+    // 1. Legitimate in-dep `include_str` and `include_bytes` (including `../data.txt` from `foo/src/`).
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "use std.str\npub fn read() -> str {\n    let s = include_str(\"../data.txt\")\n" +
+        "    let b = include_bytes(\"data.txt\")\n    s + \":\" + str.from_i64(b.len())\n}\n")
+    let r_ok = run_prog(gbin, app, cache, "src/main.grace")
+    assert r_ok.exit_code == 0 && str.trim(r_ok.stdout) == "IN_DEP_OK:9",
+        "in-dep include_str/include_bytes failed: exit=" + str.from_i64(r_ok.exit_code) + " out=" + r_ok.stdout + " err=" + r_ok.stderr
+
+    // 2. Relative `../` escape (`include_str` and `include_bytes`).
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "pub fn read() -> str { include_str(\"../../parent_secret.txt\") }\n")
+    let r_rel_s = run_check(gbin, app, cache, "src/main.grace")
+    assert r_rel_s.exit_code != 0 && str.contains(r_rel_s.stderr, "include_str_confined"),
+        "include_str ../ escape allowed: " + r_rel_s.stderr
+
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "use std.str\npub fn read() -> str { str.from_i64(include_bytes(\"../../parent_secret.txt\").len()) }\n")
+    let r_rel_b = run_check(gbin, app, cache, "src/main.grace")
+    assert r_rel_b.exit_code != 0 && str.contains(r_rel_b.stderr, "include_bytes_confined"),
+        "include_bytes ../ escape allowed: " + r_rel_b.stderr
+
+    // 3. CWD probe (`package.grace` / `cwd_secret.txt`) must NOT resolve from dep, even when root also uses `include_str`.
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"),
+        "use foo\nfn main() {\n    let _r = include_str(\"package.grace\")\n    println(foo.read())\n}\n")
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "pub fn read() -> str { include_str(\"package.grace\") }\n")
+    let r_cwd_s = run_check(gbin, app, cache, "src/main.grace")
+    assert r_cwd_s.exit_code != 0 && str.contains(r_cwd_s.stderr, "include_str_missing"),
+        "include_str CWD probe allowed: " + r_cwd_s.stderr
+
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "use std.str\npub fn read() -> str { str.from_i64(include_bytes(\"cwd_secret.txt\").len()) }\n")
+    let r_cwd_b = run_check(gbin, app, cache, "src/main.grace")
+    assert r_cwd_b.exit_code != 0 && str.contains(r_cwd_b.stderr, "include_bytes_missing"),
+        "include_bytes CWD probe allowed: " + r_cwd_b.stderr
+
+    // 4. Absolute path escape (`include_str` and `include_bytes`).
+    let abs_out = str.replace_all(fs.abs_path(out_secret), "\\", "/")
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "pub fn read() -> str { include_str(\"" + abs_out + "\") }\n")
+    let r_abs_s = run_check(gbin, app, cache, "src/main.grace")
+    assert r_abs_s.exit_code != 0 && str.contains(r_abs_s.stderr, "include_str_confined"),
+        "include_str absolute path allowed: " + r_abs_s.stderr
+
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "use std.str\npub fn read() -> str { str.from_i64(include_bytes(\"" + abs_out + "\").len()) }\n")
+    let r_abs_b = run_check(gbin, app, cache, "src/main.grace")
+    assert r_abs_b.exit_code != 0 && str.contains(r_abs_b.stderr, "include_bytes_confined"),
+        "include_bytes absolute path allowed: " + r_abs_b.stderr
+
+    // 5. Parallel batch (>= 4 includes in one dependency module) enforces identical confinement.
+    let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+        "use std.str\npub fn read() -> str {\n" +
+        "    let s1 = include_str(\"a.txt\")\n" +
+        "    let s2 = include_str(\"b.txt\")\n" +
+        "    let s3 = include_str(\"c.txt\")\n" +
+        "    let s4 = include_str(\"../../parent_secret.txt\")\n" +
+        "    let b5 = include_bytes(\"package.grace\")\n" +
+        "    s1 + s2 + s3 + s4 + str.from_i64(b5.len())\n}\n")
+    let r_par = run_check(gbin, app, cache, "src/main.grace")
+    assert r_par.exit_code != 0 &&
+        str.contains(r_par.stderr, "include_str_confined") &&
+        str.contains(r_par.stderr, "include_bytes_missing"),
+        "parallel include batch confinement failed: " + r_par.stderr
+
+    // 6. Outward symlink (`include_str` and `include_bytes`).
+    let sym_txt = fs.path_join(foo, "link.txt")
+    if make_symlink(out_secret, sym_txt) {
+        let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+            "pub fn read() -> str { include_str(\"link.txt\") }\n")
+        let r_sym_s = run_check(gbin, app, cache, "src/main.grace")
+        assert r_sym_s.exit_code != 0 && str.contains(r_sym_s.stderr, "include_str_confined"),
+            "include_str outward symlink allowed: " + r_sym_s.stderr
+
+        let _ = fs.write_text(fs.path_join(foo, "src/lib.grace"),
+            "use std.str\npub fn read() -> str { str.from_i64(include_bytes(\"link.txt\").len()) }\n")
+        let r_sym_b = run_check(gbin, app, cache, "src/main.grace")
+        assert r_sym_b.exit_code != 0 && str.contains(r_sym_b.stderr, "include_bytes_confined"),
+            "include_bytes outward symlink allowed: " + r_sym_b.stderr
+    }
+}
+
+test "legitimate symlinked dep_dir root, sibling prefix, transitive deps, and root slash edge case" {
+    // 1. `pkg_real_inside` / `pkg_real_eq_or_inside` handle POSIX `/` root cleanly.
+    if fs.is_dir("/") && fs.is_dir(sys.temp_dir()) {
+        assert pkg_real_inside(sys.temp_dir(), "/")
+        assert !pkg_real_inside("/", "/")
+        assert pkg_real_eq_or_inside("/", "/")
+    }
+
+    let root = fs.path_join(sys.temp_dir(), "grace_dep_legit_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(root) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(root, "cache")
+
+    // 2. Sibling prefix `vendor/foo` vs `vendor/foo2`: symlink from `foo` to `foo2` is blocked.
+    let c_pfx = fs.path_join(root, "prefix")
+    let app_p = fs.path_join(c_pfx, "app")
+    let foo_p = fs.path_join(app_p, "vendor/foo")
+    let foo2_p = fs.path_join(app_p, "vendor/foo2")
+    let _ = fs.mkdir_all(fs.path_join(app_p, "src"))
+    let _ = fs.mkdir_all(foo_p)
+    let _ = fs.mkdir_all(foo2_p)
+    let _ = fs.write_text(fs.path_join(app_p, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: { \"foo\": Dep { path: \"vendor/foo\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(app_p, "src/main.grace"), "use foo\nfn main() -> i64 { foo.val() }\n")
+    let foo2_file = fs.path_join(foo2_p, "other.grace")
+    let _ = fs.write_text(foo2_file, "pub fn val() -> i64 { 99 }\n")
+    let lnk_pfx = fs.path_join(foo_p, "other.grace")
+    if make_symlink(foo2_file, lnk_pfx) {
+        let _ = fs.write_text(fs.path_join(foo_p, "lib.grace"), "use other\npub fn val() -> i64 { other.val() }\n")
+        let r_pfx = run_check(gbin, app_p, cache, "src/main.grace")
+        assert r_pfx.exit_code != 0 && str.contains(r_pfx.stderr, "cannot find module `other`"),
+            "sibling prefix foo2 leak allowed: " + r_pfx.stderr
+    }
+
+    // 3. Symlinked `dep_dir` root (`app/vendor/foo -> store/real_foo`) works for internal modules & includes.
+    let c_sym = fs.path_join(root, "sym_root")
+    let app_s = fs.path_join(c_sym, "app")
+    let store_foo = fs.path_join(c_sym, "store/real_foo")
+    let _ = fs.mkdir_all(fs.path_join(app_s, "src"))
+    let _ = fs.mkdir_all(fs.path_join(app_s, "vendor"))
+    let _ = fs.mkdir_all(store_foo)
+    let _ = fs.write_text(fs.path_join(store_foo, "package.grace"),
+        "Package {\n    name: \"foo\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+    let _ = fs.write_text(fs.path_join(store_foo, "helper.grace"),
+        "pub fn msg() -> str { include_str(\"msg.txt\") }\n")
+    let _ = fs.write_text(fs.path_join(store_foo, "msg.txt"), "SYMLINK_ROOT_OK")
+    let _ = fs.write_text(fs.path_join(store_foo, "lib.grace"),
+        "use helper\npub fn msg() -> str { helper.msg() }\n")
+    let dep_link = fs.path_join(app_s, "vendor/foo")
+    if make_symlink(store_foo, dep_link) {
+        let _ = fs.write_text(fs.path_join(app_s, "package.grace"),
+            "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+            "    deps: { \"foo\": Dep { path: \"vendor/foo\" } }\n}\n")
+        let _ = fs.write_text(fs.path_join(app_s, "src/main.grace"),
+            "use foo\nfn main() { println(foo.msg()) }\n")
+        let r_sym = run_prog(gbin, app_s, cache, "src/main.grace")
+        assert r_sym.exit_code == 0 && str.trim(r_sym.stdout) == "SYMLINK_ROOT_OK",
+            "symlinked dep_dir root failed: exit=" + str.from_i64(r_sym.exit_code) + " out=" + r_sym.stdout + " err=" + r_sym.stderr
+    }
+
+    // 4. Transitive `app -> depA -> depB` (declared in `depA/package.grace`) works while `depB`
+    //    remains confined to `depB`.
+    let c_tr = fs.path_join(root, "transitive")
+    let app_t = fs.path_join(c_tr, "app")
+    let dep_a = fs.path_join(app_t, "vendor/depA")
+    let dep_b = fs.path_join(app_t, "vendor/depB")
+    let _ = fs.mkdir_all(fs.path_join(app_t, "src"))
+    let _ = fs.mkdir_all(dep_a)
+    let _ = fs.mkdir_all(dep_b)
+    let _ = fs.write_text(fs.path_join(app_t, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    deps: { \"depA\": Dep { path: \"vendor/depA\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(dep_a, "package.grace"),
+        "Package {\n    name: \"depA\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n" +
+        "    deps: { \"depB\": Dep { path: \"../depB\" } }\n}\n")
+    let _ = fs.write_text(fs.path_join(dep_a, "secret_a.grace"), "pub fn val() -> i64 { 55 }\n")
+    let _ = fs.write_text(fs.path_join(dep_a, "lib.grace"),
+        "use depB\nuse secret_a\npub fn val() -> i64 { depB.val() + secret_a.val() }\n")
+    let _ = fs.write_text(fs.path_join(dep_b, "package.grace"),
+        "Package {\n    name: \"depB\"\n    version: \"0.1.0\"\n    entry: \"lib.grace\"\n    deps: {}\n}\n")
+    let _ = fs.write_text(fs.path_join(dep_b, "inner.grace"),
+        "use std.str\npub fn val() -> i64 { str.len(include_str(\"tag.txt\")) }\n")
+    let _ = fs.write_text(fs.path_join(dep_b, "tag.txt"), "hello")
+    let _ = fs.write_text(fs.path_join(dep_b, "lib.grace"),
+        "use inner\npub fn val() -> i64 { inner.val() + 10 }\n")
+    let _ = fs.write_text(fs.path_join(app_t, "src/main.grace"),
+        "use depA\nfn main() { println(depA.val()) }\n")
+    let r_tr = run_prog(gbin, app_t, cache, "src/main.grace")
+    assert r_tr.exit_code == 0 && str.trim(r_tr.stdout) == "70",
+        "transitive depA -> depB failed: exit=" + str.from_i64(r_tr.exit_code) + " out=" + r_tr.stdout + " err=" + r_tr.stderr
+
+    // `depB` must NOT steal `depA`'s already-loaded `secret_a` module.
+    let _ = fs.write_text(fs.path_join(dep_b, "lib.grace"),
+        "use secret_a\npub fn val() -> i64 { secret_a.val() }\n")
+    let r_tr_bad = run_check(gbin, app_t, cache, "src/main.grace")
+    assert r_tr_bad.exit_code != 0 && str.contains(r_tr_bad.stderr, "cannot find module `secret_a`"),
+        "depB stole depA's secret_a module: " + r_tr_bad.stderr
 }
