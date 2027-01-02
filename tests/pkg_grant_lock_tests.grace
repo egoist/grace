@@ -108,10 +108,10 @@ fn setup(dir: str, manifest: str) with fs.Write {
     let _ = fs.mkdir_all(fs.path_join(dir, "foreign/src"))
     let _ = fs.mkdir_all(fs.path_join(dir, "trans/src"))
     let _ = fs.write_text(fs.path_join(dir, "package.grace"), manifest)
-    let _ = fs.write_text(fs.path_join(dir, "src/main.grace"), "fn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(dir, "src/main.grace"), "use foreign\nfn main() -> i64 { 0 }\n")
     let _ = fs.write_text(fs.path_join(dir, "foreign/package.grace"),
         "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"../trans\", caps: [], ffi: .Deny } }\n}\n")
-    let _ = fs.write_text(fs.path_join(dir, "foreign/src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")
+    let _ = fs.write_text(fs.path_join(dir, "foreign/src/lib.grace"), "use trans\npub fn ping() -> i64 { 7 }\n")
     let _ = fs.write_text(fs.path_join(dir, "trans/package.grace"), "Package { name: \"trans\" }\n")
     let _ = fs.write_text(fs.path_join(dir, "trans/src/lib.grace"), "pub fn pong() -> i64 { 9 }\n")
 }
@@ -159,7 +159,7 @@ test "Grant.via requires content-pinned lockfile attestation and detects digest 
     assert r_multi.code == 0, str.concat(r_multi.err, r_multi.out)
 
     // Drift in dependency source -> fail closed on digest mismatch.
-    let _ = fs.write_text(fs.path_join(dir, "foreign/src/lib.grace"), "pub fn ping() -> i64 { 8 }\n")
+    let _ = fs.write_text(fs.path_join(dir, "foreign/src/lib.grace"), "use trans\npub fn ping() -> i64 { 8 }\n")
     let r_drift = run_cmd(gbin, dir, cache, aa)
     assert r_drift.code != 0, r_drift.out
     assert str.contains(r_drift.err, "grant_lock_attestation"), r_drift.err
@@ -238,7 +238,7 @@ test "Grant.via attestation rejects manifest-vs-lock mismatch, duplicates, undec
     let trans_abs = str.replace_all(fs.abs_path(fs.path_join(dir, "trans")), "\\", "/")
     let _ = fs.write_text(fs.path_join(cache_a, "package.grace"),
         "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"" + trans_abs + "\", caps: [], ffi: .Deny } }\n}\n")
-    let _ = fs.write_text(fs.path_join(cache_a, "src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")
+    let _ = fs.write_text(fs.path_join(cache_a, "src/lib.grace"), "use trans\npub fn ping() -> i64 { 7 }\n")
     let git_digest = dir_digest(cache_a)
     let trans_digest = dir_digest(fs.path_join(dir, "trans"))
 
@@ -292,6 +292,7 @@ test "git dependencies must pin a full 40-character commit SHA under strict-prod
 
     let short_manifest = "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n    deps: {\n        \"extra\": Dep { git: \"https://example.com/grace/extra.git\", rev: \"9f8e7d6c\", caps: [], ffi: .Deny }\n    }\n}\n"
     setup(dir, short_manifest)
+    let _ = fs.write_text(fs.path_join(dir, "src/main.grace"), "fn main() -> i64 { 0 }\n")
     let r_short = run_cmd(gbin, dir, cache, aa)
     assert r_short.code != 0, r_short.out
     assert str.contains(r_short.err, "grant_lock_attestation"), r_short.err

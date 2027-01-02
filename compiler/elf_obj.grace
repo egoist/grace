@@ -653,3 +653,220 @@ pub fn elf_resolve_static_blobs_for(
 
     out
 }
+
+// ===========================================================================
+// Compact read-only trap-backtrace symbol table (`grace_bt_symtab`).
+//
+// Layout (little-endian, 8-byte aligned, appended to the image's read-only
+// data; only emitted when `backtrace: .OnTrap` is enabled and the runtime's
+// dedicated `bt_anchor_ro_id` slot is live in the linked module):
+//   anchor (at `ro_offs[bt_anchor_ro_id]`):
+//     "GRACE_BT_ANCHOR_V1" + \x01\x02 + 20 filler bytes;
+//     bytes [24..32) are patched with u64 `rel_off = symtab_vaddr - anchor_vaddr`.
+//   symtab header (56 bytes):
+//     0  u64 magic = "GRACEBT1"
+//     8  u64 anchor_vaddr (link-time virtual address of anchor)
+//     16 u32 count
+//     20 u32 entry_size (= 16)
+//     24 u64 entries_off (= 56)
+//     32 u64 strtab_off
+//     40 u32 strtab_size
+//     44 u32 reserved (= 0)
+//     48 u64 text_end_vaddr (exclusive link-time end of Grace `.text`)
+//   entries[count]: u64 fn_vaddr, u64 name_off (sorted by fn_vaddr)
+//   strtab: NUL-terminated `module.fn` names
+//
+// The runtime computes `slide = anchor_runtime_addr - anchor_vaddr`, so the
+// same encoding works for fixed ELF, split hot/cold ELF `.rodata`, and
+// PIE/slid Mach-O images without any dynamic relocation. Addresses outside
+// `[entries[0].fn_vaddr + slide, text_end_vaddr + slide)` (such as static C
+// `.o`/`.a` functions, `.plt`/`__stubs`, or shared libraries) never get a
+// fabricated name.
+// ===========================================================================
+
+pub const BT_ANCHOR_PATCH_OFF: i64 = 24
+pub const BT_SYM_MAGIC: i64 = 0x3154424543415247 // "GRACEBT1" little-endian
+pub const BT_HEADER_SIZE: i64 = 56
+pub const BT_ENTRY_SIZE: i64 = 16
+
+pub fn bt_align8(v: i64) -> i64 { (v + 7) & -8 }
+
+fn bt_anchor_valid(rodata: Bytes, anchor_off: i64) -> bool {
+    if anchor_off < 0 || anchor_off + BT_ANCHOR_PATCH_OFF + 8 > rodata.len() { return false }
+    rodata.read_u64_le(anchor_off) == 0x54425F4543415247 &&
+        rodata.read_u64_le(anchor_off + 8) == 0x5F524F48434E415F &&
+        rodata.read_u16_le(anchor_off + 16) == 0x3156 &&
+        rodata.read_u16_le(anchor_off + 18) == 0x0201
+}
+
+/// Decode a Grace mangled symbol (`gm_<escaped_module>__<fn>`) into
+/// `module.fn`; unmangled names from the main module become `main.<fn>`.
+pub fn bt_decode_name(take raw: str) -> str {
+    let n = str.len(raw)
+    if n == 0 { return raw }
+    if !str.starts_with(raw, "gm_") { return str.concat("main.", raw) }
+    var sep = -1
+    var i = 3
+    while i + 1 < n {
+        if str.byte_at(raw, i) == 95 && str.byte_at(raw, i + 1) == 95 { sep = i; break }
+        i += 1
+    }
+    if sep <= 3 || sep + 2 >= n { return raw }
+    var sb = StringBuilder.with_capacity(n + 4)
+    var j = 3
+    while j < sep {
+        let b = str.byte_at(raw, j)
+        if b == 95 && j + 1 < sep {
+            let nb = str.byte_at(raw, j + 1)
+            if nb == 117 { sb.push_byte(95); j += 2; continue }
+            if nb == 100 { sb.push_byte(45); j += 2; continue }
+            if nb == 115 { sb.push_byte(47); j += 2; continue }
+        }
+        if b == 95 { sb.push_byte(46) } else { sb.push_byte(b) }
+        j += 1
+    }
+    sb.push_byte(46)
+    sb.push_str(str.slice(raw, sep + 2, n))
+    sb.finish()
+}
+
+fn bt_heap_sort(mut addrs: Vec[i64], mut idxs: Vec[i64]) {
+    let n = addrs.len()
+    if n < 2 { return }
+    var start = n / 2 - 1
+    while start >= 0 {
+        var root = start
+        while true {
+            let child = root * 2 + 1
+            if child >= n { break }
+            var swap = child
+            if child + 1 < n && addrs[child + 1] > addrs[child] { swap = child + 1 }
+            if addrs[root] < addrs[swap] {
+                let ta = addrs[root]
+                addrs[root] = addrs[swap]
+                addrs[swap] = ta
+                let tb = idxs[root]
+                idxs[root] = idxs[swap]
+                idxs[swap] = tb
+                root = swap
+            } else { break }
+        }
+        start -= 1
+    }
+    var end = n - 1
+    while end > 0 {
+        let ta = addrs[0]
+        addrs[0] = addrs[end]
+        addrs[end] = ta
+        let tb = idxs[0]
+        idxs[0] = idxs[end]
+        idxs[end] = tb
+        end -= 1
+        var root = 0
+        while true {
+            let child = root * 2 + 1
+            if child > end { break }
+            var swap = child
+            if child + 1 <= end && addrs[child + 1] > addrs[child] { swap = child + 1 }
+            if addrs[root] < addrs[swap] {
+                let tc = addrs[root]
+                addrs[root] = addrs[swap]
+                addrs[swap] = tc
+                let td = idxs[root]
+                idxs[root] = idxs[swap]
+                idxs[swap] = td
+                root = swap
+            } else { break }
+        }
+    }
+}
+
+/// Patches link-time virtual addresses into a symbol table built with
+/// `text_base = 0`, `text_end = 0`, and `anchor_vaddr = 0`. Handles both
+/// contiguous `.rodata` and hot/cold split `.rodata` by computing the exact
+/// `symtab_vaddr - anchor_vaddr` delta.
+pub fn bt_patch_symtab(
+    mut rodata: Bytes, anchor_off: i64, sym_off: i64,
+    text_base: i64, text_end: i64, anchor_vaddr: i64, symtab_vaddr: i64,
+) {
+    if anchor_off < 0 || sym_off <= 0 || sym_off + BT_HEADER_SIZE > rodata.len() { return }
+    if rodata.read_u64_le(sym_off) != BT_SYM_MAGIC { return }
+    rodata.write_u64_le(anchor_off + BT_ANCHOR_PATCH_OFF, symtab_vaddr - anchor_vaddr)
+    rodata.write_u64_le(sym_off + 8, anchor_vaddr)
+    rodata.write_u64_le(sym_off + 48, text_end)
+    let count = rodata.read_u32_le(sym_off + 16)
+    if count > 100000 { return }
+    let eoff = rodata.read_u64_le(sym_off + 24)
+    var i = 0
+    while i < count {
+        let pos = sym_off + eoff + i * BT_ENTRY_SIZE
+        if pos + 8 > rodata.len() { return }
+        rodata.write_u64_le(pos, rodata.read_u64_le(pos) + text_base)
+        i += 1
+    }
+}
+
+/// Builds the augmented `.rodata` with the compact symbol table appended.
+/// Uses the explicit `anchor_off` (`ro_offs[bt_anchor_ro_id]`) and never scans
+/// raw `.rodata` bytes, so default `.None` builds and user strings pay zero
+/// cost and are never modified. `text_base` is the link-time virtual address
+/// of code offset 0; `text_end` is the exclusive end of Grace `.text`;
+/// `anchor_vaddr` is the link-time virtual address of the anchor slot.
+pub fn bt_build_rodata(
+    rodata: Bytes, anchor_off: i64, fn_offs: Vec[i64], fn_names: StrVec,
+    text_base: i64, text_end: i64, anchor_vaddr: i64,
+) -> Bytes {
+    if !bt_anchor_valid(rodata, anchor_off) { return rodata.clone() }
+    let nfns = fn_offs.len()
+    if nfns == 0 || nfns > fn_names.len() { return rodata.clone() }
+
+    var addrs = Vec.with_capacity(nfns)
+    var idxs = Vec.with_capacity(nfns)
+    var fid = 0
+    while fid < nfns {
+        let off = fn_offs[fid]
+        if off >= 0 && off < 0x7FFFFFFF {
+            addrs.push(text_base + off)
+            idxs.push(fid)
+        }
+        fid += 1
+    }
+    let count = addrs.len()
+    if count == 0 || count > 100000 { return rodata.clone() }
+    bt_heap_sort(mut addrs, mut idxs)
+
+    var strtab = Bytes.with_capacity(count * 24)
+    var name_offs = Vec.with_capacity(count)
+    var k = 0
+    while k < count {
+        let nm = bt_decode_name(fn_names.get(idxs[k]))
+        name_offs.push(strtab.len())
+        strtab.push_str(nm)
+        strtab.push(0)
+        k += 1
+    }
+
+    let sym_off = bt_align8(rodata.len())
+    let str_off = BT_HEADER_SIZE + count * BT_ENTRY_SIZE
+    var out = Bytes.with_capacity(sym_off + str_off + strtab.len())
+    out.push_bytes_slice(rodata, 0, rodata.len())
+    while out.len() < sym_off { out.push(0) }
+    out.write_u64_le(anchor_off + BT_ANCHOR_PATCH_OFF, sym_off - anchor_off)
+    out.push_u64_le(BT_SYM_MAGIC)
+    out.push_u64_le(anchor_vaddr)
+    out.push_u32_le(count)
+    out.push_u32_le(BT_ENTRY_SIZE)
+    out.push_u64_le(BT_HEADER_SIZE)
+    out.push_u64_le(str_off)
+    out.push_u32_le(strtab.len())
+    out.push_u32_le(0)
+    out.push_u64_le(text_end)
+    k = 0
+    while k < count {
+        out.push_u64_le(addrs[k])
+        out.push_u64_le(name_offs[k])
+        k += 1
+    }
+    out.push_bytes(strtab)
+    out
+}

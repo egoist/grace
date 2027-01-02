@@ -163,18 +163,124 @@ fn rt_backtrace_enabled() -> bool {
     false
 }
 
-fn rt_write_bt_frame(n: i64, ret: i64) {
+// Compact read-only symbol table emitted by the linkers only under
+// `backtrace: .OnTrap`. The anchor string embeds a link-time relative offset
+// to a sorted `fn_vaddr -> module.fn` table appended to `.rodata`; the runtime
+// computes `slide = anchor_addr - anchor_vaddr` so PIE/slid images work too.
+// No name is ever invented: any address that does not match a real entry
+// stays a plain hex return address.
+// The raw \x01\x02 bytes cannot appear in Grace source text, so `include_str`
+// copies of this file in compiler rodata never match the anchor.
+const BT_ANCHOR_STR: str = "GRACE_BT_ANCHOR_V1\x01\x02ZZZZZZZZZZZZZZZZZZZZ"
+const BT_ANCHOR_W0: i64 = 0x54425F4543415247   // "GRACE_BT"
+const BT_ANCHOR_W1: i64 = 0x5F524F48434E415F   // "_ANCHOR_"
+const BT_SYM_MAGIC: i64 = 0x3154424543415247   // "GRACEBT1"
+const BT_HEADER_SIZE: i64 = 56
+const BT_ENTRY_SIZE: i64 = 16
+const BT_ANCHOR_PATCH_OFF: i64 = 24
+const BT_MAX_SYM_COUNT: i64 = 100000
+const BT_MAX_SYM_STR: i64 = 8388608
+const BT_MAX_SYM_DELTA: i64 = 16777216
+
+fn rt_bt_symtab(anchor: i64) -> i64 {
+    if __mem.load_i64(anchor, 0) != BT_ANCHOR_W0 { return 0 }
+    if __mem.load_i64(anchor, 8) != BT_ANCHOR_W1 { return 0 }
+    if __mem.load_u8(anchor, 16) != 86 || __mem.load_u8(anchor, 17) != 49 { return 0 }
+    if __mem.load_u8(anchor, 18) != 1 || __mem.load_u8(anchor, 19) != 2 { return 0 }
+    let rel = __mem.load_i64(anchor, BT_ANCHOR_PATCH_OFF)
+    if rel <= 0 || rel > 268435456 { return 0 }
+    let hdr = anchor + rel
+    if __mem.load_i64(hdr, 0) != BT_SYM_MAGIC { return 0 }
+    if __mem.load_i64(hdr, 8) == 0 { return 0 }
+    let count = __mem.load_i64(hdr, 16) & 0xFFFFFFFF
+    let esz = __mem.load_i64(hdr, 20) & 0xFFFFFFFF
+    let eoff = __mem.load_i64(hdr, 24)
+    let soff = __mem.load_i64(hdr, 32)
+    let ssize = __mem.load_i64(hdr, 40) & 0xFFFFFFFF
+    let text_end = __mem.load_i64(hdr, 48)
+    if count <= 0 || count > BT_MAX_SYM_COUNT || esz != BT_ENTRY_SIZE { return 0 }
+    if eoff != BT_HEADER_SIZE || soff < eoff + count * BT_ENTRY_SIZE || soff > 268435456 { return 0 }
+    if ssize <= 0 || ssize > BT_MAX_SYM_STR { return 0 }
+    if text_end <= __mem.load_i64(hdr, eoff) { return 0 }
+    // Validate the first name offset is inside the string table.
+    if __mem.load_i64(hdr, eoff + 8) < 0 || __mem.load_i64(hdr, eoff + 8) >= ssize { return 0 }
+    hdr
+}
+
+fn rt_bt_resolve(hdr: i64, anchor: i64, pc: i64, out: i64) -> bool {
+    let slide = anchor - __mem.load_i64(hdr, 8)
+    let count = __mem.load_i64(hdr, 16) & 0xFFFFFFFF
+    let eoff = __mem.load_i64(hdr, 24)
+    let soff = __mem.load_i64(hdr, 32)
+    let ssize = __mem.load_i64(hdr, 40) & 0xFFFFFFFF
+    let text_start = __mem.load_i64(hdr, eoff) + slide
+    let text_end = __mem.load_i64(hdr, 48) + slide
+    if pc < text_start || pc >= text_end { return false }
+    let strtab = hdr + soff
+    var lo: i64 = 0
+    var hi: i64 = count - 1
+    var best: i64 = -1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let ent = hdr + eoff + mid * BT_ENTRY_SIZE
+        let addr = __mem.load_i64(ent, 0) + slide
+        if addr <= pc { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+    }
+    if best < 0 { return false }
+    let ent = hdr + eoff + best * BT_ENTRY_SIZE
+    let delta = pc - (__mem.load_i64(ent, 0) + slide)
+    if delta < 0 || delta > BT_MAX_SYM_DELTA { return false }
+    let noff = __mem.load_i64(ent, 8)
+    if noff < 0 || noff >= ssize { return false }
+    var k = noff
+    while k < ssize {
+        if __mem.load_u8(strtab, k) == 0 {
+            __mem.store_i64(out, 0, strtab + noff)
+            __mem.store_i64(out, 8, delta)
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn rt_write_hex_compact(v: i64) {
+    let buf = __mem.stack_alloc(16)
+    var n = v
+    var end = 16
+    while end > 0 {
+        end -= 1
+        let nib = n & 15
+        var c = 48 + nib
+        if nib > 9 { c += 39 }
+        __mem.store_u8(buf, end, c)
+        n = n >> 4
+        if n == 0 { break }
+    }
+    let _ = os_write_all(2, buf + end, 16 - end)
+}
+
+fn rt_write_bt_frame(n: i64, ret: i64, hdr: i64, anchor: i64) {
     rt_write_cstr(__mem.ptr_of("  #"))
     rt_write_small_dec(n)
     rt_write_cstr(__mem.ptr_of(" 0x"))
     rt_write_hex_i64(ret)
+    let sym_out = __mem.stack_alloc(16)
+    if hdr != 0 && rt_bt_resolve(hdr, anchor, ret - 1, sym_out) {
+        rt_write_cstr(__mem.ptr_of(" "))
+        rt_write_cstr(__mem.load_i64(sym_out, 0))
+        rt_write_cstr(__mem.ptr_of(" (+0x"))
+        rt_write_hex_compact(__mem.load_i64(sym_out, 8))
+        rt_write_cstr(__mem.ptr_of(")"))
+    }
     rt_write_cstr(__mem.ptr_of("\n"))
 }
 
 /// Bounded frame-pointer chain unwind activated only under `backtrace: .OnTrap`
-/// + `GRACE_BACKTRACE=1`. Prints unsymbolized return addresses only (`[fp + 8]`,
-/// next frame `[fp]`), enforcing alignment, strict monotonicity, bounded per-frame
-/// step (`<= 32 KiB`), total span (`<= 64 KiB`), and exact fiber stack bounds
+/// + `GRACE_BACKTRACE=1`. Prints validated return addresses (symbolized when
+/// the image carries a real read-only symbol table) from `[fp + 8]`, next frame
+/// `[fp]`, enforcing alignment, strict monotonicity, bounded per-frame step
+/// (`<= 32 KiB`), total span (`<= 64 KiB`), and exact fiber stack bounds
 /// whenever running on a 64 KiB Grace fiber stack.
 fn rt_write_backtrace() {
     let sp = __cpu.stack_ptr()
@@ -193,7 +299,13 @@ fn rt_write_backtrace() {
             }
         }
     }
-    rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, unsymbolized return addresses):\n"))
+    let anchor = __mem.ptr_of(BT_ANCHOR_STR)
+    let hdr = rt_bt_symtab(anchor)
+    if hdr != 0 {
+        rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, symbolized):\n"))
+    } else {
+        rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, unsymbolized return addresses):\n"))
+    }
     var prev: i64 = 0
     var n: i64 = 0
     var truncated = false
@@ -209,7 +321,7 @@ fn rt_write_backtrace() {
         let ret = __mem.load_i64(fp, 8)
         let next = __mem.load_i64(fp, 0)
         if ret == 0 { break }
-        rt_write_bt_frame(n, ret)
+        rt_write_bt_frame(n, ret, hdr, anchor)
         n += 1
         if next == 0 || next <= fp || (next & 7) != 0 { break }
         if next - fp > BT_MAX_FRAME_BYTES || next - sp > BT_MAX_STACK_BYTES { break }

@@ -122,17 +122,18 @@ do
 done
 
 # Generate SHA256SUMS.txt, SPDX 2.3 SBOM, and PROVENANCE.json attestation.
-# Signing is explicit: pass --sign-cmd (and --require-signature for release gating).
-# SHA256SUMS.txt.sig is a detached signature over SHA256SUMS.txt (all archive digests).
+# Signing is explicit: pass --sign-cmd and --require-signature (which also requires --verify-cmd).
+# --sign-targets all signs SHA256SUMS.txt (SHA256SUMS.txt.sig) and every archive (signatures/*.sig).
 # Template variables: {file} = target, {sig} = signature path, {digest} = SHA-256 of {file}.
 # --verify-cmd performs an immediate cryptographic self-check of every signature produced.
 python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}" \
-  --require-signature \
+  --require-signature --sign-targets all \
   --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID} --output {sig} {file}" \
   --verify-cmd "gpg --verify {sig} {file}"
 cat "${DIST_DIR}/SHA256SUMS.txt"
+EXPECTED="$(awk '{ print $2 }' "${DIST_DIR}/SHA256SUMS.txt" | paste -sd, -)"
 python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
-  --verify-cmd "gpg --verify {sig} {file}"
+  --verify-cmd "gpg --verify {sig} {file}" --expected-artifacts "${EXPECTED}"
 ```
 
 If platform code signing or notarization is enabled, it **must complete before this step** so that the attested digests cover the final signed artifacts (see below).
@@ -146,10 +147,14 @@ Verify the native host binary prints the expected version:
 
 ### 6. Publish Directly to GitHub Releases
 
-Upload all archives and `SHA256SUMS.txt` directly to GitHub Releases:
+Upload all archives, attestation files and detached signatures directly to GitHub Releases (`gh` flattens asset paths, so `signatures/*.sig` become root assets):
 
 ```sh
-gh release create "${TAG}" "${DIST_DIR}"/* \
+gh release create "${TAG}" \
+  "${DIST_DIR}"/*.tar.gz "${DIST_DIR}"/*.zip \
+  "${DIST_DIR}"/SHA256SUMS.txt "${DIST_DIR}"/SHA256SUMS.txt.sig \
+  "${DIST_DIR}"/sbom.spdx.json "${DIST_DIR}"/PROVENANCE.json \
+  "${DIST_DIR}"/signatures/*.sig \
   --title "Grace ${TAG}" \
   --generate-notes
 ```
@@ -157,7 +162,11 @@ gh release create "${TAG}" "${DIST_DIR}"/* \
 For pre-releases (tags containing `-`, e.g. `v0.6.0-rc.1`), pass `--prerelease`. To replace assets on an existing release, use:
 
 ```sh
-gh release upload "${TAG}" "${DIST_DIR}"/* --clobber
+gh release upload "${TAG}" \
+  "${DIST_DIR}"/*.tar.gz "${DIST_DIR}"/*.zip \
+  "${DIST_DIR}"/SHA256SUMS.txt "${DIST_DIR}"/SHA256SUMS.txt.sig \
+  "${DIST_DIR}"/sbom.spdx.json "${DIST_DIR}"/PROVENANCE.json \
+  "${DIST_DIR}"/signatures/*.sig --clobber
 ```
 
 Verify the published release and assets:
@@ -166,7 +175,7 @@ Verify the published release and assets:
 gh release view "${TAG}"
 ```
 
-If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. This is a deliberate decision, never a silent fallback: `--require-signature` fails closed when `--sign-cmd`, the signature file, or `--verify-cmd` is missing, or when the signature is tampered/stale. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and the signature record by `release_attest.py verify` (they are not separately signed). Consumers can verify any release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}"`.
+If no signing key is configured, deliberately omit `--sign-cmd`, `--sign-targets all`, and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. This is a deliberate decision, never a silent fallback: `--require-signature` fails closed when `--sign-cmd`, `--verify-cmd`, the signature file, or full signature coverage is missing, or when the signature is tampered/stale. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and the signature record by `release_attest.py verify` (they are not separately signed). Consumers can verify any signed release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}" --expected-artifacts "<comma-separated archive names>"` (after moving flattened per-archive `.sig` files other than `SHA256SUMS.txt.sig` back into `signatures/` when `--sign-targets all` was used; see below).
 
 ## Explicit Code Signing & Notarization (Opt-In)
 
@@ -176,7 +185,7 @@ Platform code signing and notarization are **not enabled by default**: they requ
 
 - **Maintainer keys only:** GPG private key (`SIGNING_KEY_ID`), Apple Developer ID certificate + App Store Connect credentials, Windows Authenticode PFX/HSM, and Sigstore OIDC identity live only on maintainer machines or in protected CI secrets. Never commit keys, certificates, `.p12`/`.pfx`, or passphrases, and never embed passphrases in `--sign-cmd` templates (command lines can appear in process lists and CI logs).
 - **CI secret injection:** configure secrets only on a protected tag-release workflow (e.g. `refs/tags/v*`) with required reviewers and an environment scoped to the release repo; never expose them to pull requests or forks. Typical secret names: `GPG_PRIVATE_KEY` + `GPG_PASSPHRASE`, `MACOS_CERT_P12` + `MACOS_CERT_PASSWORD` + `MACOS_NOTARY_KEY_ID` + `MACOS_NOTARY_ISSUER_ID` + `MACOS_NOTARY_PRIVATE_KEY`, `WINDOWS_PFX` + `WINDOWS_PFX_PASSWORD`. Import them into a temporary keychain / cert store / GPG agent at job start and remove them afterwards. **Do not add `|| true` or fall back to an unsigned build** when a secret is missing: the job must fail closed.
-- **Attestation gate:** keep `--require-signature` plus `--verify-cmd` on `generate` and `verify`. `verify --require-signature` refuses to pass without `--verify-cmd`, so a recorded-but-unverified signature is never reported as verified.
+- **Attestation gate:** keep `--require-signature` plus `--verify-cmd` on `generate` and `verify`, and `--expected-artifacts` on `verify` for full artifact-set digest binding. `verify --require-signature` refuses to pass without `--verify-cmd`, and `generate --require-signature` refuses to pass without `--verify-cmd`, so a recorded-but-unverified signature is never reported as verified.
 
 ### macOS: `codesign` + `notarytool`
 
@@ -261,8 +270,9 @@ for s in "${DL_DIR}"/*.sig; do
   [ "$(basename "$s")" = "SHA256SUMS.txt.sig" ] && continue
   mv "$s" "${DL_DIR}/signatures/"
 done
+EXPECTED="$(awk '{ print $2 }' "${DL_DIR}/SHA256SUMS.txt" | paste -sd, -)"
 python3 tools/release_attest.py verify --dist "${DL_DIR}" --require-signature \
-  --verify-cmd "gpg --verify {sig} {file}"
+  --verify-cmd "gpg --verify {sig} {file}" --expected-artifacts "${EXPECTED}"
 ```
 
 `verify` then checks that every artifact in `SHA256SUMS.txt` plus `SHA256SUMS.txt` itself has a canonical signature (`SHA256SUMS.txt.sig` and `signatures/<archive>.sig`), that each signature's recorded digest and top-level `signed_file`/`signed_sha256` match the current files, that no stray `.sig` files exist in the root or under `signatures/`, and that `--verify-cmd` succeeds for every target — rejecting missing, aliased, downgraded, tampered, stale, or partial-coverage signatures.
@@ -282,5 +292,5 @@ python3 tools/release_attest.py verify --dist "${DL_DIR}" --require-signature \
 | Checksums | `SHA256SUMS.txt` | SHA-256 digests for all 8 archives |
 | SBOM | `sbom.spdx.json` | SPDX 2.3 JSON bill of materials |
 | Provenance | `PROVENANCE.json` | Git commit, SBOM/checksum digests, signature record and reproducible build method |
-| Detached signature | `SHA256SUMS.txt.sig` | Optional explicit signature over `SHA256SUMS.txt` |
-| Per-archive signatures (optional) | `signatures/<archive>.sig` | Detached signatures over individual archives when `--sign-targets all` is used |
+| Detached signature | `SHA256SUMS.txt.sig` | Explicit detached signature over `SHA256SUMS.txt` (produced when `--sign-cmd` is configured; required by `--require-signature`) |
+| Per-archive signatures | `signatures/<archive>.sig` | Detached signatures over all 8 archives when `--sign-targets all` is used (flattened to root on GitHub Releases) |

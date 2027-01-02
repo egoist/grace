@@ -22,14 +22,25 @@ fmt_exempt() {
     return 1
 }
 
-# std/rt_* are trusted host-ABI platform runtimes with raw extern declarations.
-# They are exercised on their native hosts by `bootstrap/build.sh --verify`,
-# not by the per-file lint / strict-ffi audit below.
-is_platform_runtime() {
-    case "$1" in
-        std/rt_*) return 0 ;;
-    esac
-    return 1
+# std/rt_ui_browser.grace is the browser implementation of the virtual module
+# `std.rt_ui_ssr`. On a native host, `grace lint` resolves `std.rt_ui_ssr` to
+# the native SSR module, so two `type_mismatch` diagnostics are expected from
+# host-target resolution (NuiServer / NuiFetch have different native fields).
+# Allow ONLY this exact diagnostic output (fail-closed on any change) and
+# additionally require a full semantic check under its real `--target web`.
+lint_rt_ui_browser_expected() {
+    cat <<'EOF'
+error[type_mismatch]: assignment to field `server`: expected `NuiServer`, found `NuiServer`
+  --> std/rt_ui_browser.grace:42:5
+   |
+42 |     a.server = NuiServer { next_request: 1 }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+error[type_mismatch]: argument type mismatch for `Vec.push`: expected `NuiFetch`, found `NuiFetch`
+  --> std/rt_ui_browser.grace:74:20
+   |
+74 |     a.fetches.push(NuiFetch { id: id, cb: cb, status: 0, response: 0 })
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+EOF
 }
 
 echo "==> fmt --check"
@@ -43,23 +54,46 @@ done
 
 echo "==> lint"
 for f in compiler/*.grace std/*.grace; do
-    if is_platform_runtime "$f"; then continue; fi
-    if ! "$GRACE" lint "$f" >/dev/null 2>&1; then
-        echo "FAIL: lint $f" >&2
-        "$GRACE" lint "$f" >&2
-        exit 1
+    if "$GRACE" lint "$f" >/dev/null 2>&1; then
+        continue
     fi
+    if [ "$f" = "std/rt_ui_browser.grace" ]; then
+        actual=$("$GRACE" lint "$f" 2>&1 || true)
+        expected=$(lint_rt_ui_browser_expected)
+        if [ "$actual" != "$expected" ]; then
+            echo "FAIL: lint $f (host-target exception output changed)" >&2
+            printf '%s\n' "$actual" >&2
+            exit 1
+        fi
+        if ! "$GRACE" check "$f" --target web >/dev/null 2>&1; then
+            echo "FAIL: check $f --target web (browser platform gate)" >&2
+            "$GRACE" check "$f" --target web >&2
+            exit 1
+        fi
+        echo "  known host-target resolution exception: $f (exact diagnostics attested, --target web check ok)"
+        continue
+    fi
+    echo "FAIL: lint $f" >&2
+    "$GRACE" lint "$f" >&2
+    exit 1
 done
 
 echo "==> audit --strict-ffi"
 for f in compiler/*.grace std/*.grace; do
-    if is_platform_runtime "$f"; then continue; fi
+    # std/rt_* use raw host-ABI `extern "C"` blocks; their explicit per-symbol
+    # and per-effect baseline is enforced by `tools/rt_ffi_audit.py` below
+    # instead of a whole-directory skip.
+    case "$f" in std/rt_*) continue ;; esac
     if ! "$GRACE" audit "$f" --strict-ffi >/dev/null 2>&1; then
         echo "FAIL: audit --strict-ffi $f" >&2
         "$GRACE" audit "$f" --strict-ffi >&2
         exit 1
     fi
 done
+
+echo "==> rt_ffi_baseline"
+python3 "$ROOT/tools/rt_ffi_audit.py" --check
+python3 "$ROOT/tools/rt_ffi_audit.py" --selftest
 
 echo "==> lsp_smoke"
 python3 "$ROOT/tools/lsp_smoke.py"

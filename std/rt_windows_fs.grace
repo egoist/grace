@@ -9,6 +9,9 @@ use std.rt_common.*
 use std.rt_os.*
 use std.rt_calendar.*
 use std.rt_core
+// Explicit Win32 ABI helpers in addition to the `std.rt_os` platform alias so
+// this file also type-checks when linted on a non-Windows host.
+use std.rt_windows.{win_u32, win_wcslen, win_utf8_to_utf16, win_utf16_to_utf8, os_console_utf8}
 
 extern "C" {
     fn CreateFileW(path: i64, access: i64, sharing: i64, security: i64, creation: i64, flags: i64, template: i64) -> i64
@@ -1836,6 +1839,19 @@ pub fn grace_sys_sigint_disable() {
     __atomic.store(__mem.addr_of(g_sigint_flag), 0)
 }
 pub fn grace_sys_exec_replace(argv: StrVec) -> i64 { let _ = argv; -1 }
+
+// Win32 has no process-level equivalent of `rlimit` for cumulative CPU seconds
+// or open descriptors, and a process cannot reliably assign itself to a
+// limiting Job object. Fail closed for any non-zero quota; never pretend success.
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    0
+}
 
 fn find_in_custom_path(path_val: str, bin: str) -> str {
     if str.len(bin) == 0 || str.len(path_val) == 0 { return dup_str("") }

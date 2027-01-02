@@ -116,16 +116,17 @@ fn setup_chain(base: str, via: str) with fs.Write {
         "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
         "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
         "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
-        "    grants: [Grant { via: [" + via + "], caps: [.FsRead], ffi: .Deny }]\n}\n")
-    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "fn main() -> i64 { 0 }\n")
+        "    grants: [\n        Grant { via: [\"foreign\", \"trans\"], caps: [], ffi: .Deny },\n" +
+        "        Grant { via: [" + via + "], caps: [.FsRead], ffi: .Deny }\n    ]\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use foreign\nfn main() -> i64 { 0 }\n")
     let _ = fs.write_text(fs.path_join(foreign, "package.grace"),
         "Package {\n    name: \"foreign\"\n    version: \"0.1.0\"\n" +
         "    deps: { \"trans\": Dep { path: \"../trans\", caps: [], ffi: .Deny } }\n}\n")
-    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "pub fn a() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "use trans\npub fn a() -> i64 { 1 }\n")
     let _ = fs.write_text(fs.path_join(trans, "package.grace"),
         "Package {\n    name: \"trans\"\n    version: \"0.1.0\"\n" +
         "    deps: { \"leaf\": Dep { path: \"../leaf\", caps: [], ffi: .Deny } }\n}\n")
-    let _ = fs.write_text(fs.path_join(trans, "src/lib.grace"), "pub fn b() -> i64 { 2 }\n")
+    let _ = fs.write_text(fs.path_join(trans, "src/lib.grace"), "use leaf\npub fn b() -> i64 { 2 }\n")
     let _ = fs.write_text(fs.path_join(leaf, "package.grace"),
         "Package { name: \"leaf\"\n    version: \"0.1.0\"\n    deps: {} }\n")
     let _ = fs.write_text(fs.path_join(leaf, "src/lib.grace"), "pub fn c() -> i64 { 3 }\n")
@@ -172,7 +173,7 @@ test "Grant.via attests every hop in grace.lock and detects deeper source drift"
     assert run_cmd(gbin, app, cache, audit_args()).code == 0
 
     // Drift in the middle hop -> fail closed with hop-specific diagnostic.
-    let _ = fs.write_text(fs.path_join(base, "trans/src/lib.grace"), "pub fn b() -> i64 { 22 }\n")
+    let _ = fs.write_text(fs.path_join(base, "trans/src/lib.grace"), "use leaf\npub fn b() -> i64 { 22 }\n")
     let r_drift = run_cmd(gbin, app, cache, audit_args())
     assert r_drift.code != 0, r_drift.out
     assert str.contains(r_drift.err, "error[grant_lock_attestation]"), r_drift.err
@@ -181,7 +182,7 @@ test "Grant.via attests every hop in grace.lock and detects deeper source drift"
     assert str.contains(r_drift.err, "grace pkg lock"), r_drift.err
 
     // Drift in the deepest hop -> fail closed too.
-    let _ = fs.write_text(fs.path_join(base, "trans/src/lib.grace"), "pub fn b() -> i64 { 2 }\n")
+    let _ = fs.write_text(fs.path_join(base, "trans/src/lib.grace"), "use leaf\npub fn b() -> i64 { 2 }\n")
     let _ = fs.write_text(fs.path_join(base, "leaf/src/lib.grace"), "pub fn c() -> i64 { 33 }\n")
     let r_leaf_drift = run_cmd(gbin, app, cache, audit_args())
     assert r_leaf_drift.code != 0, r_leaf_drift.out
@@ -199,7 +200,8 @@ test "Grant.via attests every hop in grace.lock and detects deeper source drift"
         "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
         "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
         "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
-        "    grants: [Grant { via: [\"foreign\", \"trans\", \"leaf\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+        "    grants: [\n        Grant { via: [\"foreign\", \"trans\"], caps: [], ffi: .Deny },\n" +
+        "        Grant { via: [\"foreign\", \"trans\", \"leaf\"], caps: [.FsRead], ffi: .Deny }\n    ]\n}\n")
     assert run_cmd(gbin, app, cache, audit_args()).code == 0
 }
 
@@ -299,8 +301,8 @@ test "transitive git hop requires a 40-character commit SHA and locked cache dir
         "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
         "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
         "    grants: [Grant { via: [\"foreign/trans\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
-    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "fn main() -> i64 { 0 }\n")
-    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "pub fn a() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use foreign\nfn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "use trans\npub fn a() -> i64 { 1 }\n")
 
     let h = str.slice(crypto.sha256_str(gurl + "@" + sha), 0, 12)
     let gdir = fs.path_join(fs.path_join(cache, "pkgs"), "foreign_trans-" + h)
@@ -457,12 +459,12 @@ test "diamond shared-prefix Grant.via, undeclared deeper hops, empty segments, a
     let _ = fs.mkdir_all(fs.path_join(trans_b, "src"))
     let _ = fs.mkdir_all(cache)
 
-    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "fn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use foreign\nfn main() -> i64 { 0 }\n")
     let _ = fs.write_text(fs.path_join(foreign, "package.grace"),
         "Package {\n    name: \"foreign\"\n    version: \"0.1.0\"\n" +
         "    deps: {\n        \"trans_a\": Dep { path: \"../trans_a\", caps: [], ffi: .Deny }\n" +
         "        \"trans_b\": Dep { path: \"../trans_b\", caps: [], ffi: .Deny }\n    }\n}\n")
-    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "pub fn f() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "use trans_a\nuse trans_b\npub fn f() -> i64 { 1 }\n")
     let _ = fs.write_text(fs.path_join(other, "package.grace"), "Package { name: \"other\"\n    version: \"0.1.0\"\n    deps: {} }\n")
     let _ = fs.write_text(fs.path_join(other, "src/lib.grace"), "pub fn o() -> i64 { 2 }\n")
     let _ = fs.write_text(fs.path_join(trans_a, "package.grace"), "Package { name: \"trans_a\"\n    version: \"0.1.0\"\n    deps: {} }\n")

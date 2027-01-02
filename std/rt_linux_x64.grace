@@ -28,6 +28,7 @@ pub const SYS_MREMAP: i64 = 25
 pub const SYS_MADVISE: i64 = 28
 pub const SYS_NANOSLEEP: i64 = 35
 pub const SYS_GETPID: i64 = 39
+pub const SYS_PRLIMIT64: i64 = 302
 pub const SYS_GETEUID: i64 = 107
 pub const SYS_SENDFILE: i64 = 40
 pub const SYS_SOCKET: i64 = 41

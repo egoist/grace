@@ -28,7 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 HEX_CHARS = set("0123456789abcdefABCDEF")
 PLACEHOLDERS = {"file", "sig", "digest"}
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -226,6 +226,13 @@ def generate(args) -> int:
     if args.require_signature and not args.sign_cmd:
         print("error: --require-signature set but no --sign-cmd provided", file=sys.stderr)
         return 1
+    if args.require_signature and not args.verify_cmd:
+        print(
+            "error: --require-signature requires --verify-cmd so produced signatures are "
+            "cryptographically verified (never claim an unverified signature)",
+            file=sys.stderr,
+        )
+        return 1
     if args.verify_cmd and not args.sign_cmd:
         print("error: --verify-cmd requires --sign-cmd", file=sys.stderr)
         return 1
@@ -412,6 +419,27 @@ def verify(args) -> int:
     except Exception as e:
         print(f"error: malformed attestation: {e}", file=sys.stderr)
         return 1
+
+    if args.expected_artifacts:
+        parts = [p.strip() for p in args.expected_artifacts.split(",") if p.strip()]
+        if not parts or len(parts) != len(set(parts)):
+            print("error: invalid or duplicate --expected-artifacts list", file=sys.stderr)
+            return 1
+        for name in parts:
+            try:
+                validate_artifact_name(name, dist)
+            except ValueError as e:
+                print(f"error: invalid expected artifact name: {e}", file=sys.stderr)
+                return 1
+        expected_set = set(parts)
+        actual_set = set(checksums)
+        if expected_set != actual_set:
+            print(
+                f"error: full artifact set mismatch: "
+                f"missing {sorted(expected_set - actual_set)}, unexpected {sorted(actual_set - expected_set)}",
+                file=sys.stderr,
+            )
+            return 1
 
     if not isinstance(sbom, dict):
         print("error: malformed sbom.spdx.json: root must be a JSON object", file=sys.stderr)
@@ -729,7 +757,7 @@ def selftest(_args) -> int:
         return generate(argparse.Namespace(**opts))
 
     def ver(dist, **overrides):
-        opts = dict(dist=str(dist), require_signature=False, verify_cmd="")
+        opts = dict(dist=str(dist), require_signature=False, verify_cmd="", expected_artifacts="")
         opts.update(overrides)
         return verify(argparse.Namespace(**opts))
 
@@ -967,7 +995,29 @@ def selftest(_args) -> int:
         assert gen(dist_lit, sign_cmd=sign_cmd, require_signature=True, verify_cmd=verify_cmd, sign_targets="all") == 0
         assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd) == 0
 
-    print("ok: release_attest selftest (generate, verify, SPDXRef-DOCUMENT, --commit, {file}/{sig}/{digest}, signed, unsigned-with-require, tampered/stale signature, batch coverage, downgrade/stray/aliasing/mid-batch/literal-placeholder hardening, tamper, traversal, empty/dup sums, malformed SBOM)")
+        # 13. Release-workflow gate scenarios: fail-closed signing + exact artifact set binding.
+        assert gen(dist_lit, sign_cmd=sign_cmd, require_signature=True, verify_cmd="") == 1, \
+            "expected --require-signature without --verify-cmd to fail at generate"
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd, expected_artifacts="artifact.tar.gz") == 0
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd, expected_artifacts="artifact.tar.gz,missing.tar.gz") == 1, \
+            "expected missing expected artifact rejection"
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd, expected_artifacts="") == 0
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd, expected_artifacts="../artifact.tar.gz") == 1, \
+            "expected path traversal in --expected-artifacts rejection"
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd, expected_artifacts="artifact.tar.gz,artifact.tar.gz") == 1, \
+            "expected duplicate --expected-artifacts rejection"
+        # Missing signature file must fail closed even when provenance claims a signature.
+        saved_lit_sig = (dist_lit / "SHA256SUMS.txt.sig").read_bytes()
+        (dist_lit / "SHA256SUMS.txt.sig").unlink()
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd) == 1, "expected missing signature rejection"
+        (dist_lit / "SHA256SUMS.txt.sig").write_bytes(saved_lit_sig)
+        # Path traversal in provenance signature path must fail closed.
+        trav_prov = json.loads((dist_lit / "PROVENANCE.json").read_text(encoding="utf-8"))
+        trav_prov["signature"]["signatures"]["SHA256SUMS.txt"]["sig"] = "../escape.sig"
+        (dist_lit / "PROVENANCE.json").write_text(json.dumps(trav_prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd) == 1, "expected signature path traversal rejection"
+
+    print("ok: release_attest selftest (generate, verify, SPDXRef-DOCUMENT, --commit, {file}/{sig}/{digest}, signed, unsigned-with-require, generate-require-without-verify-cmd, missing/tampered/stale signature, batch coverage, downgrade/stray/aliasing/mid-batch/literal-placeholder hardening, --expected-artifacts, tamper, traversal, empty/dup sums, malformed SBOM)")
     return 0
 
 
@@ -993,6 +1043,8 @@ def main() -> int:
     v.add_argument("--require-signature", action="store_true",
                    help="fail closed unless --verify-cmd cryptographically verifies the recorded signature(s)")
     v.add_argument("--verify-cmd", default="", help="command to verify signatures ({sig}/{file}/{digest} placeholders optional)")
+    v.add_argument("--expected-artifacts", default="",
+                   help="comma-separated exact set of expected release artifact filenames (full artifact binding check)")
     v.set_defaults(func=verify)
     s = sub.add_parser("selftest", help="run built-in self-test")
     s.set_defaults(func=selftest)

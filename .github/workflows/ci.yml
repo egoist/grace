@@ -65,3 +65,15 @@ jobs:
       - name: Execute cross-target binaries
         shell: bash
         run: sh tools/verify_target_run.sh
+
+  release-attest:
+    name: Release Attestation & FFI Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: release_attest selftest
+        run: python3 tools/release_attest.py selftest
+      - name: rt_ffi_audit check and selftest
+        run: |
+          python3 tools/rt_ffi_audit.py --check
+          python3 tools/rt_ffi_audit.py --selftest

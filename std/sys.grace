@@ -216,6 +216,53 @@ pub fn exec_replace(argv: StrVec) -> i64 {
     __rt.sys_exec_replace(argv)
 }
 
+/// Explicit process-level resource quotas (opt-in).
+///
+/// Every field is `0` by default, meaning "do not touch this OS limit".
+/// Only calling `set_resource_limits` with non-zero fields makes any OS
+/// resource-limit syscall; this preserves Grace's zero silent cost / zero
+/// silent danger default. Non-zero values are upper bounds, not reservations.
+pub struct ResourceLimits {
+    /// Address-space / data-segment cap in bytes (`RLIMIT_AS` on Linux/Android,
+    /// `RLIMIT_DATA` on macOS/iOS). `0` leaves the OS limit untouched.
+    pub max_rss_bytes: i64,
+    /// Cumulative CPU time cap in seconds (`RLIMIT_CPU`). `0` leaves the OS limit untouched.
+    pub max_cpu_seconds: i64,
+    /// Maximum number of open file descriptors (`RLIMIT_NOFILE`). `0` leaves the OS limit untouched.
+    pub max_open_files: i64,
+}
+
+impl ResourceLimits {
+    /// Returns limits with every field `0` (no OS limits touched).
+    pub fn new() -> ResourceLimits {
+        ResourceLimits {
+            max_rss_bytes: 0,
+            max_cpu_seconds: 0,
+            max_open_files: 0,
+        }
+    }
+}
+
+/// Applies explicit process-level resource quotas. Returns `true` only when
+/// every requested (non-zero) limit was installed by the OS; returns `false`
+/// on negative values, unsupported platforms, or any syscall error.
+///
+/// POSIX implementations pre-check the current hard limit (`prlimit64` on
+/// Linux/Android; `getrlimit`/`setrlimit` on macOS/iOS) and lower both the soft
+/// and hard limits to the requested value when permitted; lowered hard limits
+/// cannot be raised again without `CAP_SYS_RESOURCE`. All-zero limits make no
+/// OS calls and return `true` on every platform.
+pub fn set_resource_limits(limits: ResourceLimits) -> bool {
+    if limits.max_rss_bytes < 0 || limits.max_cpu_seconds < 0 || limits.max_open_files < 0 {
+        return false
+    }
+    __rt.sys_set_resource_limits(
+        limits.max_rss_bytes,
+        limits.max_cpu_seconds,
+        limits.max_open_files
+    ) != 0
+}
+
 /// Handle to a live child process spawned by `Command.spawn()`.
 pub struct Child {
     pub pid: i64,

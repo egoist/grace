@@ -7152,6 +7152,7 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
 
     if n_shards <= 1 {
         x64_codegen_shard(m, 0, nfns, mut a)
+        while a.fn_offs.len() < m.fn_names.len() { a.fn_offs.push(-1) }
         return
     }
 
@@ -7209,6 +7210,7 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
         x64_merge_shard(mut a, shards_asm[w], cuts[w], cuts[w + 1])
         w += 1
     }
+    while a.fn_offs.len() < m.fn_names.len() { a.fn_offs.push(-1) }
 }
 
 fn x64_codegen_fids_shard(
@@ -7811,6 +7813,14 @@ pub fn x64_codegen_shards_module_link(
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
     inp.ro_cold_split = m.ro_cold_split
+    inp.bt_anchor_ro_id = m.bt_anchor_ro_id
+    if m.bt_anchor_ro_id >= 0 {
+        var bni: i64 = 0
+        while bni < m.fn_names.len() {
+            inp.bt_fn_names.push(m.fn_names.get(bni))
+            bni += 1
+        }
+    }
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {
@@ -8038,6 +8048,7 @@ pub fn x64_codegen_module_link(
             }
             fid += 1
         }
+        while inp.asm.fn_offs.len() < m.fn_names.len() { inp.asm.fn_offs.push(-1) }
     } else {
         x64_codegen_module_into(m, mut inp.asm)
         if str.len(inp.asm.error) != 0 { return 0 }
@@ -8067,6 +8078,14 @@ pub fn x64_codegen_module_link(
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
     inp.ro_cold_split = m.ro_cold_split
+    inp.bt_anchor_ro_id = m.bt_anchor_ro_id
+    if m.bt_anchor_ro_id >= 0 {
+        var bni: i64 = 0
+        while bni < m.fn_names.len() {
+            inp.bt_fn_names.push(m.fn_names.get(bni))
+            bni += 1
+        }
+    }
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {

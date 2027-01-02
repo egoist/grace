@@ -172,6 +172,35 @@ grace build main.grace --supercompile -o build/precomputed
 
 When the whole-program analysis accepts a closed program, Grace evaluates it once and can emit a small ELF that writes the captured standard output and returns the captured exit status. Programs that read arguments or depend on external state generally keep the optimized native executable. Grace also keeps that executable if evaluation writes to standard error or returns an unsupported status. You cannot combine this mode with MIR dumps or test runners.
 
+## Trap backtraces and debug information (`backtrace: .OnTrap`)
+
+Trap diagnostics are compile-time opt-in in `package.grace` (see [SECURITY.md](../SECURITY.md)):
+
+```grace
+Package {
+    name: "service"
+    backtrace: .OnTrap
+}
+```
+
+The default `backtrace: .None` links **zero bytes** of backtrace code, strings, anchor, or symbol table; even `GRACE_BACKTRACE=1` cannot emit frames. With `.OnTrap`, standard frame pointers are preserved on x64/arm64 and traps emit a bounded frame chain only when `GRACE_BACKTRACE=1` (exact value `"1"`, gated by `env.allow_keys` / `grace_cap_env_check`). Invalid manifest values fail closed with `error[manifest_parse]`.
+
+**Compact symbol table (implemented):** when `.OnTrap` is active and the dedicated runtime anchor slot (`bt_anchor_ro_id`) is live in the linked module, the ELF x64 (including hot/cold split `.rodata` for `>= 16 KiB` `.rodata`) and Mach-O (macOS/iOS arm64 and x64) linkers append a read-only, sorted `fn_vaddr -> module.fn` entry table (56-byte `GRACEBT1` header carrying `anchor_vaddr` and `text_end_vaddr`, 16 bytes per entry + NUL-terminated names) to `.rodata`, patching only the dedicated anchor slot (never scanning raw `.rodata` bytes, so user literals are never modified). The runtime binary-searches entries for `ret - 1` into a stack-local buffer (thread-safe, zero mutable globals), rejects any address outside `[entries[0].fn_vaddr + slide, text_end_vaddr + slide)` (so static C `.o`/`.a` functions, `.plt`/`__stubs`, `_start`, and libc/dyld frames stay plain hex), and prints `  #N 0x<16-hex> module.fn (+0x<hex>)` for matched Grace frames — no name is ever fabricated. The chain still enforces alignment, strict monotonicity, 32 KiB per-frame step, 64 KiB total span, exact 64 KiB fiber stack bounds and the 32-frame cap. This is a symbol table replacement for the *function-name* part of debug info, **not** DWARF.
+
+**Coverage / not implemented (honest scope):**
+
+| Target | Frame-pointer chain | Function-entry symbolization |
+| --- | --- | --- |
+| Linux x64 ELF (static and dynamic) | yes | yes (`.OnTrap` only) |
+| macOS / iOS arm64 & x64 Mach-O | yes | yes (`.OnTrap` only) |
+| Linux ARM64 ELF, Android ARM64 ELF | yes | no (hex return addresses only) |
+| Windows x64 / ARM64 PE | yes | no (hex return addresses only) |
+| WebAssembly (`wasm32`) | no | no |
+
+- **No DWARF:** no `.debug_line` (source line tables), `.debug_info`/`.debug_abbrev`/`.debug_str`, `.symtab` section, or variable/type inspection. `compiler/elf_linker.grace` skips `.eh_frame`, so unwinding through foreign C frames relies on their frame pointers and stops at the first invalid step.
+- **Mach-O static objects:** `compiler/macho_obj.grace:326` deliberately skips `__DWARF` and all `S_ATTR_DEBUG` sections (as well as `__compact_unwind`/`__eh_frame`) when merging `.o`/`.a` inputs, so linked Mach-O images contain no DWARF from Grace or C archives. Preserving them requires adding a `__DWARF` segment with load commands and rebasing for `__debug_*` sections.
+- **Future DWARF path:** emit `.debug_line`/minimal `.debug_info` + `.symtab` behind an explicit opt-in debug flag and `SHT_PROGBITS` section headers in ELF (currently section headers are emitted only for `ET_DYN` shared libraries), and preserve `__DWARF` in `macho_obj.grace`. Emitting `.eh_frame` (or `PT_GNU_EH_FRAME`) would complement frame pointers for C frames. None of these are enabled by default, preserving Zero Silent Cost.
+
 ## Production hardening (v0.5.5)
 
 Grace v0.5.5 prioritizes raw speed in its defaults; enable the following for services that accept untrusted input. These defaults are intentional and documented in [DESIGN.md](../DESIGN.md) and [GRACE.md](../GRACE.md).
@@ -182,7 +211,7 @@ Grace v0.5.5 prioritizes raw speed in its defaults; enable the following for ser
 4. **Attenuate ambient handlers:** prefer `with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, and `with net.allow_hosts([...])`; nested frames intersect rather than escalate permissions.
 5. **Treat untrusted C libraries as privileged:** `extern (trusted: native)` bypasses Grace's memory safety. Keep them behind `extern (sandbox: wasm)` / `std.wasm_sandbox.WasmSandbox` where possible.
 6. **Keep platform expectations explicit:** direct `.o`/`.obj`/`.a`/`.lib` static linking works across ELF x64/ARM64, Mach-O ARM64/x64, and Windows PE x64/ARM64; `--emit shared` (`.so`) is Linux x86-64 only. Run `sh bootstrap/build.sh --verify` and `sh tools/ci_check.sh` as release gates (set `NO_COLOR=1` in CI pipelines that grep CLI output).
-7. **Opt into certificate revocation explicitly:** `std.tls.TlsConfig.revocation` defaults to `RevocationPolicy.None` (zero revocation work, zero extra I/O). Set `config.with_revocation(RevocationPolicy.OCSPStapling)` to request and verify a server-stapled RFC 6960 OCSP response via TLS 1.3 `status_request`; missing, stale, untrusted or revoked responses fail closed with `ocsp_*` errors and never degrade to an implicit live lookup. Active `.OCSP`/`.CRL` fetches are not implemented; see [SECURITY.md](../SECURITY.md). Verify release artifacts with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "..."` and `bootstrap/SHA256SUMS`.
+7. **Opt into certificate revocation explicitly:** `std.tls.TlsConfig.revocation` defaults to `RevocationPolicy.None` (zero revocation work, zero extra I/O). Declare `revocation: .OCSPStapling` or `revocation: .OCSPStaplingCRL` in `package.grace` (required by `grace audit --strict-prod` whenever the program transitively imports `std.tls` or `std.http`, whether `revocation:` is omitted or explicitly `.None`) and configure `config.with_revocation_skew(policy, skew_secs)` (default `0`, max `86400`), `with_crl_der(...)`, and optional fallback `with_prefetched_ocsp_der(...)` (a server-stapled OCSP response is always verified first and can never be masked by a prefetched response). Missing, stale, untrusted, malformed or revoked responses fail closed with `ocsp_*`/`crl_*` errors and never degrade to an implicit live lookup. Active `.OCSP`/`.CRL` fetches are not implemented; see [SECURITY.md](../SECURITY.md). Verify release artifacts with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "..." --expected-artifacts "..."` and `bootstrap/SHA256SUMS`.
 
 A complete production manifest therefore declares `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every direct dependency:
 
@@ -207,4 +236,70 @@ grace audit src/main.grace --strict-ffi --strict-prod
 grace pkg verify
 sh tools/security_baseline.sh
 ```
+
+## Explicit process resource quotas (`sys.set_resource_limits`)
+
+`std.http.ServerLimits` caps a server's requests; it does not cap the process.
+For an explicit process-level quota, opt in with `std.sys`:
+
+```grace
+use std.sys.{ResourceLimits}
+
+let ok = sys.set_resource_limits(ResourceLimits {
+    max_rss_bytes: 4294967296,   // 4 GiB address-space / data cap; 0 = unset
+    max_cpu_seconds: 3600,       // cumulative CPU seconds; 0 = unset
+    max_open_files: 512,         // open file descriptors; 0 = unset
+})
+```
+
+`ResourceLimits.new()` returns all-zero fields. **Every `0` field leaves that OS
+limit completely untouched** — no syscall, no implicit cost, no behavior change.
+`set_resource_limits` returns `true` only when every requested (non-zero) limit
+was installed; negative values, unsupported platforms and failing syscalls
+return `false` (fail-closed, never a silent downgrade). All-zero limits make no
+OS calls and return `true` on every platform.
+
+On POSIX targets, requested values are pre-checked against the current hard
+limit (`prlimit64` on Linux/Android, `getrlimit` on macOS/iOS), then both the
+soft and hard limits are lowered to the requested value (`prlimit64` on
+Linux/Android, `setrlimit` on macOS/iOS). A lowered hard limit cannot be raised
+again without `CAP_SYS_RESOURCE`, so the call is irreversible for the lifetime
+of the process; requesting a larger value later returns `false`. `RLIMIT_CPU`
+delivers `SIGXCPU` at the soft limit and `SIGKILL` at the hard limit.
+
+| Target | `max_rss_bytes` | `max_cpu_seconds` | `max_open_files` |
+| --- | --- | --- | --- |
+| Linux x64 / arm64 (`linux-*`, `android-arm64`, musl) | `RLIMIT_AS` (virtual address space, not RSS) | `RLIMIT_CPU` | `RLIMIT_NOFILE` |
+| macOS / iOS x64 & arm64 | `RLIMIT_DATA`; modern macOS returns `EINVAL` when lowering from `RLIM_INFINITY`, so this field fails closed | `RLIMIT_CPU` | `RLIMIT_NOFILE` |
+| Windows x64 / arm64 | unsupported (`false`) | unsupported (`false`) | unsupported (`false`) |
+| `wasm32` / `web` | unsupported (`false`) | unsupported (`false`) | unsupported (`false`) |
+
+**Limitations:** there is no cgroup `memory.max` / `cpu.max` integration and no
+Windows Job Object or `SetProcessInformation(ProcessMemoryLimit)` support; the
+API does not raise limits, reserve memory, or isolate individual fibers. On
+Windows and WebAssembly any non-zero quota fails closed with `false`. If an
+unexpected kernel error occurs after earlier limits in the same call were
+already applied, `set_resource_limits` still returns `false` without rolling
+back those already-lowered hard limits. See `tests/sys_limits_tests.grace` for
+the platform-gated behavior matrix.
+
+## Static audit of platform runtimes (`std/rt_*.grace`)
+
+The 43 trusted host-ABI modules under `std/rt_*.grace` declare raw `extern "C"` symbols and a small number of `with` effects. Instead of excluding the whole directory from static checks, `sh tools/ci_check.sh` applies a **layered, explicit baseline**:
+
+- `grace lint` runs on every `compiler/*.grace` and `std/*.grace` file, including all `std/rt_*.grace`; `grace audit --strict-ffi` still runs on every non-`rt_*` file.
+- `python3 tools/rt_ffi_audit.py --check` lexes all 43 files with a character-by-character Grace lexer (handling nested `/* /* */ */` comments, `"..."`, `b"..."`, `c"..."`, `"""..."""`, `r#"..."#`, and `'...'`) and checks them against `tools/rt_ffi_baseline.json` (`grace-rt-ffi-baseline/v2`): per-file `extern` block/item headers (ABI, tier, library, `@link` libraries, kind), every `extern "C"` symbol with its normalized C ABI signature (param types, `...` varargs, return type), every `extern "C" fn` callback definition and signature, every `@export`/`@wasm` exported function and signature, every `@link("...")` library name, every `extern struct`, and every function-signature `with` effect term (`allowed_effect_terms`, excluding scoped handler expressions like `with Arena.new()`). Added, removed, or changed symbols/signatures/libraries/exports, unknown effects, and unbaselined `std/rt_*.grace` files fail closed with `file:line` diagnostics.
+- `python3 tools/rt_ffi_audit.py --selftest` (run in both `tools/ci_check.sh` and `tools/security_baseline.sh`) verifies the gate itself against adversarial parser/lexer bypasses (nested comment quote desync, raw/triple/byte/C string desync, `pub extern "C"`, same-line multi-`fn` extern blocks, `@link`, `@export`, parameter/varargs/return signature mutation, scoped `with` handlers) and tampered baselines.
+
+```sh
+python3 tools/rt_ffi_audit.py --check            # verify current sources against baseline
+python3 tools/rt_ffi_audit.py --selftest         # verify the gate's fail-closed behavior
+python3 tools/rt_ffi_audit.py --update-baseline  # explicit maintainer-only regeneration
+```
+
+**Maintaining the baseline:** when a change intentionally adds, removes, or edits a C symbol or `with` effect in `std/rt_*.grace`, run `update-baseline`, review the JSON diff, and commit the baseline in the same change. CI never regenerates the baseline automatically.
+
+**Host-target exception:** `grace lint` resolves virtual modules for the current host platform. For `std/rt_ui_browser.grace` (the browser implementation of `std.rt_ui_ssr`), a native host therefore produces two known `type_mismatch` diagnostics for `NuiServer` / `NuiFetch`. `ci_check.sh` attests that exact diagnostic output (any change fails the gate) and additionally runs `grace check std/rt_ui_browser.grace --target web`, which checks the file under its real target.
+
+**Limitations:** this baseline is a reproducible regression gate over Grace's own runtime sources, **not** a third-party external audit and **not** a proof of memory safety for `extern "C"` calls. It checks syntactic declarations and effect terms only; it does not sandbox native FFI, verify C libraries, or analyze dynamic symbol resolution. The checks run in CI or on explicit invocation and add zero default build/runtime cost. See [SECURITY.md](../SECURITY.md) for the security policy context.
 

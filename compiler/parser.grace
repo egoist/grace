@@ -53,6 +53,7 @@ struct ParseCtx {
     pending_budget_steps: i64,
     pending_budget_allocs: i64,
     pending_tag_lit: str,
+    dep_bind_stk: Vec[i64],
     become_cnt: i64,
     last_link_lib_sym: i64,
     pending_defer: i64,
@@ -92,6 +93,10 @@ struct ParseCtx {
     drv_syms: Vec[i64],
     drv_st: Vec[i64],
     drv_en: Vec[i64],
+    dep_nid: Vec[i64],
+    dep_reason: StrVec,
+    dep_st: Vec[i64],
+    dep_en: Vec[i64],
     eff_params: Vec[i64],
     origin_params: Vec[i64],
     for_take_nodes: Vec[i64],
@@ -170,6 +175,7 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         pending_budget_steps: 0,
         pending_budget_allocs: 0,
         pending_tag_lit: "",
+        dep_bind_stk: Vec[i64].new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         pending_defer: -1,
@@ -202,6 +208,10 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         drv_syms: Vec[i64].new(),
         drv_st: Vec[i64].new(),
         drv_en: Vec[i64].new(),
+        dep_nid: Vec[i64].new(),
+        dep_reason: StrVec.new(),
+        dep_st: Vec[i64].new(),
+        dep_en: Vec[i64].new(),
         eff_params: Vec[i64].new(),
         origin_params: Vec[i64].new(),
         for_take_nodes: Vec[i64].new(),
@@ -254,6 +264,7 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         pending_budget_steps: 0,
         pending_budget_allocs: 0,
         pending_tag_lit: "",
+        dep_bind_stk: Vec[i64].new(),
         become_cnt: 0,
         last_link_lib_sym: 0,
         pending_defer: -1,
@@ -286,6 +297,10 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         drv_syms: Vec[i64].new(),
         drv_st: Vec[i64].new(),
         drv_en: Vec[i64].new(),
+        dep_nid: Vec[i64].new(),
+        dep_reason: StrVec.new(),
+        dep_st: Vec[i64].new(),
+        dep_en: Vec[i64].new(),
         eff_params: Vec[i64].new(),
         origin_params: Vec[i64].new(),
         for_take_nodes: Vec[i64].new(),
@@ -333,6 +348,7 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.pending_budget_steps = 0
     p.pending_budget_allocs = 0
     p.pending_tag_lit = ""
+    p.dep_bind_stk.clear()
     p.become_cnt = 0
     p.node_base = 0
     p.node_cur = 0
@@ -363,6 +379,11 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.drv_syms.clear()
     p.drv_st.clear()
     p.drv_en.clear()
+    p.dep_nid.clear()
+    p.dep_reason.clear()
+    p.dep_st.clear()
+    p.dep_en.clear()
+    p.dep_bind_stk.clear()
     p.eff_params.clear()
     p.origin_params.clear()
     p.for_take_nodes.clear()
@@ -540,6 +561,42 @@ fn p_attach_derives(mut p: ParseCtx, nid: i64, start_idx: i64, cnt: i64) {
     p.drv_cnt.push(cnt)
 }
 
+fn p_bind_deprecated(mut p: ParseCtx, dep_idx: i64, nid: i64) {
+    if dep_idx > 0 && nid >= 0 { p.dep_nid[dep_idx - 1] = nid }
+}
+
+fn p_bind_deprecated_extern(mut p: ParseCtx, dep_idx: i64, ext_id: i64) {
+    if dep_idx <= 0 || ext_id < 0 { return }
+    let d = dep_idx - 1
+    let reason = p.dep_reason.get(d)
+    let st = p.dep_st[d]
+    let en = p.dep_en[d]
+    let n = ast_clen(ext_id)
+    var i: i64 = 0
+    while i < n {
+        let ch = ast_child(ext_id, i)
+        if g_n_kind[ch] == NK_FN {
+            var has_own = false
+            var j: i64 = d + 1
+            while j < p.dep_nid.len() {
+                if p.dep_nid[j] == ch { has_own = true; break }
+                j += 1
+            }
+            if !has_own {
+                if p.dep_nid[d] < 0 {
+                    p.dep_nid[d] = ch
+                } else {
+                    p.dep_nid.push(ch)
+                    p.dep_reason.push(reason)
+                    p.dep_st.push(st)
+                    p.dep_en.push(en)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 fn p_set_ty_prov(mut p: ParseCtx, ty: i64, prov_sym: i64) {
     if ty < 0 || prov_sym <= 0 { return }
     p.ty_prov_nid.push(ty)
@@ -703,6 +760,16 @@ fn p_merge_ctx_into_globals(p: ParseCtx) {
             ast_attach_derives(p.drv_nid[i], base_drv + p.drv_idx[i], p.drv_cnt[i])
             i += 1
         }
+    }
+
+    // 5b. Merge `@deprecated` annotations
+    let n_dep = p.dep_nid.len()
+    i = 0
+    while i < n_dep {
+        if p.dep_nid[i] >= 0 {
+            ast_mark_deprecated(p.dep_nid[i], p.dep_reason.get(i), p.dep_st[i], p.dep_en[i])
+        }
+        i += 1
     }
 
     if p.extra_blit_nid.len() > 0 {
@@ -2928,6 +2995,17 @@ fn parse_primary(mut p: ParseCtx) -> i64 {
     if k == TK_WITH { return parse_with_expr(mut p) }
     if k == TK_HANDLE { return parse_handle_expr(mut p) }
     if k == TK_AT {
+        // Fail closed on `@deprecated` used outside a declaration position
+        if p_peek_kind(p, 1) == TK_IDENT && p_peek_sym(p, 1) == SYM_DEPRECATED {
+            let a_st = p_start(p)
+            p.pos += 2
+            if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+            p_diag_error(mut p, "deprecated_attr",
+                "`@deprecated` is only supported on `fn`, `struct`, `enum`, `trait`, `const`, and `pub` declarations",
+                a_st, p_prev_end(p),
+                "place `@deprecated` or `@deprecated(\"reason\")` directly before a declaration")
+            return p_new_sym(mut p, NK_LIT_INT, a_st, p_prev_end(p), 0, 0, 0, 0, 0, 0)
+        }
         // Scoped expression attributes: `@overflow(wrap) { ... }` / `@overflow(trap) { ... }`
         if p_peek_kind(p, 1) == TK_IDENT && str.eq(p_sym_str(p, p_peek_sym(p, 1)), "overflow") {
             p.pos += 2
@@ -3316,7 +3394,9 @@ fn parse_handler_body_into(mut p: ParseCtx, owner_sym: i64) {
             let _ = p_eat(mut p, TK_SEMI)
             continue
         }
-        var mflags: i64 = parse_item_attrs(mut p) & 0xFFFF
+        let mattrs = parse_item_attrs(mut p)
+        var mflags: i64 = mattrs & 0xFFFF
+        let mdep: i64 = mattrs >> 32
         if p_eat(mut p, TK_PUB) { mflags = mflags | FN_PUB }
         while p_at_sym(p, SYM_ABORT) || p_at_sym(p, SYM_SYNC) || p_at_sym(p, SYM_CTL) ||
               p_at_sym(p, SYM_ONCE) || p_at_sym(p, SYM_MULTI) || p_at_sym(p, SYM_TAIL)
@@ -3327,6 +3407,7 @@ fn parse_handler_body_into(mut p: ParseCtx, owner_sym: i64) {
         }
         if p_at(p, TK_FN) {
             let _pk = parse_fn_item(mut p, mflags, owner_sym)
+            p_bind_deprecated(mut p, mdep, _pk)
             p.kid_stk.push(_pk)
             let _ = p_eat(mut p, TK_SEMI)
         } else {
@@ -3715,16 +3796,104 @@ fn parse_view_element(mut p: ParseCtx) -> i64 {
 // Packed bitmask returned by `parse_item_attrs()`:
 //   bits 0..9 : FN_* flags (FN_EXPORT, FN_INLINE, FN_NOINLINE, FN_COLD, FN_HOT)
 //   bits 16.. : STRUCT_* flags shifted left by 16 (STRUCT_PACKED, STRUCT_VALUE)
+const DEP_REASON_MAX: i64 = 256
+
+// Fail-closed placement check for `@deprecated`: the attribute must directly
+// precede a supported declaration (after optional visibility/qualifiers).
+fn p_deprecated_target_allowed(p: ParseCtx, idx: i64) -> bool {
+    let n = p.lx.tok_kind.len()
+    var j = idx
+    var steps = 0
+    while steps < 4 {
+        if j >= n { return false }
+        let k = p.lx.tok_kind[j]
+        if k == TK_PUB {
+            j += 1
+            if j < n && p.lx.tok_kind[j] == TK_LPAREN {
+                j += 1
+                while j < n && p.lx.tok_kind[j] != TK_RPAREN && p.lx.tok_kind[j] != TK_EOF { j += 1 }
+                if j < n && p.lx.tok_kind[j] == TK_RPAREN { j += 1 }
+            }
+            steps += 1
+            continue
+        }
+        if k == TK_COMPTIME || k == TK_MUST || k == TK_COPY {
+            j += 1
+            steps += 1
+            continue
+        }
+        break
+    }
+    if j >= n { return false }
+    let k = p.lx.tok_kind[j]
+    k == TK_FN || k == TK_STRUCT || k == TK_ENUM || k == TK_TRAIT || k == TK_CONST || k == TK_EXTERN
+}
+
 fn parse_item_attrs(mut p: ParseCtx) -> i64 {
     var mask: i64 = 0
+    var pending_dep_idx: i64 = 0
     p.last_link_lib_sym = 0
     p.pending_budget_steps = 0
     p.pending_budget_allocs = 0
     p.pending_tag_lit = ""
     while p_at(p, TK_AT) || p_at(p, TK_ATBANG) {
+        let is_inner: bool = p_at(p, TK_ATBANG)
+        let at_st: i64 = p.lx.tok_start[p.pos] + p.span_base
         p.pos += 1
         let asym = p_ident_sym(mut p)
-        if asym == SYM_EXPORT || asym == SYM_WASM {
+        if asym == SYM_DEPRECATED {
+            if is_inner {
+                p_diag_error(mut p, "deprecated_attr", "`@!deprecated` is not an inner attribute", at_st, p_prev_end(p), "use `@deprecated` before a declaration")
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
+            } else if pending_dep_idx != 0 {
+                p_diag_error(mut p, "deprecated_attr", "duplicate `@deprecated` attribute", at_st, p_prev_end(p), "keep a single `@deprecated` attribute per declaration")
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
+            } else {
+                var reason = ""
+                var bad = false
+                if p_at(p, TK_LPAREN) {
+                    p.pos += 1
+                    if p_at(p, TK_STR) {
+                        reason = p_text(p)
+                        if str.len(reason) > DEP_REASON_MAX {
+                            p_diag_error(mut p, "deprecated_attr", "`@deprecated` reason exceeds 256 bytes", at_st, p_prev_end(p), "shorten the reason to at most 256 bytes")
+                            bad = true
+                        }
+                        p.pos += 1
+                        if !p_at(p, TK_RPAREN) {
+                            p_diag_error(mut p, "deprecated_attr", "`@deprecated` takes at most one string literal reason", at_st, p_prev_end(p), "use `@deprecated(\"reason\")`")
+                            bad = true
+                        }
+                    } else {
+                        p_diag_error(mut p, "deprecated_attr", "`@deprecated` reason must be a plain string literal", at_st, p_prev_end(p), "use `@deprecated(\"reason\")`")
+                        bad = true
+                    }
+                    if !p_eat(mut p, TK_RPAREN) {
+                        if !bad {
+                            p_diag_error(mut p, "deprecated_attr", "`@deprecated` expects a closing `)`", at_st, p_prev_end(p), "use `@deprecated` or `@deprecated(\"reason\")`")
+                            bad = true
+                        }
+                        while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }
+                        let _ = p_eat(mut p, TK_RPAREN)
+                    }
+                }
+                if p_at(p, TK_LBRACKET) {
+                    p_diag_error(mut p, "deprecated_attr", "`@deprecated` does not take bracket arguments", at_st, p_prev_end(p), "use `@deprecated` or `@deprecated(\"reason\")`")
+                    p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET)
+                    bad = true
+                }
+                if !bad {
+                    p.dep_nid.push(-1)
+                    p.dep_reason.push(reason)
+                    p.dep_st.push(at_st)
+                    p.dep_en.push(p_prev_end(p))
+                    pending_dep_idx = p.dep_nid.len()
+                }
+            }
+            continue
+        } else if asym == SYM_EXPORT || asym == SYM_WASM {
             mask = mask | FN_EXPORT
         } else if asym == SYM_INLINE {
             if p_at(p, TK_LPAREN) {
@@ -3835,7 +4004,15 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
         if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
         if p_at(p, TK_LBRACKET) { p_skip_balanced(mut p, TK_LBRACKET, TK_RBRACKET) }
     }
-    mask
+    if pending_dep_idx != 0 && !p_deprecated_target_allowed(p, p.pos) {
+        let d = pending_dep_idx - 1
+        p_diag_error(mut p, "deprecated_attr",
+            "`@deprecated` is only supported on `fn`, `struct`, `enum`, `trait`, `const`, and `pub` declarations",
+            p.dep_st[d], p.dep_en[d],
+            "place `@deprecated` or `@deprecated(\"reason\")` directly before a declaration")
+        pending_dep_idx = 0
+    }
+    mask | (pending_dep_idx << 32)
 }
 
 fn parse_import_paths(mut p: ParseCtx, prefix: str) {
@@ -4113,6 +4290,9 @@ fn parse_enum_item(mut p: ParseCtx, is_pub: i64) -> i64 {
     let mark = p.kid_stk.len()
     if p_eat(mut p, TK_LBRACE) {
         while !p_at(p, TK_RBRACE) && !p_eof(p) {
+            let loop_pos = p.pos
+            let _ = parse_item_attrs(mut p)
+            if p_at(p, TK_RBRACE) || p_eof(p) { break }
             let vst = p_start(p)
             let vsym = p_ident_sym(mut p)
             let fmark = p.kid_stk.len()
@@ -4145,6 +4325,7 @@ fn parse_enum_item(mut p: ParseCtx, is_pub: i64) -> i64 {
             p_commit_kids(mut p, vid, fmark)
             p.kid_stk.push(vid)
             let _ = p_eat(mut p, TK_COMMA)
+            if p.pos == loop_pos { p_bump(mut p) }
         }
         p_expect(mut p, TK_RBRACE, "`}`")
     }
@@ -4155,9 +4336,25 @@ fn parse_enum_item(mut p: ParseCtx, is_pub: i64) -> i64 {
 }
 
 fn parse_item(mut p: ParseCtx) -> i64 {
+    let dep_mark = p.dep_bind_stk.len()
+    let id = parse_item_inner(mut p)
+    if p.dep_bind_stk.len() > dep_mark {
+        let dep_idx = p.dep_bind_stk.pop()
+        if id >= 0 && g_n_kind[id] == NK_EXTERN {
+            p_bind_deprecated_extern(mut p, dep_idx, id)
+        } else {
+            p_bind_deprecated(mut p, dep_idx, id)
+        }
+    }
+    id
+}
+
+fn parse_item_inner(mut p: ParseCtx) -> i64 {
     let st = p_start(p)
     let drv_st_idx = p.drv_syms.len()
     let amask = parse_item_attrs(mut p)
+    let dep_idx = amask >> 32
+    if dep_idx > 0 { p.dep_bind_stk.push(dep_idx) }
     let drv_cnt = p.drv_syms.len() - drv_st_idx
     var flags: i64 = amask & 0xFFFF
     var sflags: i64 = (amask >> 16) & 0xFFFF
@@ -4336,7 +4533,9 @@ fn parse_item(mut p: ParseCtx) -> i64 {
         if p_eat(mut p, TK_LBRACE) {
             while !p_at(p, TK_RBRACE) && !p_eof(p) {
                 let loop_pos = p.pos
-                var mf: i64 = parse_item_attrs(mut p) & 0xFFFF
+                let mattrs = parse_item_attrs(mut p)
+                var mf: i64 = mattrs & 0xFFFF
+                let mdep: i64 = mattrs >> 32
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
                 if p_at(p, TK_TYPE) {
@@ -4366,7 +4565,11 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                         dst, p_prev_end(p),
                         "use a module-level `const` or a trait method returning the constant")
                 }
-                else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, nsym); p.kid_stk.push(_pk) }
+                else if p_at(p, TK_FN) {
+                    let _pk = parse_fn_item(mut p, mf, nsym)
+                    p_bind_deprecated(mut p, mdep, _pk)
+                    p.kid_stk.push(_pk)
+                }
                 else { p_bump(mut p) }
                 if p.pos == loop_pos { p_bump(mut p) }
             }
@@ -4400,7 +4603,9 @@ fn parse_item(mut p: ParseCtx) -> i64 {
         if p_eat(mut p, TK_LBRACE) {
             while !p_at(p, TK_RBRACE) && !p_eof(p) {
                 let loop_pos = p.pos
-                var mf: i64 = parse_item_attrs(mut p) & 0xFFFF
+                let mattrs = parse_item_attrs(mut p)
+                var mf: i64 = mattrs & 0xFFFF
+                let mdep: i64 = mattrs >> 32
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
                 if p_at(p, TK_TYPE) {
@@ -4426,7 +4631,11 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                         dst, p_prev_end(p),
                         "use a module-level `const` or an impl method returning the constant")
                 }
-                else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, target_sym); p.kid_stk.push(_pk) }
+                else if p_at(p, TK_FN) {
+                    let _pk = parse_fn_item(mut p, mf, target_sym)
+                    p_bind_deprecated(mut p, mdep, _pk)
+                    p.kid_stk.push(_pk)
+                }
                 else { p_bump(mut p) }
                 if p.pos == loop_pos { p_bump(mut p) }
             }
@@ -4487,8 +4696,15 @@ fn parse_item(mut p: ParseCtx) -> i64 {
         if p_eat(mut p, TK_LBRACE) {
             while !p_at(p, TK_RBRACE) && !p_eof(p) {
                 let loop_pos = p.pos
+                let mattrs = parse_item_attrs(mut p)
+                let mdep: i64 = mattrs >> 32
+                let mf: i64 = mattrs & 0xFFFF
                 let mpub: i64 = if p_eat(mut p, TK_PUB) { FN_PUB } else { is_pub }
-                if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, FN_EXTERN | mpub, 0); p.kid_stk.push(_pk) }
+                if p_at(p, TK_FN) {
+                    let _pk = parse_fn_item(mut p, FN_EXTERN | mpub | mf, 0)
+                    p_bind_deprecated(mut p, mdep, _pk)
+                    p.kid_stk.push(_pk)
+                }
                 else { p_bump(mut p) }
                 if p.pos == loop_pos { p_bump(mut p) }
             }

@@ -710,6 +710,7 @@ pub struct MirMod {
     pub ro_lens: Vec[i64],
     pub ro_str_map: StrMap,
     pub ro_cold_split: i64,
+    pub bt_anchor_ro_id: i64,
 
     // Globals
     pub glob_names: StrVec,
@@ -841,6 +842,7 @@ pub fn mir_new() -> MirMod {
         ro_lens: Vec[i64].with_capacity(64),
         ro_str_map: StrMap.with_capacity(64),
         ro_cold_split: -1,
+        bt_anchor_ro_id: -1,
 
         glob_names: StrVec.with_capacity(32),
         glob_name_map: StrMap.with_capacity(32),
@@ -906,6 +908,7 @@ pub fn mir_empty_stub() -> MirMod {
         ro_lens: Vec[i64].new(),
         ro_str_map: StrMap.new(),
         ro_cold_split: -1,
+        bt_anchor_ro_id: -1,
 
         glob_names: StrVec.new(),
         glob_name_map: StrMap.new(),
@@ -938,6 +941,19 @@ pub fn mir_intern_str(mut m: MirMod, s: str) -> i64 {
     m.ro_offs.push(off)
     m.ro_lens.push(slen)
     m.ro_str_map.insert(s, ro_id)
+    ro_id
+}
+
+/// Appends a dedicated NUL-terminated UTF-8 string into `m.rodata` without
+/// inserting it into `m.ro_str_map`, so user literals can never alias it.
+pub fn mir_intern_str_unique(mut m: MirMod, s: str) -> i64 {
+    let ro_id = m.ro_offs.len()
+    let off = m.rodata.len()
+    let slen = str.len(s)
+    m.rodata.push_str(s)
+    m.rodata.push(0)
+    m.ro_offs.push(off)
+    m.ro_lens.push(slen)
     ro_id
 }
 
@@ -980,6 +996,10 @@ pub fn mir_intern_ro_slice_fast(
         var i: i64 = 0
         let n = ro_hashes.len()
         while i < n {
+            if i == m.bt_anchor_ro_id {
+                i += 1
+                continue
+            }
             var ns = ro_hashes[i] & new_mask
             while nht[ns] != 0 { ns = (ns + 1) & new_mask }
             nht[ns] = i + 1
@@ -6917,6 +6937,7 @@ pub fn mir_shard_new(
         ro_lens: Vec[i64].new(),
         ro_str_map: StrMap.new(),
         ro_cold_split: -1,
+        bt_anchor_ro_id: -1,
 
         glob_names: StrVec.new(),
         glob_name_map: StrMap.new(),

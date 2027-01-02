@@ -85,6 +85,8 @@ pub struct ElfLinkInput {
     pub static_data: Bytes,
     pub static_offs: Vec[i64],
     pub static_lens: Vec[i64],
+    pub bt_anchor_ro_id: i64,
+    pub bt_fn_names: StrVec,
 }
 
 fn elf_take_asm(take a: X64Asm) -> X64Asm { a }
@@ -106,6 +108,7 @@ impl ElfLinkInput {
         let _st_data = elf_take_bytes(take self.static_data)
         let _st_offs = x64_take_vec(take self.static_offs)
         let _st_lens = x64_take_vec(take self.static_lens)
+        let _bt_fn_names = elf_take_strings(take self.bt_fn_names)
     }
 }
 
@@ -134,6 +137,8 @@ pub fn elf_input_new(entry_fn: i64, init_fn: i64) -> ElfLinkInput {
         static_data: Bytes.new(),
         static_offs: Vec.new(),
         static_lens: Vec.new(),
+        bt_anchor_ro_id: -1,
+        bt_fn_names: StrVec.new(),
     }
 }
 
@@ -681,6 +686,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     let num_globs = inp.glob_sizes.len()
     var glob_live = Vec[i64].zeroed(num_globs)
     var ro_used = is_dyn
+    var bt_anchor_live = false
     if is_dyn || st.num_objs > 0 {
         var gi0: i64 = 0
         while gi0 < num_globs { glob_live[gi0] = 1; gi0 += 1 }
@@ -693,6 +699,9 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
             glob_live[rs] = 1
         } else if rk == REL_PC32_RO || rk == REL_ABS64_RO {
             ro_used = true
+            if inp.bt_anchor_ro_id >= 0 && rs == inp.bt_anchor_ro_id {
+                bt_anchor_live = true
+            }
         }
         rl += 1
     }
@@ -723,7 +732,12 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
 
         var ro_id: i64 = -1
         if gid < inp.glob_ro_id.len() { ro_id = inp.glob_ro_id[gid] }
-        if ro_id >= 0 { ro_used = true }
+        if ro_id >= 0 {
+            ro_used = true
+            if inp.bt_anchor_ro_id >= 0 && ro_id == inp.bt_anchor_ro_id {
+                bt_anchor_live = true
+            }
+        }
         var ival: i64 = 0
         if gid < inp.glob_init_i64.len() { ival = inp.glob_init_i64[gid] }
 
@@ -845,9 +859,30 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         }
     }
 
+    // Compact read-only trap symbol table: only emitted when `backtrace: .OnTrap`
+    // produced the dedicated `bt_anchor_ro_id` slot and it is live in this image.
+    let orig_ro_len = inp.rodata.len()
+    var bt_anchor_off: i64 = -1
+    var bt_sym_off: i64 = -1
+    var rodata = inp.rodata
+    if !inp.shared && bt_anchor_live &&
+       inp.bt_anchor_ro_id >= 0 && inp.bt_anchor_ro_id < inp.ro_offs.len()
+    {
+        let cand_off = inp.ro_offs[inp.bt_anchor_ro_id]
+        if cand_off >= 0 && cand_off < orig_ro_len {
+            rodata = bt_build_rodata(
+                inp.rodata, cand_off, inp.asm.fn_offs, inp.bt_fn_names, 0, 0, 0,
+            )
+            if rodata.len() > orig_ro_len {
+                bt_anchor_off = cand_off
+                bt_sym_off = bt_align8(orig_ro_len)
+            }
+        }
+    }
+
     // 7. Determine active segments and program header count
     let base_vaddr = if inp.shared { 0 } else { ELF_BASE_VADDR }
-    let pack_ro_in_rx = !is_dyn && ro_used && (inp.rodata.len() > 0 || obj_has_ro)
+    let pack_ro_in_rx = !is_dyn && ro_used && (rodata.len() > 0 || obj_has_ro)
     let has_ro = is_dyn
     let has_rw = is_dyn || total_got > 0 || data_sz > 0 || bss_sz > 0 || obj_has_rw || has_so_init
     var phnum: i64 = 2 // PT_LOAD(RX) + PT_GNU_STACK
@@ -876,7 +911,9 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     // immediately before `.text` (same startup folio as `_start` + `main`) and cold
     // `.rodata` (trap strings + large embedded blobs) immediately after `.text`,
     // followed by static `.o` RX/RO (e.g. cold C archives like libquickjs.a).
-    let split_ro = pack_ro_in_rx && inp.ro_cold_split > 0 && inp.ro_cold_split < inp.rodata.len()
+    // Compute `split_ro` from the original `rodata` length so appending the
+    // optional `.OnTrap` symbol table never flips the split decision.
+    let split_ro = pack_ro_in_rx && inp.ro_cold_split > 0 && inp.ro_cold_split < orig_ro_len
     var rodata_off: i64 = 0
     var rodata_vaddr: i64 = 0
     var rodata_cold_off: i64 = 0
@@ -895,11 +932,11 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     if split_ro {
         rodata_cold_off = align_up(rx_cur, 32)
         rodata_cold_vaddr = base_vaddr + rodata_cold_off
-        rx_cur = rodata_cold_off + (inp.rodata.len() - inp.ro_cold_split)
+        rx_cur = rodata_cold_off + (rodata.len() - inp.ro_cold_split)
     } else if pack_ro_in_rx {
         rodata_off = align_up(rx_cur, 32)
         rodata_vaddr = base_vaddr + rodata_off
-        rx_cur = rodata_off + inp.rodata.len()
+        rx_cur = rodata_off + rodata.len()
     }
 
     // Assign static `.o` RX section offsets & vaddrs
@@ -1011,13 +1048,13 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
                 cur += rela_plt_sz
             }
         }
-        if inp.rodata.len() > 0 || obj_has_ro {
+        if rodata.len() > 0 || obj_has_ro {
             // 32-byte alignment guarantees AVX2 aligned loads from `.rodata`
             cur = align_up(cur, 32)
         }
         rodata_off = cur
         rodata_vaddr = base_vaddr + rodata_off + seg2_vdelta
-        cur += inp.rodata.len()
+        cur += rodata.len()
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1030,6 +1067,24 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         }
         rodata_end = cur
         seg2_sz = cur - seg2_off
+    }
+
+    if bt_anchor_off >= 0 && bt_sym_off > 0 && !inp.shared {
+        let anchor_vaddr = if split_ro && bt_anchor_off >= inp.ro_cold_split {
+            rodata_cold_vaddr + (bt_anchor_off - inp.ro_cold_split)
+        } else {
+            rodata_vaddr + bt_anchor_off
+        }
+        let symtab_vaddr = if split_ro {
+            rodata_cold_vaddr + (bt_sym_off - inp.ro_cold_split)
+        } else {
+            rodata_vaddr + bt_sym_off
+        }
+        let text_end_vaddr = text_vaddr + inp.asm.code.len()
+        bt_patch_symtab(
+            mut rodata, bt_anchor_off, bt_sym_off,
+            text_vaddr, text_end_vaddr, anchor_vaddr, symtab_vaddr,
+        )
     }
 
     // Count exact `.dynamic` tag count
@@ -1272,17 +1327,17 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     // 14. Emit [hot Grace `.rodata`], Grace `.text`, [cold Grace `.rodata`], static `.o` RX, `.plt`, and packed `.o` RO
     if split_ro {
         pad_to(mut elf, rodata_off)
-        elf.push_bytes_slice(inp.rodata, 0, inp.ro_cold_split)
+        elf.push_bytes_slice(rodata, 0, inp.ro_cold_split)
         pad_to(mut elf, text_off)
         elf.push_bytes(inp.asm.code)
         pad_to(mut elf, rodata_cold_off)
-        elf.push_bytes_slice(inp.rodata, inp.ro_cold_split, inp.rodata.len() - inp.ro_cold_split)
+        elf.push_bytes_slice(rodata, inp.ro_cold_split, rodata.len() - inp.ro_cold_split)
     } else {
         pad_to(mut elf, text_off)
         elf.push_bytes(inp.asm.code)
         if pack_ro_in_rx {
             pad_to(mut elf, rodata_off)
-            elf.push_bytes(inp.rodata)
+            elf.push_bytes(rodata)
         }
     }
     ssi = 0
@@ -1413,7 +1468,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
 
         // Grace `.rodata` + static `.o` RO sections
         pad_to(mut elf, rodata_off)
-        elf.push_bytes(inp.rodata)
+        elf.push_bytes(rodata)
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1570,7 +1625,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
             base = text_vaddr + inp.asm.fn_offs[sym]
         } else if kind == REL_PC32_RO || kind == REL_ABS64_RO {
             if sym < 0 || sym >= inp.ro_offs.len() || inp.ro_offs[sym] < 0 ||
-               inp.ro_offs[sym] >= inp.rodata.len()
+               inp.ro_offs[sym] >= rodata.len()
             {
                 return Bytes.new()
             }

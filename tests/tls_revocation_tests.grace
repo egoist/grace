@@ -1,15 +1,18 @@
-// tests/tls_revocation_tests.grace — Explicit zero-default-cost TLS certificate revocation policy
-// and RFC 6960 OCSP response verification / TLS 1.3 status_request stapling.
+// tests/tls_revocation_tests.grace — Explicit zero-default-cost TLS certificate revocation policy,
+// RFC 6960 OCSP response verification / TLS 1.3 status_request stapling, RFC 5280 CRL verification,
+// and explicit clock-skew tolerance.
 //
 // OCSP DER vectors below were generated with OpenSSL 4.1.1 `openssl ocsp -ndays 25000` against a
 // local RFC 6960 index (ECDSA P-256 CA + delegated responder with id-kp-OCSPSigning EKU),
 // valid from 2027-01-01 through 2095-06-13 (certs valid through 2098) so CI stays portable
 // across Linux/macOS/Windows without requiring `openssl` at test runtime.
+// CRL DER vectors were generated with OpenSSL 4.1.1 (ECDSA P-256 CA + serial-1001 leaf,
+// AKI/SKI + CRLNumber + AIA extensions, same 2027..2095 window) so no `openssl` is needed at runtime.
 
 use std.enc
 use std.crypto
 use std.tls
-use std.tls.{TlsConfig, TlsServerConfig, TlsStream, RevocationPolicy, OcspResult}
+use std.tls.{TlsConfig, TlsServerConfig, TlsStream, RevocationPolicy, OcspResult, CrlResult}
 use std.net.{TcpListener}
 use std.sync.{AtomicI64}
 use std.thread
@@ -411,6 +414,148 @@ const CERT_BAD_HOUR_B64 = "MIIBhzCCASygAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEA
     "0VNc4xPkup7hGIrDCkHl4Ny08qISSwZGAiEAkqWLE/m7Tr3rtwHxsijNEWCqHIbS" +
     "8fQ6pMZMoKIAIQY="
 
+// --- RFC 5280 CRL + matched RFC 6960 OCSP vectors (ECDSA P-256 CA; leaf serial 1001) ---
+// CRL_GOOD_B64 (270 bytes DER): 270 bytes DER
+const CRL_GOOD_B64 = "MIIBCjCBsQIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBDUkwgVGVz" +
+    "dCBDQRcNMjcwMTAxMTYxNTI1WhgPMjA5NTA2MTMxNjE1MjVaMBUwEwICJw8XDTI3" +
+    "MDEwMTA4MDAwMFqgSzBJMB8GA1UdIwQYMBaAFEgo9j8vDDP+r3rG66XhpnVGxVcU" +
+    "MAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEBBA4wDDAKBggrBgEFBQcwATAKBggqhkjO" +
+    "PQQDAgNIADBFAiA5CEYbBJOH5/pOHhEhTrmTc9CANdZbiBurB8B1L4jKvAIhAJzz" +
+    "uALrQnjW8+/9yVCIOJ7ewqGWcyydAM1u0kx5sc9b"
+// CRL_EMPTY_B64 (245 bytes DER): 245 bytes DER
+const CRL_EMPTY_B64 = "MIHyMIGaAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaGA8yMDk1MDYxMzE2MTUyNVqgSzBJMB8GA1UdIwQY" +
+    "MBaAFEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEB" +
+    "BA4wDDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNHADBEAiBwutKmcm6/ielPz/aC" +
+    "s1wR0sJrycyMUT2Gfn9r2eZbsQIgT3THXDmKLkf0HCm0x4BdO8826BfebnRhydtK" +
+    "3LcOi1I="
+// CRL_REVOKED_B64 (291 bytes DER): 291 bytes DER
+const CRL_REVOKED_B64 = "MIIBHzCBxgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBDUkwgVGVz" +
+    "dCBDQRcNMjcwMTAxMTYxNTI1WhgPMjA5NTA2MTMxNjE1MjVaMCowEwICA+kXDTI3" +
+    "MDEwMTA4MDAwMFowEwICJw8XDTI3MDEwMTA4MDAwMFqgSzBJMB8GA1UdIwQYMBaA" +
+    "FEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEBBA4w" +
+    "DDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNIADBFAiAA1eIfCCUmePkztPOEbXoY" +
+    "PcVRACS5mNbw4XiGelBA6gIhAPE/o8nOUXfIQnQpqH2duMmmipwBYt1y3A+iU5Us" +
+    "z89N"
+// CRL_EXPIRED_B64 (244 bytes DER): nextUpdate = NOW - 10s
+const CRL_EXPIRED_B64 = "MIHxMIGYAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaFw0yNzAxMDExNjE2MTVaoEswSTAfBgNVHSMEGDAW" +
+    "gBRIKPY/Lwwz/q96xuul4aZ1RsVXFDAKBgNVHRQEAwIBBzAaBggrBgEFBQcBAQQO" +
+    "MAwwCgYIKwYBBQUHMAEwCgYIKoZIzj0EAwIDSAAwRQIhANBjAY7o6lOnFQyotCSX" +
+    "GhJdBxqMBkzBFgxCA+A1ggxFAiA7758Bc+ilyNhG9Uy2nCZg4+3mEydtqpSHgshw" +
+    "7Hwxaw=="
+// CRL_NOT_YET_VALID_B64 (245 bytes DER): thisUpdate = NOW + 12240s
+const CRL_NOT_YET_VALID_B64 = "MIHyMIGaAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExOTQwMjVaGA8yMDk1MDYxMzE2MTUyNVqgSzBJMB8GA1UdIwQY" +
+    "MBaAFEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEB" +
+    "BA4wDDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNHADBEAiAnctra1hZ3TuQRGK7T" +
+    "c0vCGBBNdLz/hc5WmhyMS5aVHQIgU50RXWXX4wieEYBDW0s72iHW/IAmDAiCm1nT" +
+    "26rk29Y="
+// CRL_BADSIG_B64 (246 bytes DER): 246 bytes DER
+const CRL_BADSIG_B64 = "MIHzMIGaAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaGA8yMDk1MDYxMzE2MTUyNVqgSzBJMB8GA1UdIwQY" +
+    "MBaAFEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEB" +
+    "BA4wDDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNIADBFAiEAvwllDSoJUqtQ1Gnu" +
+    "R8WPL+nlN6Mv1b7lMqbxmxZjW/kCIDBdSRz4Fxu2xWvCthkh8WIclhQQTIukkNAt" +
+    "DEEmyNlt"
+// CRL_WRONG_ISSUER_B64 (166 bytes DER): issuer DN = Grace Other CA
+const CRL_WRONG_ISSUER_B64 = "MIGjMEoCAQEwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOR3JhY2UgT3RoZXIgQ0EX" +
+    "DTI3MDEwMTE2MTUyNVoYDzIwOTUwNjEzMTYxNTI1WjAKBggqhkjOPQQDAgNJADBG" +
+    "AiEA7c57lCpCBu91TW+B2bPKtaUMHKLgXu4S45R6av50zngCIQCY54ghMrS1FbqE" +
+    "ocOH1ciMC1k4Rpd8bSAG5brlble4DQ=="
+// CRL_OTHER_SIGNER_B64 (245 bytes DER): issuer DN matches CA but signed by Other CA key
+const CRL_OTHER_SIGNER_B64 = "MIHyMIGaAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaGA8yMDk1MDYxMzE2MTUyNVqgSzBJMB8GA1UdIwQY" +
+    "MBaAFEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEB" +
+    "BA4wDDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNHADBEAiAGl/jsLUPB5Or+kg3h" +
+    "vHk9wveWjuSTK8A7LQ/CZ60CtgIgQw81ImLsu0yBab3jjsPYtAbWQB5NZrBm5Z67" +
+    "iVkriYY="
+// CRL_AKI_MISMATCH_B64 (217 bytes DER): AKI keyIdentifier mismatch
+const CRL_AKI_MISMATCH_B64 = "MIHWMH4CAQEwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRR3JhY2UgQ1JMIFRlc3Qg" +
+    "Q0EXDTI3MDEwMTE2MTUyNVoYDzIwOTUwNjEzMTYxNTI1WqAvMC0wHwYDVR0jBBgw" +
+    "FoAUAAECAwQFBgcICQoLDA0ODxAREhMwCgYDVR0UBAMCAQcwCgYIKoZIzj0EAwID" +
+    "SAAwRQIhAKrUXQOMZqkDUHtP1F1qQrg1bLhKWxYcuRKrQEj7QC50AiAOuaDDF9Jr" +
+    "VqL+QuoKp7EifLU70VcXU660IHLMfoGXwg=="
+// CRL_CRIT_EXT_B64 (272 bytes DER): unknown critical CRL extension
+const CRL_CRIT_EXT_B64 = "MIIBDDCBtAIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBDUkwgVGVz" +
+    "dCBDQRcNMjcwMTAxMTYxNTI1WhgPMjA5NTA2MTMxNjE1MjVaoGUwYzAfBgNVHSME" +
+    "GDAWgBRIKPY/Lwwz/q96xuul4aZ1RsVXFDAKBgNVHRQEAwIBBzAaBggrBgEFBQcB" +
+    "AQQOMAwwCgYIKwYBBQUHMAEwGAYIKgMEBQYHCAkBAf8ECQQHdW5rbm93bjAKBggq" +
+    "hkjOPQQDAgNHADBEAiBUshGALNZZSbvVTtYT8FrZJGDeGJcUSpaI1uIuwPMEmAIg" +
+    "H7XzK/j1R5v30Txp3gFmiFWQxadO7eG3BVbD4u8a6gk="
+// CRL_ENTRY_CRIT_EXT_B64 (298 bytes DER): unknown critical crlEntryExtensions
+const CRL_ENTRY_CRIT_EXT_B64 = "MIIBJjCBzQIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBDUkwgVGVz" +
+    "dCBDQRcNMjcwMTAxMTYxNTI1WhgPMjA5NTA2MTMxNjE1MjVaMDEwLwICJw8XDTI3" +
+    "MDEwMTA4MDAwMFowGjAYBggqAwQFBgcICQEB/wQJBAd1bmtub3duoEswSTAfBgNV" +
+    "HSMEGDAWgBRIKPY/Lwwz/q96xuul4aZ1RsVXFDAKBgNVHRQEAwIBBzAaBggrBgEF" +
+    "BQcBAQQOMAwwCgYIKwYBBQUHMAEwCgYIKoZIzj0EAwIDSAAwRQIhAO/sIy4qc3UG" +
+    "6Uz+boCfVX+qUHlXdCyNKoUhRzStEWcyAiBUhD16oRdyvhWKTt0G/r3Tt6GMdGbJ" +
+    "1Z3i3o5PTw8woA=="
+// CRL_NO_NEXT_UPDATE_B64 (229 bytes DER): 229 bytes DER
+const CRL_NO_NEXT_UPDATE_B64 = "MIHiMIGJAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaoEswSTAfBgNVHSMEGDAWgBRIKPY/Lwwz/q96xuul" +
+    "4aZ1RsVXFDAKBgNVHRQEAwIBBzAaBggrBgEFBQcBAQQOMAwwCgYIKwYBBQUHMAEw" +
+    "CgYIKoZIzj0EAwIDSAAwRQIhANQj8Kj73vATRLxmthN9tmejMZfq1FvxnbqOLySJ" +
+    "5DULAiA/OdtAi7o/R3HGYfH6+tBBVlOyeg0rzrHSK/BU+5NhMQ=="
+// CRL_BAD_VERSION_B64 (247 bytes DER): version = 2 (unsupported)
+const CRL_BAD_VERSION_B64 = "MIH0MIGaAgECMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEUdyYWNlIENSTCBUZXN0" +
+    "IENBFw0yNzAxMDExNjE1MjVaGA8yMDk1MDYxMzE2MTUyNVqgSzBJMB8GA1UdIwQY" +
+    "MBaAFEgo9j8vDDP+r3rG66XhpnVGxVcUMAoGA1UdFAQDAgEHMBoGCCsGAQUFBwEB" +
+    "BA4wDDAKBggrBgEFBQcwATAKBggqhkjOPQQDAgNJADBGAiEAuW6mg7GhynxRccRR" +
+    "Cvxtsv3Z1+INC4LFtD3vgicnjY4CIQCrOCHPd3d6iMpWKn7qOR6f4niiJGo7Uqrd" +
+    "aGZM3n5fYA=="
+// CRL_SIGALG_MISMATCH_B64 (245 bytes DER): tbs/outer sigAlg mismatch
+const CRL_SIGALG_MISMATCH_B64 = "MIHyMIGZAgEBMAkGBSsOAwIaBQAwHDEaMBgGA1UEAwwRR3JhY2UgQ1JMIFRlc3Qg" +
+    "Q0EXDTI3MDEwMTE2MTUyNVoYDzIwOTUwNjEzMTYxNTI1WqBLMEkwHwYDVR0jBBgw" +
+    "FoAUSCj2Py8MM/6vesbrpeGmdUbFVxQwCgYDVR0UBAMCAQcwGgYIKwYBBQUHAQEE" +
+    "DjAMMAoGCCsGAQUFBzABMAoGCCqGSM49BAMCA0gAMEUCICCqfk9flEvnUJWHvCUA" +
+    "xUiF4br9qrskb5NP6qCdB2XoAiEA4Pnt25tey6Ok2CfQpewGcUPxkdAGLcGngGXJ" +
+    "sEo9wmg="
+// CRL_SHA1SIG_B64 (245 bytes DER): SHA-1 CRL signature
+const CRL_SHA1SIG_B64 = "MIHyMIGZAgEBMAkGBSsOAwIaBQAwHDEaMBgGA1UEAwwRR3JhY2UgQ1JMIFRlc3Qg" +
+    "Q0EXDTI3MDEwMTE2MTUyNVoYDzIwOTUwNjEzMTYxNTI1WqBLMEkwHwYDVR0jBBgw" +
+    "FoAUSCj2Py8MM/6vesbrpeGmdUbFVxQwCgYDVR0UBAMCAQcwGgYIKwYBBQUHAQEE" +
+    "DjAMMAoGCCsGAQUFBzABMAkGBSsOAwIaBQADSQAwRgIhAPrDFXEVu7KUrc7502MK" +
+    "bojZaI60GRghWq18uMDH9YjNAiEAkMUevYkVHpXtZbRaGqBlyzEMO3D2mDDmelZe" +
+    "ug9vyPc="
+// CRL_CA_B64 (366 bytes DER): 366 bytes DER
+const CRL_CA_B64 = "MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBD" +
+    "UkwgVGVzdCBDQTAgFw0yNzAxMDEwMDAwMDBaGA8yMDk1MDYxNDAwMDAwMFowHDEa" +
+    "MBgGA1UEAwwRR3JhY2UgQ1JMIFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMB" +
+    "BwNCAAQBm4h/qoO6o/vp+6NIXiHLVxNkX5NN8DRna9oBMbXIL0Kwvj3RqOUjGjyd" +
+    "oUOiEG3EAer6u7JhUO30gFu1yAv8o0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud" +
+    "DwEB/wQEAwIBBjAdBgNVHQ4EFgQUSCj2Py8MM/6vesbrpeGmdUbFVxQwCgYIKoZI" +
+    "zj0EAwIDRwAwRAIgIjCpLd8I7lsMI0ZseF+idUPcV4/rAYTAODNVJwYwYOICIEFB" +
+    "3gAg8K/2xfa1C3VSYm4wAJK7I7KHxhYlwpICLPWN"
+// CRL_LEAF_B64 (329 bytes DER): 329 bytes DER
+const CRL_LEAF_B64 = "MIIBRTCB66ADAgECAgID6TAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFHcmFjZSBD" +
+    "UkwgVGVzdCBDQTAgFw0yNzAxMDEwMDAwMDBaGA8yMDk1MDYxNDAwMDAwMFowFDES" +
+    "MBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExyMf" +
+    "qItDnR5VxMU+5QFSGWrY7of6/KkBKjgQBsS5UqSrHjPjudfQVWTqicbkwiv05Blm" +
+    "LSw8wfkKXHInuaJ8d6MjMCEwCQYDVR0TBAIwADAUBgNVHREEDTALgglsb2NhbGhv" +
+    "c3QwCgYIKoZIzj0EAwIDSQAwRgIhAMuZIL/qhu1z+DYZ0ewwGB3eUXue045PI3s1" +
+    "t4BFG1fiAiEA7KHCQTbxtdp/uOiEP/AdjnBf2ez+MXQsOpU9YgcPYME="
+// CRL_LEAF_KEY_B64 (121 bytes DER): 121 bytes DER
+const CRL_LEAF_KEY_B64 = "MHcCAQEEIGeOztd1F3bVp9wOBi2kdr/GTrSgekGVLwn9y94vy5PloAoGCCqGSM49" +
+    "AwEHoUQDQgAExyMfqItDnR5VxMU+5QFSGWrY7of6/KkBKjgQBsS5UqSrHjPjudfQ" +
+    "VWTqicbkwiv05BlmLSw8wfkKXHInuaJ8dw=="
+// CRL_OTHER_CA_B64 (362 bytes DER): 362 bytes DER
+const CRL_OTHER_CA_B64 = "MIIBZjCCAQygAwIBAgICA+owCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOR3JhY2Ug" +
+    "T3RoZXIgQ0EwIBcNMjcwMTAxMDAwMDAwWhgPMjA5NTA2MTQwMDAwMDBaMBkxFzAV" +
+    "BgNVBAMMDkdyYWNlIE90aGVyIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" +
+    "DZ8y6JM95+S8m4vttYfTYMyxCEoYRNt98BoA+BH84DVk+Ru6UpSNYYii52NVfepE" +
+    "L02rq8StdFbgWOksjL/mhKNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8E" +
+    "BAMCAQYwHQYDVR0OBBYEFCpFffv7Mifr/wtSxgLTn2wWPnMvMAoGCCqGSM49BAMC" +
+    "A0gAMEUCIQDzddWPVnrKLiNGxgXYTOAOLqW4KzoiUYeoL8h/0GterAIgW4i70Xto" +
+    "veBtJwl3C9OXgrPXSfjXIRRhA73B/uNsvtI="
+// CRL_OCSP_GOOD_B64 (274 bytes DER): CA-signed RFC 6960 good response for CRL_LEAF serial 1001
+const CRL_OCSP_GOOD_B64 = "MIIBDgoBAKCCAQcwggEDBgkrBgEFBQcwAQEEgfUwgfIwgZihHjAcMRowGAYDVQQD" +
+    "DBFHcmFjZSBDUkwgVGVzdCBDQRgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkGBSsO" +
+    "AwIaBQAEFN/0qVM75L4WyOqfx0gejrPF6/9LBBRIKPY/Lwwz/q96xuul4aZ1RsVX" +
+    "FAICA+mAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WjAKBggq" +
+    "hkjOPQQDAgNJADBGAiEA5U2AVjNC8NC/8gBa7JWHuz0OeUYmvUUaz1rqTiuTmLAC" +
+    "IQDS9S3INe2ip+zdwCUGuHslwJyQ7y97LBMBP7fxne/HYA=="
+
 fn pem_wrap(label: str, b64: str) -> str {
     "-----BEGIN " + label + "-----\n" + b64 + "\n-----END " + label + "-----\n"
 }
@@ -436,11 +581,19 @@ fn ocsp_check(b64: str, issuer: tls.X509Cert, subject: tls.X509Cert, now: i64) -
 }
 
 fn policy_is_none(p: RevocationPolicy) -> bool {
-    match p { .None => true, .OCSPStapling => false }
+    match p { .None => true, .OCSPStapling => false, .OCSPStaplingCRL => false }
 }
 
 fn policy_is_stapling(p: RevocationPolicy) -> bool {
-    match p { .None => false, .OCSPStapling => true }
+    match p { .None => false, .OCSPStapling => true, .OCSPStaplingCRL => false }
+}
+
+fn policy_is_stapling_crl(p: RevocationPolicy) -> bool {
+    match p { .None => false, .OCSPStapling => false, .OCSPStaplingCRL => true }
+}
+
+fn crl_check(b64: str, issuer: tls.X509Cert, subject: tls.X509Cert, now: i64, skew: i64) -> CrlResult {
+    tls.verify_crl(der(b64), issuer, subject, now, skew)
 }
 
 fn test_server() -> TlsServerConfig {
@@ -690,4 +843,364 @@ test "OCSPStapling on insecure config fails closed before sending any handshake 
     defer { cli.close() }
     assert(!cli.is_valid(), "insecure + OCSPStapling rejected")
     assert(cli.last_error() == "ocsp_requires_verify_peer", "explicit diagnostic: " + cli.last_error())
+}
+
+test "TlsConfig explicit skew and caller-provided CRL/OCSP DER inputs (zero implicit cache)" {
+    let base = TlsConfig.default()
+    assert(base.revocation_skew_secs == 0, "default skew must be 0")
+    assert(base.crl_der.len() == 0 && base.ocsp_der.len() == 0, "no implicit DER inputs")
+    let cfg = TlsConfig.with_ca(pem_wrap("CERTIFICATE", CRL_CA_B64), "")
+        .with_revocation_skew(RevocationPolicy.OCSPStaplingCRL, 120)
+        .with_crl_der(der(CRL_GOOD_B64))
+        .with_prefetched_ocsp_der(der(CRL_OCSP_GOOD_B64))
+    assert(policy_is_stapling_crl(cfg.revocation), "with_revocation_skew sets policy")
+    assert(cfg.revocation_skew_secs == 120, "with_revocation_skew sets skew")
+    assert(cfg.crl_der.len() > 0 && cfg.ocsp_der.len() > 0, "explicit caller-provided DER")
+    let cp = cfg.copy()
+    assert(policy_is_stapling_crl(cp.revocation) && cp.revocation_skew_secs == 120, "copy preserves skew")
+    assert(cp.crl_der.len() == cfg.crl_der.len() && cp.ocsp_der.len() == cfg.ocsp_der.len(), "copy preserves DER inputs")
+    assert(policy_is_none(cfg.with_revocation_skew(RevocationPolicy.None, 0).revocation), ".None restores default")
+    assert(policy_is_stapling(TlsConfig.default().with_revocation(RevocationPolicy.OCSPStapling).revocation),
+        "1-arg with_revocation preserves zero skew")
+}
+
+test "RFC 5280 CRL vectors (OpenSSL): good/revoked/expired/badsig/issuer-mismatch/critical-ext" {
+    let ca = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_CA_B64))
+    let leaf = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_LEAF_B64))
+    let other = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_OTHER_CA_B64))
+    assert(ca.valid && ca.is_ca && ca.subject_key_id.len() == 20, "CRL CA parsed with SKI")
+    assert(leaf.valid && !leaf.is_ca && leaf.common_name == "localhost", "CRL leaf parsed")
+    assert(leaf.issuer_hash == ca.subject_hash && enc.hex_encode_bytes(leaf.serial_raw) == "03e9", "leaf issued by CRL CA")
+    assert(other.valid && other.is_ca && other.subject_hash != ca.subject_hash, "other CA parsed")
+
+    let good = crl_check(CRL_GOOD_B64, ca, leaf, NOW, 0)
+    assert(good.valid && !good.revoked && good.err == "", "good CRL accepted: " + good.err)
+    assert(good.this_update == 1798820125 && good.next_update == 3958820125, "CRL thisUpdate/nextUpdate")
+    assert(crl_check(CRL_EMPTY_B64, ca, leaf, NOW, 0).valid, "empty CRL accepted")
+    let revoked = crl_check(CRL_REVOKED_B64, ca, leaf, NOW, 0)
+    assert(!revoked.valid && revoked.revoked && revoked.err == "crl_cert_revoked", "revoked serial rejected: " + revoked.err)
+
+    assert(crl_check(CRL_EXPIRED_B64, ca, leaf, NOW, 0).err == "crl_expired", "expired CRL rejected")
+    assert(crl_check(CRL_NOT_YET_VALID_B64, ca, leaf, NOW, 0).err == "crl_not_yet_valid", "not-yet-valid CRL rejected")
+    assert(crl_check(CRL_BADSIG_B64, ca, leaf, NOW, 0).err == "crl_bad_signature", "bad CRL signature rejected")
+    assert(crl_check(CRL_WRONG_ISSUER_B64, ca, leaf, NOW, 0).err == "crl_issuer_mismatch", "issuer DN mismatch rejected")
+    assert(crl_check(CRL_OTHER_SIGNER_B64, ca, leaf, NOW, 0).err == "crl_bad_signature", "untrusted signer rejected")
+    assert(crl_check(CRL_AKI_MISMATCH_B64, ca, leaf, NOW, 0).err == "crl_issuer_mismatch", "AKI/SKI mismatch rejected")
+    assert(crl_check(CRL_CRIT_EXT_B64, ca, leaf, NOW, 0).err == "crl_unsupported_critical_ext", "critical CRL ext rejected")
+    assert(crl_check(CRL_ENTRY_CRIT_EXT_B64, ca, leaf, NOW, 0).err == "crl_unsupported_critical_ext", "critical entry ext rejected")
+    assert(crl_check(CRL_NO_NEXT_UPDATE_B64, ca, leaf, NOW, 0).err == "crl_missing_next_update", "missing nextUpdate rejected")
+    assert(crl_check(CRL_BAD_VERSION_B64, ca, leaf, NOW, 0).err == "crl_unsupported_version", "unsupported version rejected")
+    assert(crl_check(CRL_SIGALG_MISMATCH_B64, ca, leaf, NOW, 0).err == "crl_sig_alg_mismatch", "tbs/outer sigAlg mismatch rejected")
+    assert(crl_check(CRL_SHA1SIG_B64, ca, leaf, NOW, 0).err == "crl_unsupported_sig_alg", "SHA-1 CRL signature rejected")
+
+    // Strict DER structure / inputs / bounds
+    assert(crl_check("", ca, leaf, NOW, 0).err == "crl_malformed_crl", "empty CRL DER")
+    assert(crl_check(CRL_GOOD_B64.slice(0, 16), ca, leaf, NOW, 0).err == "crl_malformed_crl", "truncated CRL DER")
+    assert(tls.verify_crl(der(CRL_GOOD_B64), ca, leaf, 0, 0).err == "crl_bad_time", "now == 0 fails closed")
+    assert(tls.verify_crl(der(CRL_GOOD_B64), ca, leaf, NOW, -1).err == "crl_bad_skew", "negative skew fails closed")
+    assert(tls.verify_crl(der(CRL_GOOD_B64), ca, leaf, NOW, 86401).err == "crl_bad_skew", "excessive skew fails closed")
+    assert(tls.verify_crl(der(CRL_GOOD_B64), ca, leaf, NOW, 86400).valid, "max allowed skew 86400 accepted")
+    assert(crl_check(CRL_GOOD_B64, other, leaf, NOW, 0).err == "crl_subject_issuer_mismatch", "wrong issuer cert rejected")
+    assert(tls.verify_crl(der(CRL_GOOD_B64), ca, other, NOW, 0).err == "crl_subject_issuer_mismatch", "wrong-issuer subject rejected")
+    var trailing = der(CRL_GOOD_B64)
+    trailing.push(0)
+    assert(tls.verify_crl(trailing, ca, leaf, NOW, 0).err == "crl_trailing_data", "trailing DER rejected")
+    let big = Bytes.zeroed(1048577)
+    assert(tls.verify_crl(big, ca, leaf, NOW, 0).err == "crl_too_large", "oversized CRL rejected")
+}
+
+test "Explicit clock skew tolerance applies consistently to OCSP and CRL windows" {
+    let ca = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_CA_B64))
+    let leaf = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_LEAF_B64))
+    let ocsp = der(CRL_OCSP_GOOD_B64)
+
+    // OCSP_GOOD_CA_B64: thisUpdate 1798820125, nextUpdate 3958820125
+    let ocsp_ca = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CA_B64))
+    let ocsp_leaf = tls.parse_x509_pem(pem_wrap("CERTIFICATE", LEAF_B64))
+    let ogood = der(OCSP_GOOD_CA_B64)
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, EARLIER_NOW, 0).err == "ocsp_not_yet_valid", "OCSP strict lower bound")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, EARLIER_NOW, 1).valid, "OCSP skew absorbs 1s early clock")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, LATER_NOW, 59).err == "ocsp_expired", "OCSP strict upper bound")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, LATER_NOW, 60).valid, "OCSP skew absorbs 60s late clock")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, NOW, -1).err == "ocsp_bad_skew", "OCSP negative skew fails closed")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, NOW, 86401).err == "ocsp_bad_skew", "OCSP excessive skew fails closed")
+    assert(tls.verify_ocsp_response_with_skew(ogood, ocsp_ca, ocsp_leaf, NOW, 86400).valid, "OCSP max skew accepted")
+
+    // CRL_EXPIRED: nextUpdate = NOW - 10s; CRL_NOT_YET_VALID: thisUpdate = NOW + 12240s
+    assert(crl_check(CRL_EXPIRED_B64, ca, leaf, NOW, 9).err == "crl_expired", "CRL strict upper bound")
+    assert(crl_check(CRL_EXPIRED_B64, ca, leaf, NOW, 10).valid, "CRL skew absorbs 10s late clock")
+    assert(crl_check(CRL_NOT_YET_VALID_B64, ca, leaf, NOW, 12239).err == "crl_not_yet_valid", "CRL strict lower bound")
+    assert(crl_check(CRL_NOT_YET_VALID_B64, ca, leaf, NOW, 12240).valid, "CRL skew absorbs 12240s early clock")
+    assert(crl_check(CRL_REVOKED_B64, ca, leaf, NOW, 86400).err == "crl_cert_revoked", "skew never masks revoked serial")
+    assert(tls.verify_ocsp_response(ocsp, ca, leaf, NOW).valid, "caller-provided OCSP DER verifies with zero skew")
+}
+
+fn crl_server(b64: str) -> TlsServerConfig {
+    TlsServerConfig.from_pem(
+        pem_wrap("CERTIFICATE", CRL_LEAF_B64),
+        pem_wrap("EC PRIVATE KEY", CRL_LEAF_KEY_B64),
+        "",
+    ).with_ocsp_staple(der(b64))
+}
+
+test "TLS 1.3 .OCSPStaplingCRL requires explicit caller-provided CRL DER and fails closed" {
+    let ca_pem = pem_wrap("CERTIFICATE", CRL_CA_B64)
+    let good_srv = crl_server(CRL_OCSP_GOOD_B64)
+    assert(good_srv.is_valid(), "CRL test server config valid")
+    let valid_crl = der(CRL_GOOD_B64)
+    let revoked_crl = der(CRL_REVOKED_B64)
+    let expired_crl = der(CRL_EXPIRED_B64)
+
+    let cli_crl = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation_skew(RevocationPolicy.OCSPStaplingCRL, 0)
+        .with_crl_der(valid_crl)
+    ocsp_handshake(good_srv, cli_crl, true, "")
+
+    // Missing caller-supplied CRL never triggers an implicit fetch
+    let no_input = TlsConfig.with_ca(ca_pem, "").with_revocation(RevocationPolicy.OCSPStaplingCRL)
+    ocsp_handshake(good_srv, no_input, false, "crl_no_input")
+
+    // Revoked / expired / bad-signature CRL fail closed
+    ocsp_handshake(good_srv, cli_crl.copy().with_crl_der(revoked_crl), false, "crl_cert_revoked")
+    ocsp_handshake(good_srv, cli_crl.copy().with_crl_der(expired_crl), false, "crl_expired")
+    ocsp_handshake(good_srv, cli_crl.copy().with_crl_der(der(CRL_BADSIG_B64)), false, "crl_bad_signature")
+    ocsp_handshake(good_srv, cli_crl.copy().with_crl_der(der(CRL_CRIT_EXT_B64)), false, "crl_unsupported_critical_ext")
+
+    // Explicit positive skew is accepted during handshake; window absorption is covered
+    // by the fixed-time `verify_crl` / `verify_ocsp_response_with_skew` tests above
+    let skewed_ok = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation_skew(RevocationPolicy.OCSPStaplingCRL, 60)
+        .with_crl_der(valid_crl)
+    ocsp_handshake(good_srv, skewed_ok, true, "")
+
+    // Caller-held prefetched OCSP DER replaces the server staple (explicit input only)
+    let prefetched = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation_skew(RevocationPolicy.OCSPStaplingCRL, 0)
+        .with_crl_der(valid_crl)
+        .with_prefetched_ocsp_der(der(CRL_OCSP_GOOD_B64))
+    ocsp_handshake(crl_server(""), prefetched, true, "")
+
+    // Bad skew and insecure config fail closed before handshake completion
+    let bad_skew = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation_skew(RevocationPolicy.OCSPStaplingCRL, -1)
+        .with_crl_der(valid_crl)
+    ocsp_handshake(good_srv, bad_skew, false, "revocation_bad_skew")
+    ocsp_handshake(good_srv, TlsConfig.insecure().with_revocation(RevocationPolicy.OCSPStaplingCRL), false, "ocsp_requires_verify_peer")
+
+    // Default `.None` ignores revoked CRL / revoked staple (zero-cost default unchanged)
+    ocsp_handshake(crl_server(CRL_OCSP_GOOD_B64), TlsConfig.with_ca(ca_pem, "").with_crl_der(revoked_crl), true, "")
+}
+
+// ===========================================================================
+// RFC 5280 CRL Hardening & M5 Prefetched-OCSP Regression Vectors (P-256)
+// ===========================================================================
+
+const H_CA_B64 = "MIIBfDCCASGgAwIBAgIBATAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw00NTAxMDEwMDAw" +
+    "MDBaMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAgSGFyZGVuaW5nIENBMFkwEwYH" +
+    "KoZIzj0CAQYIKoZIzj0DAQcDQgAEvovxABLJ5JJJMRt7n0Ek4Y0bHqWfMBlo/j5D" +
+    "h6/qZaQgVncWsmzbf0nnMHB/2WlCc6MNSV/UU28QDgAIv20a/aNCMEAwDwYDVR0T" +
+    "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFGSliNPMdc47irbp" +
+    "YYUuqUi+sSmeMAoGCCqGSM49BAMCA0kAMEYCIQC56MCIbTUOmT2M3B2JjTTqrWw3" +
+    "2d/y/SGdBtXdW/rzlAIhAIh3Zzq/SsELYMsUvCQnfnoG9OO3RSlqys1iMTX9EUKG"
+const H_CA_EXPIRED_B64 = "MIIBezCCASGgAwIBAgIBAjAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw0yNzAxMDExMjAw" +
+    "MDBaMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAgSGFyZGVuaW5nIENBMFkwEwYH" +
+    "KoZIzj0CAQYIKoZIzj0DAQcDQgAEvovxABLJ5JJJMRt7n0Ek4Y0bHqWfMBlo/j5D" +
+    "h6/qZaQgVncWsmzbf0nnMHB/2WlCc6MNSV/UU28QDgAIv20a/aNCMEAwDwYDVR0T" +
+    "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFGSliNPMdc47irbp" +
+    "YYUuqUi+sSmeMAoGCCqGSM49BAMCA0gAMEUCIQCmmIDTxG9fb7o848WHnhxXKbdW" +
+    "7U9RaQz9wWb6ZdU+wwIgInZLbXeD3hvP6MsRWq8ChvQIL79NuOZytHeMZj4QCTw="
+const H_CA_NO_CRLSIGN_B64 = "MIIBfDCCASGgAwIBAgIBAzAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw00NTAxMDEwMDAw" +
+    "MDBaMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAgSGFyZGVuaW5nIENBMFkwEwYH" +
+    "KoZIzj0CAQYIKoZIzj0DAQcDQgAEvovxABLJ5JJJMRt7n0Ek4Y0bHqWfMBlo/j5D" +
+    "h6/qZaQgVncWsmzbf0nnMHB/2WlCc6MNSV/UU28QDgAIv20a/aNCMEAwDwYDVR0T" +
+    "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwHQYDVR0OBBYEFGSliNPMdc47irbp" +
+    "YYUuqUi+sSmeMAoGCCqGSM49BAMCA0kAMEYCIQDLamlYk+0VpPueT0Sa6qROMPvL" +
+    "p4f3Vq5rEdy/v7l7fAIhAMYsbZciSmH+8owNBwu1tRKnuetItzzkWhtYNYSjR0NS"
+const H_CA_SKI_TRAIL_B64 = "MIIBfTCCASKgAwIBAgIBBDAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw00NTAxMDEwMDAw" +
+    "MDBaMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAgSGFyZGVuaW5nIENBMFkwEwYH" +
+    "KoZIzj0CAQYIKoZIzj0DAQcDQgAEvovxABLJ5JJJMRt7n0Ek4Y0bHqWfMBlo/j5D" +
+    "h6/qZaQgVncWsmzbf0nnMHB/2WlCc6MNSV/UU28QDgAIv20a/aNDMEEwDwYDVR0T" +
+    "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHgYDVR0OBBcEFGSliNPMdc47irbp" +
+    "YYUuqUi+sSmeADAKBggqhkjOPQQDAgNJADBGAiEAuJoUTmgIubQexR0F/tlHf00n" +
+    "Jjjk1HqazJn/I4RqG4UCIQDxq/iqe8a3g0SjwpWAkNVpAfRFRCs/SiFPpi4hl7zz" +
+    "NQ=="
+const H_LEAF1_B64 = "MIIBSjCB8qADAgECAgIgATAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw00NTAxMDEwMDAw" +
+    "MDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH" +
+    "A0IABNXy0TLQrh6UG/MUQt2arIIqDLZmbNsV6h0xGaE1Yz+xfq6K3NNNzheA8Fpc" +
+    "4bkxPMRvF6JhKnkvR2Z9JOkRXA+jIzAhMAkGA1UdEwQCMAAwFAYDVR0RBA0wC4IJ" +
+    "bG9jYWxob3N0MAoGCCqGSM49BAMCA0cAMEQCIAviCPKogDGnM9c4wurooZCXl2gi" +
+    "5Y45BdG7gQjbdlrKAiAdz7aJh/BCAxMT9FRbx61wFbH3n0Gy/rT/GD06Pj2lfg=="
+const H_LEAF2_B64 = "MIIBTDCB8qADAgECAgIgAjAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBS" +
+    "RkM1MjgwIEhhcmRlbmluZyBDQTAeFw0yNzAxMDEwMDAwMDBaFw00NTAxMDEwMDAw" +
+    "MDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH" +
+    "A0IABNXy0TLQrh6UG/MUQt2arIIqDLZmbNsV6h0xGaE1Yz+xfq6K3NNNzheA8Fpc" +
+    "4bkxPMRvF6JhKnkvR2Z9JOkRXA+jIzAhMAkGA1UdEwQCMAAwFAYDVR0RBA0wC4IJ" +
+    "bG9jYWxob3N0MAoGCCqGSM49BAMCA0kAMEYCIQCAWQsm0ZrDR02FZQwzizX5O3lO" +
+    "fB5DlaDpnDJP7BNriQIhAO8dupMLa3T6qPO6rdQY1XbBjCe3i7WZXs/o1KYTlvUp"
+const H_LEAF_KEY_B64 = "MHcCAQEEIFSwdIO7j2yV9Dp6ea5rragTQXJLpcJUt7YTCFYdrZkQoAoGCCqGSM49" +
+    "AwEHoUQDQgAE1fLRMtCuHpQb8xRC3ZqsgioMtmZs2xXqHTEZoTVjP7F+rorc003O" +
+    "F4DwWlzhuTE8xG8XomEqeS9HZn0k6RFcDw=="
+const H_CRL_GOOD_B64 = "MIH9MIGjAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAY" +
+    "MBYCAwCZmRgPMjAyNzAxMDEwMTAwMDBaoC8wLTAfBgNVHSMEGDAWgBRkpYjTzHXO" +
+    "O4q26WGFLqlIvrEpnjAKBgNVHRQEAwIBATAKBggqhkjOPQQDAgNJADBGAiEAhmYe" +
+    "qWIvx0oZB1nlgPwVkUbsbOeBVz9zK64JO53hCsgCIQDvHJ7w6Sk0JbPyx6b9+sR1" +
+    "R+gAcQCJspLqvq1l5O7o/A=="
+const H_CRL_DELTA_NONCRIT_B64 = "MIH7MIGjAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAY" +
+    "MBYCAwCZmRgPMjAyNzAxMDEwMTAwMDBaoC8wLTAfBgNVHSMEGDAWgBRkpYjTzHXO" +
+    "O4q26WGFLqlIvrEpnjAKBgNVHRsEAwIBATAKBggqhkjOPQQDAgNHADBEAiBrActn" +
+    "cneUi6HneYVcOSB4f6ezeBjUV1Y6mrpUDVju6wIgOuqBDVcpZ83iAKtrduBNcPJL" +
+    "u2PPM+CJgTQ0XUkQp94="
+const H_CRL_INV_VALID_B64 = "MIIBCzCBswIBATAKBggqhkjOPQQDAjAlMSMwIQYDVQQDDBpHcmFjZSBSRkM1Mjgw" +
+    "IEhhcmRlbmluZyBDQRgPMjAyNzAxMDEwMDAwMDBaGA8yMDQ1MDEwMTAwMDAwMFow" +
+    "NDAyAgMAmZkYDzIwMjcwMTAxMDEwMDAwWjAaMBgGA1UdGAQRGA8yMDI3MDEwMTAw" +
+    "MzAwMFqgIzAhMB8GA1UdIwQYMBaAFGSliNPMdc47irbpYYUuqUi+sSmeMAoGCCqG" +
+    "SM49BAMCA0cAMEQCIBHB3PXh9wbF26sLddI5nN//+6F1/u0aFjtBTZsOPhW4AiBt" +
+    "vJ/s0zn9aOzj9KeB8xm4UhNHqiJKhLAxsumC+cbOEQ=="
+const H_CRL_INV_BAD_B64 = "MIH+MIGlAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAm" +
+    "MCQCAwCZmRgPMjAyNzAxMDEwMTAwMDBaMAwwCgYDVR0YBAMCASqgIzAhMB8GA1Ud" +
+    "IwQYMBaAFGSliNPMdc47irbpYYUuqUi+sSmeMAoGCCqGSM49BAMCA0gAMEUCIQDd" +
+    "Eywk2NdZ1+A5+p+Fiqroal2IcwEwMP4RU7bJcLx2qAIgO9yRcjrX/JyxQ3gqFdML" +
+    "YEBeQbn4r7F0OfVbzCI6qTI="
+const H_CRL_V1_CRLEXT_B64 = "MIHsMIGUMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAgSGFy" +
+    "ZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAYMBYC" +
+    "AwCZmRgPMjAyNzAxMDEwMTAwMDBaoCMwITAfBgNVHSMEGDAWgBRkpYjTzHXOO4q2" +
+    "6WGFLqlIvrEpnjAKBggqhkjOPQQDAgNHADBEAiAWzdkIEfn+Gq79DJdeyS0LfxBr" +
+    "6C3i99ZzQsM3hfKtygIgQy22BK2vl457JygNOUCKtwPpWCAcrfT6r6hFD3zfloo="
+const H_CRL_V1_ENTRYEXT_B64 = "MIHWMH0wCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwaR3JhY2UgUkZDNTI4MCBIYXJk" +
+    "ZW5pbmcgQ0EYDzIwMjcwMTAxMDAwMDAwWhgPMjA0NTAxMDEwMDAwMDBaMCYwJAID" +
+    "AJmZGA8yMDI3MDEwMTAxMDAwMFowDDAKBgNVHRUEAwoBATAKBggqhkjOPQQDAgNJ" +
+    "ADBGAiEAjpFTYnp6ePYK2DVESbtJdFQtQp2a6fOKJsuYLQ0ZWtQCIQDubUCRlsxQ" +
+    "pNsNV+MlUF8hV68Yp2PYpkyH+UVFK234BQ=="
+const H_CRL_SIGALG_DER_B64 = "MIHyMIGXAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAY" +
+    "MBYCAwCZmRgPMjAyNzAxMDEwMTAwMDBaoCMwITAfBgNVHSMEGDAWgBRkpYjTzHXO" +
+    "O4q26WGFLqlIvrEpnjAMBggqhkjOPQQDAgUAA0gAMEUCIEOHrjXGiMcN7NCuMbfJ" +
+    "DvDg+WzFBngVjwXGZ2ymdbqwAiEAlHY+Hdz2RskpaXRsJyD9Oj6woAYf6Y3JHWRH" +
+    "rUbnU88="
+const H_CRL_AKI_CRIT_B64 = "MIHyMIGaAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAY" +
+    "MBYCAwCZmRgPMjAyNzAxMDEwMTAwMDBaoCYwJDAiBgNVHSMBAf8EGDAWgBRkpYjT" +
+    "zHXOO4q26WGFLqlIvrEpnjAKBggqhkjOPQQDAgNHADBEAiAKMCUNPPaYxg8fgNYH" +
+    "i+vdw1WjB5WyYuUp09/frPzoZgIgYOg0F2KUtSR6sk6etMVH4rWJRBfCpBTSIIjG" +
+    "K1pvHSc="
+const H_CRL_AKI_TRAIL_B64 = "MIHyMIGYAgEBMAoGCCqGSM49BAMCMCUxIzAhBgNVBAMMGkdyYWNlIFJGQzUyODAg" +
+    "SGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFoYDzIwNDUwMTAxMDAwMDAwWjAY" +
+    "MBYCAwCZmRgPMjAyNzAxMDEwMTAwMDBaoCQwIjAgBgNVHSMEGTAWgBRkpYjTzHXO" +
+    "O4q26WGFLqlIvrEpngAwCgYIKoZIzj0EAwIDSQAwRgIhAJXL1fM5faEmsJnQmhgG" +
+    "cJf3tHql5N4bZM/kVLH9adA/AiEA7nJTatWz80gYlC1wbu3c6lL7aagKcqMbqLXD" +
+    "0QsuYdc="
+const H_OCSP_GOOD_B64 = "MIIBFQoBAKCCAQ4wggEKBgkrBgEFBQcwAQEEgfwwgfkwgaGhJzAlMSMwIQYDVQQD" +
+    "DBpHcmFjZSBSRkM1MjgwIEhhcmRlbmluZyBDQRgPMjAyNzAxMDEwMDAwMDBaMGUw" +
+    "YzA7MAkGBSsOAwIaBQAEFKk6nc8/JfPLy9aSdkZC/EkrqiCSBBRkpYjTzHXOO4q2" +
+    "6WGFLqlIvrEpngICIAGAABgPMjAyNzAxMDEwMDAwMDBaoBEYDzIwNDUwMTAxMDAw" +
+    "MDAwWjAKBggqhkjOPQQDAgNHADBEAiBWul04XN7ySUnjIIddVs+50e+OqaJrsZmI" +
+    "fOJ2YO3UsgIgNfXFIdHNDAlfOG40fuBv3+ZYdBu4sPcMctAGRxphFjQ="
+const H_OCSP_REVOKED_B64 = "MIIBKQoBAKCCASIwggEeBgkrBgEFBQcwAQEEggEPMIIBCzCBsqEnMCUxIzAhBgNV" +
+    "BAMMGkdyYWNlIFJGQzUyODAgSGFyZGVuaW5nIENBGA8yMDI3MDEwMTAwMDAwMFow" +
+    "djB0MDswCQYFKw4DAhoFAAQUqTqdzz8l88vL1pJ2RkL8SSuqIJIEFGSliNPMdc47" +
+    "irbpYYUuqUi+sSmeAgIgAaERGA8yMDI3MDEwMTAxMDAwMFoYDzIwMjcwMTAxMDAw" +
+    "MDAwWqARGA8yMDQ1MDEwMTAwMDAwMFowCgYIKoZIzj0EAwIDSAAwRQIgWBXxVtvl" +
+    "cYrA0ZRdxu3ID6RTIvSE3MQjeP1s9DBGl4kCIQDBv6RFdQznAUq1xDckDzYntdVx" +
+    "PCFEM/XRuvDOgwpyMQ=="
+
+test "RFC 5280 CRL hardening regressions (issuer validity, cRLSign, OIDs, v1, sigAlg DER, AKI, SKI)" {
+    let ca = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_CA_B64))
+    let ca_exp = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_CA_EXPIRED_B64))
+    let ca_no_crl = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_CA_NO_CRLSIGN_B64))
+    let ca_ski_trail = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_CA_SKI_TRAIL_B64))
+    let leaf1 = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_LEAF1_B64))
+    let leaf2 = tls.parse_x509_pem(pem_wrap("CERTIFICATE", H_LEAF2_B64))
+    let foreign_other = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CRL_OTHER_CA_B64))
+
+    assert(ca.valid && ca.is_ca && ca.key_usage_present && (ca.key_usage_bits & 0x02) != 0, "valid CA has cRLSign")
+    assert(ca_no_crl.valid && ca_no_crl.is_ca && ca_no_crl.key_usage_present && (ca_no_crl.key_usage_bits & 0x02) == 0,
+        "CA without cRLSign parsed accurately")
+    // L3: SKI with trailing byte inside extnValue OCTET STRING is rejected (left empty)
+    assert(ca_ski_trail.valid && ca_ski_trail.subject_key_id.len() == 0, "SKI trailing byte rejected")
+
+    // Baseline: both leaves issued by `ca` pass against `H_CRL_GOOD_B64`
+    assert(crl_check(H_CRL_GOOD_B64, ca, leaf1, NOW, 0).valid, "leaf1 valid against good CRL")
+    assert(crl_check(H_CRL_GOOD_B64, ca, leaf2, NOW, 0).valid, "second ca-issued leaf2 valid against good CRL")
+
+    // 1. Expired issuer CA fails closed even when CRL validity window is current
+    assert(crl_check(H_CRL_GOOD_B64, ca_exp, leaf1, NOW, 0).err == "crl_issuer_expired",
+        "expired issuer rejected")
+    // 2. CA with KeyUsage present but missing cRLSign bit fails closed
+    assert(crl_check(H_CRL_GOOD_B64, ca_no_crl, leaf1, NOW, 0).err == "crl_issuer_no_crl_sign",
+        "CA without cRLSign rejected")
+    // 3. Subject not issued by `issuer` fails closed (`crl_subject_issuer_mismatch`)
+    assert(crl_check(H_CRL_GOOD_B64, ca, foreign_other, NOW, 0).err == "crl_subject_issuer_mismatch",
+        "wrong-issuer subject rejected")
+    // 4. Non-critical DeltaCRLIndicator (2.5.29.27 = 551d1b) fails closed
+    assert(crl_check(H_CRL_DELTA_NONCRIT_B64, ca, leaf1, NOW, 0).err == "crl_unsupported_critical_ext",
+        "non-critical DeltaCRLIndicator 551d1b rejected")
+    // 5. InvalidityDate (2.5.29.24 = 551d18): valid passes, malformed DER fails closed
+    assert(crl_check(H_CRL_INV_VALID_B64, ca, leaf1, NOW, 0).valid,
+        "valid non-critical InvalidityDate 551d18 accepted")
+    assert(crl_check(H_CRL_INV_BAD_B64, ca, leaf1, NOW, 0).err == "crl_malformed_extensions",
+        "malformed InvalidityDate 551d18 rejected")
+    // 6. v1 CRL carrying v2-only crlExtensions [0] or crlEntryExtensions fails closed
+    assert(crl_check(H_CRL_V1_CRLEXT_B64, ca, leaf1, NOW, 0).err == "crl_v1_with_extensions",
+        "v1 CRL with crlExtensions rejected")
+    assert(crl_check(H_CRL_V1_ENTRYEXT_B64, ca, leaf1, NOW, 0).err == "crl_v1_with_extensions",
+        "v1 CRL with crlEntryExtensions rejected")
+    // 7. Outer vs TBS signatureAlgorithm raw DER mismatch (extra NULL param on ECDSA-SHA256)
+    assert(crl_check(H_CRL_SIGALG_DER_B64, ca, leaf1, NOW, 0).err == "crl_sig_alg_mismatch",
+        "outer vs TBS sigAlg DER bytes mismatch rejected")
+    // 8. Critical AKI (RFC 5280 §5.2.1) and AKI trailing byte fail closed
+    assert(crl_check(H_CRL_AKI_CRIT_B64, ca, leaf1, NOW, 0).err == "crl_unsupported_critical_ext",
+        "critical AKI rejected")
+    assert(crl_check(H_CRL_AKI_TRAIL_B64, ca, leaf1, NOW, 0).err == "crl_malformed_extensions",
+        "AKI trailing byte rejected")
+}
+
+test "M5: server-stapled revoked OCSP is never masked by prefetched good OCSP" {
+    let ca_pem = pem_wrap("CERTIFICATE", H_CA_B64)
+    let srv_revoked = TlsServerConfig.from_pem(
+        pem_wrap("CERTIFICATE", H_LEAF1_B64),
+        pem_wrap("EC PRIVATE KEY", H_LEAF_KEY_B64),
+        "",
+    ).with_ocsp_staple(der(H_OCSP_REVOKED_B64))
+    let srv_good = TlsServerConfig.from_pem(
+        pem_wrap("CERTIFICATE", H_LEAF1_B64),
+        pem_wrap("EC PRIVATE KEY", H_LEAF_KEY_B64),
+        "",
+    ).with_ocsp_staple(der(H_OCSP_GOOD_B64))
+    let srv_no_staple = TlsServerConfig.from_pem(
+        pem_wrap("CERTIFICATE", H_LEAF1_B64),
+        pem_wrap("EC PRIVATE KEY", H_LEAF_KEY_B64),
+        "",
+    )
+    assert(srv_revoked.is_valid() && srv_good.is_valid() && srv_no_staple.is_valid(), "M5 server configs valid")
+
+    // Server staples REVOKED, client holds prefetched GOOD -> MUST fail closed with ocsp_cert_revoked
+    let cli_staple_pref = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation(RevocationPolicy.OCSPStapling)
+        .with_prefetched_ocsp_der(der(H_OCSP_GOOD_B64))
+    ocsp_handshake(srv_revoked, cli_staple_pref, false, "ocsp_cert_revoked")
+
+    // Same under .OCSPStaplingCRL with valid CRL -> server staple REVOKED still fails closed
+    let cli_crl_pref = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation(RevocationPolicy.OCSPStaplingCRL)
+        .with_crl_der(der(H_CRL_GOOD_B64))
+        .with_prefetched_ocsp_der(der(H_OCSP_GOOD_B64))
+    ocsp_handshake(srv_revoked, cli_crl_pref, false, "ocsp_cert_revoked")
+
+    // Reverse: server staples GOOD, client holds prefetched REVOKED -> MUST fail closed too
+    let cli_pref_rev = TlsConfig.with_ca(ca_pem, "")
+        .with_revocation(RevocationPolicy.OCSPStapling)
+        .with_prefetched_ocsp_der(der(H_OCSP_REVOKED_B64))
+    ocsp_handshake(srv_good, cli_pref_rev, false, "ocsp_cert_revoked")
+
+    // Server omits staple, client holds prefetched GOOD -> fallback succeeds
+    ocsp_handshake(srv_no_staple, cli_staple_pref, true, "")
+    ocsp_handshake(srv_no_staple, cli_crl_pref, true, "")
 }

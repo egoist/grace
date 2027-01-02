@@ -76,11 +76,12 @@ def main():
     assert caps.get("textDocumentSync") == 2, f"unexpected capabilities: {caps}"
     assert caps.get("completionProvider", {}).get("triggerCharacters") == [".", ":"], f"unexpected capabilities: {caps}"
     assert caps.get("renameProvider") is True, f"unexpected capabilities: {caps}"
-    assert init.get("result", {}).get("serverInfo", {}).get("version") == "0.3.0", f"unexpected serverInfo: {init}"
+    assert init.get("result", {}).get("serverInfo", {}).get("version") == "0.4.0", f"unexpected serverInfo: {init}"
     assert caps.get("documentFormattingProvider") is True, f"unexpected capabilities: {caps}"
-    for key in ("documentSymbolProvider", "definitionProvider", "hoverProvider"):
+    for key in ("documentSymbolProvider", "definitionProvider", "hoverProvider",
+                "referencesProvider", "workspaceSymbolProvider"):
         assert caps.get(key) is True, f"unexpected capabilities: {caps}"
-    print("ok: initialize advertised capabilities (sync=2, completion, rename)")
+    print("ok: initialize advertised capabilities (sync=2, completion, rename, references, workspaceSymbol)")
 
     clean_uri = "file:///tmp/grace_lsp_clean.grace"
     clean_src = (
@@ -466,6 +467,322 @@ def main():
     expected_name = "f" + ("a" * 68)
     assert [s["name"] for s in rev_syms] == [expected_name], f"70 edits / reversed key order failed: {rev_syms}"
     print("ok: reversed key order, spaced JSON, \\uXXXX escapes, and 70 incremental edits preserved buffer")
+
+    # 3. LSP 0.4.0: textDocument/references (includeDeclaration, cross-position,
+    #    strings/comments/local shadowing, UTF-16) and workspace/symbol.
+    ref_uri = "file:///tmp/grace_lsp_refs.grace"
+    ref_src = (
+        "fn alpha() -> i64 { 1 }\n"
+        "fn with_param(alpha: i64) -> i64 {\n"
+        "    alpha\n"
+        "}\n"
+        "fn with_local() -> i64 {\n"
+        "    let alpha = 2\n"
+        "    alpha\n"
+        "}\n"
+        "fn main() -> i64 {\n"
+        "    // alpha in line comment\n"
+        "    let s = \"alpha\"\n"
+        "    let t = \"\"\"\n"
+        "alpha in triple string\n"
+        "\"\"\"\n"
+        "    /* alpha in block comment */\n"
+        "    alpha() + with_param(3) + with_local()\n"
+        "}\n"
+    )
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": ref_uri, "languageId": "grace", "version": 1,
+                                    "text": ref_src}},
+    })
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == ref_uri:
+            assert msg["params"]["diagnostics"] == [], f"unexpected diagnostics for refs source: {msg}"
+            break
+    else:
+        raise RuntimeError("no diagnostics published for references source")
+
+    def ref_locs(rid, uri, pos, include_declaration, compact=True):
+        send({
+            "jsonrpc": "2.0", "id": rid, "method": "textDocument/references",
+            "params": {"textDocument": {"uri": uri}, "position": pos,
+                       "context": {"includeDeclaration": include_declaration}},
+        }, compact=compact)
+        return next_response(rid).get("result")
+
+    def loc_pairs(locs, uri):
+        return [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"],
+                 loc["range"]["end"]["character"]) for loc in locs if loc["uri"] == uri]
+
+    decl_pos = {"line": 0, "character": 3}
+    call_pos = {"line": 15, "character": 5}
+    expected_call = [(ref_uri, 15, 4, 9)]
+    expected_decl_and_call = [(ref_uri, 0, 3, 8), (ref_uri, 15, 4, 9)]
+    assert loc_pairs(ref_locs(30, ref_uri, decl_pos, False), ref_uri) == expected_call
+    assert loc_pairs(ref_locs(31, ref_uri, decl_pos, True), ref_uri) == expected_decl_and_call
+    # Cross-position: starting from the call site resolves the same declaration.
+    assert loc_pairs(ref_locs(32, ref_uri, call_pos, False), ref_uri) == expected_call
+    assert loc_pairs(ref_locs(33, ref_uri, call_pos, True), ref_uri) == expected_decl_and_call
+    assert loc_pairs(ref_locs(60, ref_uri, decl_pos, True, compact=False), ref_uri) == expected_decl_and_call
+    # Shadowed parameter/local, keywords, strings and comments must never be fabricated as references.
+    empty_cases = [
+        (34, {"line": 1, "character": 15}, "shadowing parameter"),
+        (35, {"line": 5, "character": 8}, "shadowing let local"),
+        (36, {"line": 6, "character": 6}, "shadowed local reference"),
+        (37, {"line": 9, "character": 10}, "line comment"),
+        (38, {"line": 10, "character": 18}, "regular string"),
+        (39, {"line": 12, "character": 2}, "triple-quoted string"),
+        (40, {"line": 14, "character": 10}, "block comment"),
+        (41, {"line": 0, "character": 0}, "keyword fn"),
+    ]
+    for rid, pos, desc in empty_cases:
+        assert ref_locs(rid, ref_uri, pos, True, compact=False) == [], f"expected [] for {desc}"
+    # Unresolved top-level symbol -> [].
+    unresolved_uri = "file:///tmp/grace_lsp_unresolved.grace"
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": unresolved_uri, "languageId": "grace", "version": 1,
+                                    "text": "fn main() -> i64 {\n    let zzz = 1\n    zzz\n}\n"}},
+    })
+    assert ref_locs(42, unresolved_uri, {"line": 1, "character": 8}, True) == []
+    # UTF-16 references on a line containing CJK + emoji (edge_uri from earlier).
+    assert [(ln, c0, c1) for _, ln, c0, c1 in loc_pairs(
+        ref_locs(43, edge_uri, {"line": 7, "character": u16_alpha_col + 1}, True), edge_uri)] == [
+        (0, 3, 8), (7, u16_alpha_col, u16_alpha_col + 5)]
+    # Incremental didChange must be reflected immediately in references with exact UTF-16 ranges.
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": ref_uri, "version": 2},
+                   "contentChanges": [{"range": {"start": {"line": 15, "character": 4},
+                                                 "end": {"line": 15, "character": 4}},
+                                       "text": "alpha() + "}]},
+    })
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == ref_uri:
+            assert msg["params"]["diagnostics"] == [], f"unexpected diagnostics after incremental edit: {msg}"
+            break
+    assert [(ln, c0, c1) for _, ln, c0, c1 in loc_pairs(
+        ref_locs(61, ref_uri, decl_pos, False), ref_uri)] == [(15, 4, 9), (15, 14, 19)]
+    print("ok: references handled includeDeclaration, cross-position, UTF-16, incremental edits, and skipped strings/comments/locals")
+
+    ws_a_uri = "file:///tmp/grace_lsp_ws_a.grace"
+    ws_a_src = (
+        "pub fn alpha_fn() -> i64 { 1 }\n"
+        "pub struct alpha_struct { x: i64 }\n"
+        "impl alpha_struct {\n"
+        "    fn alpha_method(self) -> i64 { self.x }\n"
+        "}\n"
+        "fn other_fn() -> i64 { 0 }\n"
+    )
+    ws_b_uri = "file:///tmp/grace_lsp_ws_b.grace"
+    ws_b_src = (
+        "fn alpha_fn() -> i64 { 2 }\n"
+        "static mut ALPHA_CONST: i64 = 3\n"
+    )
+    for u, text in ((ws_a_uri, ws_a_src), (ws_b_uri, ws_b_src), (ws_a_uri, ws_a_src)):
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1,
+                                        "text": text}},
+        }, compact=False)
+    for u in (ws_a_uri, ws_b_uri):
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                break
+        else:
+            raise RuntimeError(f"no diagnostics published for {u}")
+
+    def ws_symbols(rid, query):
+        send({"jsonrpc": "2.0", "id": rid, "method": "workspace/symbol",
+              "params": {"query": query}}, compact=False)
+        return next_response(rid).get("result")
+
+    alpha_syms = ws_symbols(44, "alpha")
+    assert all("other_fn" != s["name"] for s in alpha_syms), alpha_syms
+    got_a = {(s["name"], s["kind"], s["location"]["uri"],
+              s["location"]["range"]["start"]["line"],
+              s["location"]["range"]["start"]["character"]) for s in alpha_syms
+             if s["location"]["uri"] == ws_a_uri}
+    assert got_a == {
+        ("alpha_fn", 12, ws_a_uri, 0, 7),
+        ("alpha_struct", 23, ws_a_uri, 1, 11),
+        ("alpha_struct", 5, ws_a_uri, 2, 5),
+        ("alpha_method", 12, ws_a_uri, 3, 7),
+    }, f"unexpected workspace/symbol entries for ws_a: {got_a}"
+    got_b = {(s["name"], s["location"]["range"]["start"]["line"]) for s in alpha_syms
+             if s["location"]["uri"] == ws_b_uri}
+    assert got_b == {("alpha_fn", 0), ("ALPHA_CONST", 1)}, f"unexpected ws_b entries: {got_b}"
+    all_syms = ws_symbols(45, "")
+    assert len(all_syms) > 0 and len(all_syms) <= 120, f"unexpected empty-query count: {len(all_syms)}"
+    keys = [(s["name"], s["location"]["uri"], s["location"]["range"]["start"]["line"],
+             s["location"]["range"]["start"]["character"]) for s in all_syms]
+    assert len(keys) == len(set(keys)), "workspace/symbol returned duplicate entries"
+    assert ("other_fn", ws_a_uri, 5, 3) in keys, "empty query missed top-level symbol"
+    # Closed documents must disappear from workspace/symbol.
+    send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": ws_b_uri}}})
+    assert not any(s["location"]["uri"] == ws_b_uri for s in ws_symbols(46, "ALPHA_CONST"))
+    # Bounded response: 200 generated declarations, query matches only them -> capped at 120.
+    gen_uri = "file:///tmp/grace_lsp_ws_gen.grace"
+    gen_src = "".join(f"fn gen_{i}() -> i64 {{ {i} }}\n" for i in range(200))
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": gen_uri, "languageId": "grace", "version": 1,
+                                    "text": gen_src}},
+    })
+    gen_syms = ws_symbols(47, "gen_")
+    assert len(gen_syms) == 120, f"workspace/symbol cap violated: {len(gen_syms)}"
+    print("ok: workspace/symbol filtered, deduplicated, honored didClose, and capped at 120")
+
+    # 4. H8 & M4 regressions: all 7 references bugs + next-line `{` in impl + cross-doc shadowing.
+    h8_uri = "file:///tmp/grace_lsp_h8.grace"
+    h8_src = (
+        "fn h8_alpha() -> i64 { 1 }\n"                     # 0
+        "extern \"C\" fn ext_decl(h8_alpha: i64) -> i64\n" # 1: bodyless fn param must not leak
+        "fn h8_beta(h8_beta: i64) -> i64 {\n"              # 2: self-named param must not shadow fn decl name
+        "    h8_beta\n"                                    # 3
+        "}\n"                                              # 4
+        "extern \"C\" {\n"                                 # 5: extern block sets in_extern_block
+        "    fn h8_ext_blk(x: i64) -> i64\n"               # 6
+        "}\n"                                              # 7
+        "fn h8_gamma() -> i64 { 2 }\n"                     # 8
+        "fn h8_delta() -> i64 { 3 }\n"                     # 9
+        "fn h8_multi(\n"                                   # 10: multi-line fn parameter list
+        "    h8_delta: i64,\n"                             # 11
+        ") -> i64 {\n"                                     # 12
+        "    h8_delta\n"                                   # 13
+        "}\n"                                              # 14
+        "fn h8_use(xs: Vec[i64]) -> i64 {\n"               # 15
+        "    let mut h8_alpha = h8_alpha()\n"              # 16: let mut + RHS before shadow
+        "    let a = h8_alpha\n"                           # 17: shadowed
+        "    for take h8_gamma in xs {\n"                  # 18: for take binder at loop depth
+        "        let _ = h8_gamma\n"                       # 19: shadowed inside loop
+        "    }\n"                                          # 20: loop binder pops here
+        "    let h8_gamma = h8_gamma()\n"                  # 21: RHS h8_gamma() found; LHS shadows after
+        "    let g = h8_gamma\n"                           # 22: shadowed
+        "    a + g + h8_beta(1) + h8_delta() + h8_ext_blk(0) + h8_multi(0)\n"  # 23
+        "}\n"                                              # 24
+        "struct NextImpl { x: i64 }\n"                     # 25
+        "impl NextImpl\n"                                  # 26: next-line `{` in impl (M4)
+        "{\n"                                              # 27
+        "    fn next_impl_method(self) -> i64 { self.x }\n"# 28
+        "}\n"                                              # 29
+    )
+    h8_other_uri = "file:///tmp/grace_lsp_h8_other.grace"
+    h8_other_src = (
+        "fn h8_alpha() -> i64 { 99 }\n"
+        "fn other_caller() -> i64 { h8_alpha() }\n"
+    )
+    for u, txt in ((h8_uri, h8_src), (h8_other_uri, h8_other_src)):
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1, "text": txt}},
+        }, compact=False)
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                break
+
+    # H8.1 + H8.4 + H8.6 + M4(cross-doc): h8_alpha must NOT leak from ext_decl,
+    # must find RHS of `let mut h8_alpha = h8_alpha()`, skip LHS/line 17, and NOT bleed into h8_other_uri!
+    r_alpha_all = ref_locs(70, h8_uri, {"line": 0, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_alpha_all] == [(h8_uri, 16, 23)], f"H8.1/4/6/M4 h8_alpha failed: {r_alpha_all}"
+    assert ref_locs(71, h8_uri, {"line": 16, "character": 14}, True) == [], "cursor on `let mut h8_alpha` LHS should be []"
+
+    # H8.2: `fn h8_beta(h8_beta: i64)` — cursor on fn name works; includeDeclaration controls line 2; body line 3 skipped.
+    r_beta_no = ref_locs(72, h8_uri, {"line": 2, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_beta_no] == [(h8_uri, 23, 12)], f"H8.2 h8_beta (no decl) failed: {r_beta_no}"
+    r_beta_inc = ref_locs(73, h8_uri, {"line": 2, "character": 3}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_beta_inc] == [(h8_uri, 2, 3), (h8_uri, 23, 12)], f"H8.2 h8_beta (inc decl) failed: {r_beta_inc}"
+    assert ref_locs(74, h8_uri, {"line": 2, "character": 12}, True) == [], "H8.2 cursor on self-named param should be []"
+
+    # H8.3: `extern "C" { fn h8_ext_blk(...) }` honors includeDeclaration: false vs true.
+    r_ext_no = ref_locs(75, h8_uri, {"line": 6, "character": 7}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_ext_no] == [(h8_uri, 23, 38)], f"H8.3 extern block (no decl) failed: {r_ext_no}"
+    r_ext_inc = ref_locs(76, h8_uri, {"line": 6, "character": 7}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_ext_inc] == [(h8_uri, 6, 7), (h8_uri, 23, 38)], f"H8.3 extern block (inc decl) failed: {r_ext_inc}"
+
+    # H8.4 + H8.5 + H8.6: `for take h8_gamma` pops after `}` at line 20; RHS of `let h8_gamma = h8_gamma()` on line 21 found; line 22 shadowed.
+    r_gamma_no = ref_locs(77, h8_uri, {"line": 8, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_gamma_no] == [(h8_uri, 21, 19)], f"H8.4/5/6 h8_gamma failed: {r_gamma_no}"
+
+    # H8.7: multi-line `fn h8_multi(\n h8_delta: i64,\n)` shadows line 11 & 13, pops at line 14, finds call at line 23.
+    r_delta_no = ref_locs(78, h8_uri, {"line": 9, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_delta_no] == [(h8_uri, 23, 25)], f"H8.7 multi-line param h8_delta failed: {r_delta_no}"
+    assert ref_locs(79, h8_uri, {"line": 11, "character": 5}, True) == [], "H8.7 cursor on multi-line param should be []"
+
+    # M4: `impl NextImpl\n{ fn next_impl_method ... }` exposes `next_impl_method` in workspace/symbol.
+    next_syms = ws_symbols(80, "next_impl_method")
+    assert any(s["name"] == "next_impl_method" and s["location"]["uri"] == h8_uri and
+               s["location"]["range"]["start"]["line"] == 28 for s in next_syms), (
+        f"M4 next-line impl brace missed method: {next_syms}"
+    )
+    print("ok: H8 (all 7 reference bugs) and M4 (next-line impl brace + cross-doc scoping) passed")
+
+    # 5. Regression: bodyless `extern "C" fn` parameter must NOT leak into a
+    #    following `test`, `handler`, or `extern "C" { ... }` block.
+    leak_uri = "file:///tmp/grace_lsp_bodyless_leak.grace"
+    leak_src = (
+        "fn alpha() -> i64 { 1 }\n"                         # 0
+        "extern \"C\" fn ext(alpha: i64) -> i64\n"          # 1: bodyless fn followed by test
+        "test \"t\" { let x = alpha() }\n"                  # 2: alpha() must NOT be shadowed
+        "extern \"C\" fn ext2(beta: i64) -> i64\n"          # 3: bodyless fn followed by extern block
+        "extern \"C\" {\n"                                  # 4
+        "    fn beta() -> i64\n"                            # 5: extern fn beta decl must NOT be shadowed
+        "}\n"                                               # 6
+        "extern \"C\" fn ext3(alpha: i64) -> i64\n"         # 7: bodyless fn followed by single-line extern block
+        "extern \"C\" { fn gamma() -> i64 }\n"              # 8
+        "fn use_all() -> i64 { alpha() + beta() + gamma() }\n"  # 9
+        "effect Ping { fn ping() -> i64 }\n"                # 10
+        "extern \"C\" fn ext4(alpha: i64) -> i64\n"         # 11: bodyless fn followed by handler block
+        "handler PingImpl for Ping {\n"                     # 12
+        "    fn ping() -> i64 { alpha() }\n"                # 13: alpha() must NOT be shadowed
+        "}\n"                                               # 14
+    )
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": leak_uri, "languageId": "grace", "version": 1, "text": leak_src}},
+    }, compact=False)
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == leak_uri:
+            break
+    else:
+        raise RuntimeError("no diagnostics published for bodyless-leak source")
+
+    r_leak_alpha_no = ref_locs(81, leak_uri, {"line": 0, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_alpha_no] == [
+        (leak_uri, 2, 19), (leak_uri, 9, 22), (leak_uri, 13, 23)
+    ], f"bodyless extern fn param leaked into test/extern/handler: {r_leak_alpha_no}"
+    r_leak_alpha_from_test = ref_locs(82, leak_uri, {"line": 2, "character": 20}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_alpha_from_test] == [
+        (leak_uri, 0, 3), (leak_uri, 2, 19), (leak_uri, 9, 22), (leak_uri, 13, 23)
+    ], f"cursor on alpha() inside test failed: {r_leak_alpha_from_test}"
+    assert ref_locs(83, leak_uri, {"line": 1, "character": 19}, True) == [], (
+        "cursor on bodyless extern fn parameter should still return []"
+    )
+    r_leak_beta_no = ref_locs(84, leak_uri, {"line": 5, "character": 8}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_beta_no] == [(leak_uri, 9, 32)], (
+        f"bodyless extern fn param leaked into extern block (no decl): {r_leak_beta_no}"
+    )
+    r_leak_beta_inc = ref_locs(85, leak_uri, {"line": 5, "character": 8}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_beta_inc] == [(leak_uri, 5, 7), (leak_uri, 9, 32)], (
+        f"bodyless extern fn param leaked into extern block (inc decl): {r_leak_beta_inc}"
+    )
+    r_leak_gamma_inc = ref_locs(86, leak_uri, {"line": 8, "character": 17}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_gamma_inc] == [(leak_uri, 8, 16), (leak_uri, 9, 41)], (
+        f"single-line extern block after bodyless extern fn failed: {r_leak_gamma_inc}"
+    )
+    print("ok: bodyless extern fn parameters did not leak into test, extern block, or handler")
 
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"

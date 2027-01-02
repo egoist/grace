@@ -107,6 +107,7 @@ static mut ML_RT_TRAP: i64 = 0
 static mut ML_RT_TRAP_AT: i64 = 0
 static mut ML_RT_TRAP_BT: i64 = 0
 static mut ML_RT_TRAP_BT_AT: i64 = 0
+static mut ML_RT_BT_ANCHOR_CONST: i64 = 0
 static mut ML_RT_ALLOC_STRUCT_SLOW: i64 = 0
 static mut ML_RT_ALLOC: i64 = 0
 static mut ML_RT_ARENA_PUSH: i64 = 0
@@ -468,6 +469,7 @@ fn ml_init_syms() {
     ML_RT_TRAP_AT = sym_intern_str("grace_trap_at")
     ML_RT_TRAP_BT = sym_intern_str("grace_trap_bt")
     ML_RT_TRAP_BT_AT = sym_intern_str("grace_trap_bt_at")
+    ML_RT_BT_ANCHOR_CONST = sym_intern_str("gm_std_rt_ualloc__BT_ANCHOR_STR")
     ML_RT_ALLOC_STRUCT_SLOW = sym_intern_str("grace_alloc_struct_slow")
     ML_RT_ALLOC = sym_intern_str("grace_alloc")
     ML_RT_ARENA_PUSH = sym_intern_str("grace_arena_push")
@@ -18268,7 +18270,15 @@ fn ml_emit_symbol_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64) -> i64 {
     let gid = ml_static_id_sym(mut ml, mut m, sym)
     if gid != -1 { return ml_load_slot(mut ml, mut m, ml_const_global(mut ml, mut m, gid), g_ml_static_mty.get_or(sym, MT_I64), 0) }
     let cnode = g_ml_const_str_sym.get_or(sym, -1)
-    if cnode >= 0 { return ml_const_ast_str0(mut ml, mut m, cnode) }
+    if cnode >= 0 {
+        if sym == ML_RT_BT_ANCHOR_CONST && g_ml_backtrace_policy != 0 {
+            if m.bt_anchor_ro_id < 0 {
+                m.bt_anchor_ro_id = mir_intern_str_unique(mut m, ast_str0(cnode))
+            }
+            return ml_emit_const_str_ro(mut ml, mut m, m.bt_anchor_ro_id)
+        }
+        return ml_const_ast_str0(mut ml, mut m, cnode)
+    }
     if g_ml_const_str_idx.contains(sym) {
         return ml_const_str(mut ml, mut m, ml_ce_str_get(ml, g_ml_const_str_idx.get_or(sym, 0)))
     }
@@ -22619,9 +22629,11 @@ pub fn mir_lower_module_sharded(
     while eri < init_ro {
         let h0 = master_m.rodata.slice_hash(master_m.ro_offs[eri], master_m.ro_lens[eri])
         ro_hashes.push(h0)
-        var sl0 = h0 & ht_mask0
-        while ro_ht[sl0] != 0 { sl0 = (sl0 + 1) & ht_mask0 }
-        ro_ht[sl0] = eri + 1
+        if eri != master_m.bt_anchor_ro_id {
+            var sl0 = h0 & ht_mask0
+            while ro_ht[sl0] != 0 { sl0 = (sl0 + 1) & ht_mask0 }
+            ro_ht[sl0] = eri + 1
+        }
         eri += 1
     }
 
@@ -22634,10 +22646,25 @@ pub fn mir_lower_module_sharded(
             let slot = w_ro_off[ww] + lro
             var gro = ro_map_flat[slot]
             if gro < 0 {
-                gro = mir_intern_ro_slice_fast(
-                    mut master_m, shards[ww].rodata, shards[ww].ro_offs[lro], shards[ww].ro_lens[lro],
-                    mut ro_ht, mut ro_hashes
-                )
+                if g_ml_backtrace_policy != 0 && lro == shards[ww].bt_anchor_ro_id {
+                    if master_m.bt_anchor_ro_id < 0 {
+                        let gro_id = master_m.ro_offs.len()
+                        let dst_off = master_m.rodata.len()
+                        let slen = shards[ww].ro_lens[lro]
+                        master_m.rodata.push_bytes_slice(shards[ww].rodata, shards[ww].ro_offs[lro], slen)
+                        master_m.rodata.push(0)
+                        master_m.ro_offs.push(dst_off)
+                        master_m.ro_lens.push(slen)
+                        ro_hashes.push(0)
+                        master_m.bt_anchor_ro_id = gro_id
+                    }
+                    gro = master_m.bt_anchor_ro_id
+                } else {
+                    gro = mir_intern_ro_slice_fast(
+                        mut master_m, shards[ww].rodata, shards[ww].ro_offs[lro], shards[ww].ro_lens[lro],
+                        mut ro_ht, mut ro_hashes
+                    )
+                }
                 ro_map_flat[slot] = gro
             }
             shards[ww].in_imm[iid] = gro

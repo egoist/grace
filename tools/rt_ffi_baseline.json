@@ -1,0 +1,866 @@
+{
+  "allowed_effect_terms": [
+    "fs.Read",
+    "fs.Write"
+  ],
+  "files": {
+    "std/rt_alloc.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_android_arm64.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "freeaddrinfo": "(i64) -> void",
+        "getaddrinfo": "(i64, i64, i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_arch_arm64.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_arch_wasm.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_arch_x64.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_calendar.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_common.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_core.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_darwin.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "__error": "() -> i64",
+        "__ulock_wait": "(i64, i64, i64, i64) -> i64",
+        "__ulock_wake": "(i64, i64, i64) -> i64",
+        "_exit": "(i64) -> void",
+        "arc4random_buf": "(i64, i64) -> void",
+        "clock_gettime_nsec_np": "(i64) -> i64",
+        "madvise": "(i64, i64, i64) -> i64",
+        "mmap": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "mprotect": "(i64, i64, i64) -> i64",
+        "munmap": "(i64, i64) -> i64",
+        "nanosleep": "(i64, i64) -> i64",
+        "pthread_attr_destroy": "(i64) -> i64",
+        "pthread_attr_init": "(i64) -> i64",
+        "pthread_attr_setstacksize": "(i64, i64) -> i64",
+        "pthread_create": "(i64, i64, i64, i64) -> i64",
+        "pthread_getspecific": "(i64) -> i64",
+        "pthread_join": "(i64, i64) -> i64",
+        "pthread_key_create": "(i64, i64) -> i64",
+        "pthread_setspecific": "(i64, i64) -> i64",
+        "pthread_threadid_np": "(i64, i64) -> i64",
+        "sched_yield": "() -> i64",
+        "write": "(i64, i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_darwin_abi.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_darwin_fs.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "_NSGetEnviron": "() -> i64",
+        "_NSGetExecutablePath": "(i64, i64) -> i64",
+        "__error": "() -> i64",
+        "__fcntl": "(i64, i64, i64) -> i64",
+        "__openat": "(i64, i64, i64, i64) -> i64",
+        "access": "(i64, i64) -> i64",
+        "chdir": "(i64) -> i64",
+        "chmod": "(i64, i64) -> i64",
+        "clock_gettime_nsec_np": "(i64) -> i64",
+        "close": "(i64) -> i64",
+        "closedir": "(i64) -> i64",
+        "dup": "(i64) -> i64",
+        "dup2": "(i64, i64) -> i64",
+        "execve": "(i64, i64, i64) -> i64",
+        "fdopendir": "(i64) -> i64",
+        "fstat": "(i64, i64) -> i64",
+        "fstatat": "(i64, i64, i64, i64) -> i64",
+        "fsync": "(i64) -> i64",
+        "ftruncate": "(i64, i64) -> i64",
+        "getcwd": "(i64, i64) -> i64",
+        "getenv": "(i64) -> i64",
+        "geteuid": "() -> i64",
+        "getpid": "() -> i64",
+        "getrlimit": "(i64, i64) -> i64",
+        "ioctl": "(i64, i64, ...) -> i64",
+        "isatty": "(i64) -> i64",
+        "kill": "(i64, i64) -> i64",
+        "link": "(i64, i64) -> i64",
+        "mkdir": "(i64, i64) -> i64",
+        "mkdirat": "(i64, i64, i64) -> i64",
+        "mkdtemp": "(i64) -> i64",
+        "pipe": "(i64) -> i64",
+        "poll": "(i64, i64, i64) -> i64",
+        "posix_spawn": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "posix_spawn_file_actions_addchdir_np": "(i64, i64) -> i64",
+        "posix_spawn_file_actions_adddup2": "(i64, i64, i64) -> i64",
+        "posix_spawn_file_actions_addopen": "(i64, i64, i64, i64, i64) -> i64",
+        "posix_spawn_file_actions_destroy": "(i64) -> i64",
+        "posix_spawn_file_actions_init": "(i64) -> i64",
+        "posix_spawnattr_destroy": "(i64) -> i64",
+        "posix_spawnattr_init": "(i64) -> i64",
+        "posix_spawnattr_setflags": "(i64, i64) -> i64",
+        "pread": "(i64, i64, i64, i64) -> i64",
+        "pwrite": "(i64, i64, i64, i64) -> i64",
+        "read": "(i64, i64, i64) -> i64",
+        "readdir": "(i64) -> i64",
+        "readlink": "(i64, i64, i64) -> i64",
+        "realpath": "(i64, i64) -> i64",
+        "rename": "(i64, i64) -> i64",
+        "setenv": "(i64, i64, i64) -> i64",
+        "setrlimit": "(i64, i64) -> i64",
+        "setsid": "() -> i64",
+        "signal": "(i64, i64) -> i64",
+        "symlink": "(i64, i64) -> i64",
+        "sysconf": "(i64) -> i64",
+        "tcgetattr": "(i64, i64) -> i64",
+        "tcsetattr": "(i64, i64, i64) -> i64",
+        "ttyname_r": "(i64, i64, i64) -> i64",
+        "unlinkat": "(i64, i64, i64) -> i64",
+        "unsetenv": "(i64) -> i64",
+        "waitpid": "(i64, i64, i64) -> i64",
+        "write": "(i64, i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_darwin_ios.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "freeaddrinfo": "(i64) -> void",
+        "getaddrinfo": "(i64, i64, i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_entropy.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_fs_sys_time.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_island.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_env_canvas_alpha_rect": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_circle": "(i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_clear": "(i64, i64, i64, i64) -> void",
+        "grace_env_canvas_glow": "(i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_line": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_rect": "(i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_round_rect": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_stroke_rect": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_text": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_text_i64": "(i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_canvas_text_right": "(i64, i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_attr": "(i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_class": "(i64, i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_fixed1": "(i64, i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_html": "(i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_i64": "(i64, i64, i64) -> void",
+        "grace_env_dom_set_style": "(i64, i64, i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_text": "(i64, i64, i64, i64) -> void",
+        "grace_env_dom_set_width_pct": "(i64, i64, i64) -> void",
+        "grace_env_log_i64": "(i64) -> void",
+        "grace_env_now_ms": "() -> i64",
+        "grace_wasm_slots": "() -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_json_write.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_linux.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_linux_arm64.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_linux_x64.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_net_darwin.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "__error": "() -> i64",
+        "__fcntl": "(i64, i64, i64) -> i64",
+        "__openat": "(i64, i64, i64, i64) -> i64",
+        "accept": "(i64, i64, i64) -> i64",
+        "bind": "(i64, i64, i64) -> i64",
+        "close": "(i64) -> i64",
+        "connect": "(i64, i64, i64) -> i64",
+        "fstat": "(i64, i64) -> i64",
+        "getpeername": "(i64, i64, i64) -> i64",
+        "getsockname": "(i64, i64, i64) -> i64",
+        "getsockopt": "(i64, i64, i64, i64, i64) -> i64",
+        "if_nametoindex": "(i64) -> i64",
+        "kevent": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "kqueue": "() -> i64",
+        "listen": "(i64, i64) -> i64",
+        "lseek": "(i64, i64, i64) -> i64",
+        "poll": "(i64, i64, i64) -> i64",
+        "read": "(i64, i64, i64) -> i64",
+        "recvfrom": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "sendfile": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "sendto": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "setsockopt": "(i64, i64, i64, i64, i64) -> i64",
+        "shutdown": "(i64, i64) -> i64",
+        "socket": "(i64, i64, i64) -> i64",
+        "unlink": "(i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_net_http.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_net_linux.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_net_web.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_net_windows.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "CertCloseStore": "(i64, i64) -> i64",
+        "CertEnumCertificatesInStore": "(i64, i64) -> i64",
+        "CertOpenSystemStoreA": "(i64, i64) -> i64",
+        "CloseHandle": "(i64) -> i64",
+        "CreateFileW": "(i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "CryptBinaryToStringA": "(i64, i64, i64, i64, i64) -> i64",
+        "DeleteFileW": "(i64) -> i64",
+        "GetFileInformationByHandle": "(i64, i64) -> i64",
+        "GetFileType": "(i64) -> i64",
+        "GetNetworkParams": "(i64, i64) -> i64",
+        "GetSystemDirectoryW": "(i64, i64) -> i64",
+        "NtCreateFile": "(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "ReadFile": "(i64, i64, i64, i64, i64) -> i64",
+        "SetFilePointerEx": "(i64, i64, i64, i64) -> i64",
+        "WSAGetLastError": "() -> i64",
+        "WSAPoll": "(i64, i64, i64) -> i64",
+        "WSASocketW": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "WSAStartup": "(i64, i64) -> i64",
+        "accept": "(i64, i64, i64) -> i64",
+        "bind": "(i64, i64, i64) -> i64",
+        "closesocket": "(i64) -> i64",
+        "connect": "(i64, i64, i64) -> i64",
+        "getpeername": "(i64, i64, i64) -> i64",
+        "getsockname": "(i64, i64, i64) -> i64",
+        "getsockopt": "(i64, i64, i64, i64, i64) -> i64",
+        "if_nametoindex": "(i64) -> i64",
+        "ioctlsocket": "(i64, i64, i64) -> i64",
+        "listen": "(i64, i64) -> i64",
+        "recv": "(i64, i64, i64, i64) -> i64",
+        "recvfrom": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "select": "(i64, i64, i64, i64, i64) -> i64",
+        "send": "(i64, i64, i64, i64) -> i64",
+        "sendto": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "setsockopt": "(i64, i64, i64, i64, i64) -> i64",
+        "shutdown": "(i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_posix_paths.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_sqlite_pager.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_sqlite_wal.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_str.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_swisstable.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_appkit.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "dlopen": "(i64, i64) -> i64",
+        "dlsym": "(i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_browser.grace": {
+      "effect_terms": [],
+      "exported_fns": {
+        "grace_web_fetch_done": "(mut NuiApp, i64, i64, i64) -> void"
+      },
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_dark": "() -> i64",
+        "grace_js_fetch": "(i64, i64, str, str, str, str) -> void"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_core.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_gtk.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "dlopen": "(i64, i64) -> i64",
+        "dlsym": "(i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_html.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_platform.grace": {
+      "effect_terms": [
+        "fs.Read",
+        "fs.Write"
+      ],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_reactive.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_router.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_rpc.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_ssr.grace": {
+      "effect_terms": [
+        "fs.Write"
+      ],
+      "exported_fns": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_ui_web.grace": {
+      "effect_terms": [],
+      "exported_fns": {
+        "grace_web_alloc": "(i64) -> i64",
+        "grace_web_click": "(i64) -> bool",
+        "grace_web_focus": "(i64) -> void",
+        "grace_web_frame": "(i64) -> bool",
+        "grace_web_free": "(i64) -> void",
+        "grace_web_hover": "(i64, bool) -> void",
+        "grace_web_input": "(i64, str) -> void",
+        "grace_web_key": "(str, str, i64, bool) -> void",
+        "grace_web_popstate": "(str, i64) -> void",
+        "grace_web_resize": "(i64, i64, f64) -> void",
+        "grace_web_scroll": "(i64, f64, f64) -> void",
+        "grace_web_slide": "(i64, f64) -> void",
+        "grace_web_submit": "(i64) -> void",
+        "grace_web_theme_changed": "(bool) -> void",
+        "grace_web_webview_msg": "(i64, str) -> void"
+      },
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_clipboard_set": "(str) -> void",
+        "grace_js_commit": "(str, str) -> void",
+        "grace_js_focus": "(i64) -> void",
+        "grace_js_history": "(str, i64, bool, bool, f64, f64) -> void",
+        "grace_js_meta": "(str, str, bool) -> void",
+        "grace_js_open_url": "(str) -> i64",
+        "grace_js_viewport": "(i64) -> f64",
+        "grace_js_webview_cmd": "(str, str, str, str) -> void"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_web.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_exit": "(i64) -> void",
+        "grace_js_monotonic_ns": "() -> i64",
+        "grace_js_random": "(i64, i64) -> i64",
+        "grace_js_read": "(str, i64, i64) -> i64",
+        "grace_js_unix_ms": "() -> i64",
+        "grace_js_write": "(i64, i64, i64) -> i64",
+        "grace_wasm_memory_grow": "(i64) -> i64",
+        "grace_wasm_memory_size": "() -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_windows.grace": {
+      "effect_terms": [],
+      "exported_fns": {
+        "grace_rt_exit": "(i64) -> void"
+      },
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "BCryptGenRandom": "(i64, i64, i64, i64) -> i64",
+        "CloseHandle": "(i64) -> i64",
+        "CommandLineToArgvW": "(i64, i64) -> i64",
+        "CreateThread": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "DiscardVirtualMemory": "(i64, i64) -> i64",
+        "ExitProcess": "(i64) -> void",
+        "FreeEnvironmentStringsW": "(i64) -> i64",
+        "GetCommandLineW": "() -> i64",
+        "GetConsoleMode": "(i64, i64) -> i64",
+        "GetConsoleOutputCP": "() -> i64",
+        "GetCurrentThreadId": "() -> i64",
+        "GetEnvironmentStringsW": "() -> i64",
+        "GetLastError": "() -> i64",
+        "GetStdHandle": "(i64) -> i64",
+        "LocalFree": "(i64) -> i64",
+        "MultiByteToWideChar": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "QueryPerformanceCounter": "(i64) -> i64",
+        "QueryPerformanceFrequency": "(i64) -> i64",
+        "SetConsoleMode": "(i64, i64) -> i64",
+        "SetConsoleOutputCP": "(i64) -> i64",
+        "Sleep": "(i64) -> void",
+        "SwitchToThread": "() -> i64",
+        "VirtualAlloc": "(i64, i64, i64, i64) -> i64",
+        "VirtualFree": "(i64, i64, i64) -> i64",
+        "VirtualProtect": "(i64, i64, i64, i64) -> i64",
+        "WaitForSingleObject": "(i64, i64) -> i64",
+        "WaitOnAddress": "(i64, i64, i64, i64) -> i64",
+        "WakeByAddressAll": "(i64) -> void",
+        "WakeByAddressSingle": "(i64) -> void",
+        "WideCharToMultiByte": "(i64, i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "WriteFile": "(i64, i64, i64, i64, i64) -> i64",
+        "grace_win_thread_start": "() -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    },
+    "std/rt_windows_fs.grace": {
+      "effect_terms": [],
+      "exported_fns": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "kind": "block",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "fn_def",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "fn_def",
+          "library": null,
+          "link_libs": [],
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {
+        "console_close_handler": "(i64) -> i64",
+        "console_ctrl_handler": "(i64) -> i64"
+      },
+      "extern_c_symbols": {
+        "AssignProcessToJobObject": "(i64, i64) -> i64",
+        "CloseHandle": "(i64) -> i64",
+        "CopyFileW": "(i64, i64, i64) -> i64",
+        "CreateDirectoryW": "(i64, i64) -> i64",
+        "CreateFileW": "(i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "CreateHardLinkW": "(i64, i64, i64) -> i64",
+        "CreateJobObjectW": "(i64, i64) -> i64",
+        "CreatePipe": "(i64, i64, i64, i64) -> i64",
+        "CreateProcessW": "(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "DeleteFileW": "(i64) -> i64",
+        "DeleteProcThreadAttributeList": "(i64) -> void",
+        "DuplicateHandle": "(i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "FindClose": "(i64) -> i64",
+        "FindFirstFileW": "(i64, i64) -> i64",
+        "FindNextFileW": "(i64, i64) -> i64",
+        "FlushFileBuffers": "(i64) -> i64",
+        "FreeEnvironmentStringsW": "(i64) -> i64",
+        "GetActiveProcessorCount": "(i64) -> i64",
+        "GetConsoleMode": "(i64, i64) -> i64",
+        "GetConsoleOutputCP": "() -> i64",
+        "GetConsoleScreenBufferInfo": "(i64, i64) -> i64",
+        "GetCurrentDirectoryW": "(i64, i64) -> i64",
+        "GetCurrentProcessId": "() -> i64",
+        "GetEnvironmentStringsW": "() -> i64",
+        "GetEnvironmentVariableW": "(i64, i64, i64) -> i64",
+        "GetExitCodeProcess": "(i64, i64) -> i64",
+        "GetFileAttributesExW": "(i64, i64, i64) -> i64",
+        "GetFileAttributesW": "(i64) -> i64",
+        "GetFileInformationByHandle": "(i64, i64) -> i64",
+        "GetFileSizeEx": "(i64, i64) -> i64",
+        "GetFileType": "(i64) -> i64",
+        "GetFinalPathNameByHandleW": "(i64, i64, i64, i64) -> i64",
+        "GetFullPathNameW": "(i64, i64, i64, i64) -> i64",
+        "GetLastError": "() -> i64",
+        "GetModuleFileNameW": "(i64, i64, i64) -> i64",
+        "GetNumberOfConsoleInputEvents": "(i64, i64) -> i64",
+        "GetStdHandle": "(i64) -> i64",
+        "GetSystemTimeAsFileTime": "(i64) -> void",
+        "GetTempPathW": "(i64, i64) -> i64",
+        "InitializeProcThreadAttributeList": "(i64, i64, i64, i64) -> i64",
+        "LockFileEx": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "MoveFileExW": "(i64, i64, i64) -> i64",
+        "OpenProcess": "(i64, i64, i64) -> i64",
+        "PeekNamedPipe": "(i64, i64, i64, i64, i64, i64) -> i64",
+        "ReadConsoleInputW": "(i64, i64, i64, i64) -> i64",
+        "ReadConsoleW": "(i64, i64, i64, i64, i64) -> i64",
+        "ReadFile": "(i64, i64, i64, i64, i64) -> i64",
+        "RemoveDirectoryW": "(i64) -> i64",
+        "ResumeThread": "(i64) -> i64",
+        "SetConsoleCtrlHandler": "(i64, i64) -> i64",
+        "SetConsoleMode": "(i64, i64) -> i64",
+        "SetConsoleOutputCP": "(i64) -> i64",
+        "SetCurrentDirectoryW": "(i64) -> i64",
+        "SetEnvironmentVariableW": "(i64, i64) -> i64",
+        "SetFileInformationByHandle": "(i64, i64, i64, i64) -> i64",
+        "SetStdHandle": "(i64, i64) -> i64",
+        "TerminateJobObject": "(i64, i64) -> i64",
+        "TerminateProcess": "(i64, i64) -> i64",
+        "UnlockFileEx": "(i64, i64, i64, i64, i64) -> i64",
+        "UpdateProcThreadAttribute": "(i64, i64, i64, i64, i64, i64, i64) -> i64",
+        "WaitForMultipleObjects": "(i64, i64, i64, i64) -> i64",
+        "WaitForSingleObject": "(i64, i64) -> i64",
+        "WriteFile": "(i64, i64, i64, i64, i64) -> i64"
+      },
+      "extern_structs": [],
+      "link_libs": []
+    }
+  },
+  "schema": "grace-rt-ffi-baseline/v2",
+  "version": 2
+}

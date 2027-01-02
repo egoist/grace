@@ -109,7 +109,7 @@ test "grace audit --strict-prod enforces explicit production guardrails" {
     defer { let _ = fs.remove_all(dir) }
     let gbin = grace_bin()
     let cache = fs.path_join(dir, "cache")
-    let good = "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n    deps: {}\n}\n"
+    let good = "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n    revocation: .OCSPStaplingCRL\n    deps: {}\n}\n"
     setup_app(dir, good, "fn main() -> i64 { 0 }\n")
 
     var audit_args = StrVec.new()
@@ -120,6 +120,8 @@ test "grace audit --strict-prod enforces explicit production guardrails" {
     assert r_ok.code == 0, str.concat(r_ok.err, r_ok.out)
     assert str.contains(r_ok.out, "arith: .Trap"), r_ok.out
     assert str.contains(r_ok.out, "hash: .Secure"), r_ok.out
+    assert str.contains(r_ok.out, "revocation: .OCSPStaplingCRL"), r_ok.out
+    assert str.contains(r_ok.err, "hint[revocation_policy]"), r_ok.err
 
     let _ = fs.write_text(fs.path_join(dir, "package.grace"),
         "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n}\n")
@@ -241,6 +243,12 @@ test "strict manifest schema rejects trailing garbage, enum typos, anonymous roo
     bad_manifests.push("Package { name: \"app\", hash: .Secuer }\n")
     bad_manifests.push("Package { name: \"app\", ffi: .Bogus }\n")
     bad_manifests.push("Package { name: \"app\", ffi: .TrustedNative }\n")
+    // Invalid revocation enum variants fail closed with error[manifest_parse]
+    bad_manifests.push("Package { name: \"app\", revocation: .OCSP }\n")
+    bad_manifests.push("Package { name: \"app\", revocation: .CRL }\n")
+    bad_manifests.push("Package { name: \"app\", revocation: .NoneCRL }\n")
+    bad_manifests.push("Package { name: \"app\", revocation: \"None\" }\n")
+    bad_manifests.push("Package { name: \"app\", revocation: 1 }\n")
     // Anonymous root and wrong root type
     bad_manifests.push("{ name: \"app\" }\n")
     bad_manifests.push("Dep { path: \"../x\" }\n")
@@ -386,4 +394,77 @@ test "hash: .Secure catches generic, qualified, and aliased std containers, allo
     let r_par = run_cmd(gbin, dir, cache, mk_args("check", "src/main.grace"))
     assert r_par.code != 0, r_par.out
     assert str.contains(r_par.err, "insecure_hash_default"), r_par.err
+}
+
+test "manifest revocation policy: legal values, fail-closed enum validation, and strict-prod gap diagnostics" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_prod_revocation_", str.from_i64(sys.pid())))
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(dir, "cache")
+    let plain_src = "fn main() -> i64 { 0 }\n"
+    let tls_src = "use std.tls\nfn main() -> i64 { let _ = tls.TlsConfig.default(); 0 }\n"
+    let base = "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n"
+
+    var audit_args = StrVec.new()
+    audit_args.push("audit")
+    audit_args.push("src/main.grace")
+    audit_args.push("--strict-prod")
+
+    // For programs using std.tls/std.http, BOTH omitted `revocation:` and explicit `.None`
+    // fail closed under `--strict-prod` (omitting never bypasses the guardrail).
+    setup_app(dir, base + "revocation: .None\n}\n", tls_src)
+    let r_tls_none = run_cmd(gbin, dir, cache, audit_args)
+    assert r_tls_none.code != 0, r_tls_none.out
+    assert str.contains(r_tls_none.out, "revocation: .None"), r_tls_none.out
+    assert str.contains(r_tls_none.err, "error[strict_prod]:"), r_tls_none.err
+    assert str.contains(r_tls_none.err, "revocation: .OCSPStapling | .OCSPStaplingCRL"), r_tls_none.err
+    assert str.contains(r_tls_none.err, "hint[revocation_policy]"), r_tls_none.err
+
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), base + "}\n")
+    let r_tls_omit = run_cmd(gbin, dir, cache, audit_args)
+    assert r_tls_omit.code != 0, r_tls_omit.out
+    assert str.contains(r_tls_omit.out, "revocation: .None"), r_tls_omit.out
+    assert str.contains(r_tls_omit.err, "error[strict_prod]:"), r_tls_omit.err
+    assert str.contains(r_tls_omit.err, "revocation: .OCSPStapling | .OCSPStaplingCRL"), r_tls_omit.err
+
+    // Default `.None` costs nothing in normal check/run (no audit gate)
+    let r_chk = run_cmd(gbin, dir, cache, mk_args("check", "src/main.grace"))
+    assert r_chk.code == 0, str.concat(r_chk.err, r_chk.out)
+
+    // Both opt-in policies satisfy strict-prod for TLS programs and are reported by audit
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), base + "revocation: .OCSPStapling\n}\n")
+    let r_stapling = run_cmd(gbin, dir, cache, audit_args)
+    assert r_stapling.code == 0, str.concat(r_stapling.err, r_stapling.out)
+    assert str.contains(r_stapling.out, "revocation: .OCSPStapling"), r_stapling.out
+    assert str.contains(r_stapling.err, "hint[revocation_policy]"), r_stapling.err
+
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), base + "revocation: .OCSPStaplingCRL\n}\n")
+    let r_crl = run_cmd(gbin, dir, cache, audit_args)
+    assert r_crl.code == 0, str.concat(r_crl.err, r_crl.out)
+    assert str.contains(r_crl.out, "revocation: .OCSPStaplingCRL"), r_crl.out
+    assert str.contains(r_crl.err, "with_crl_der"), r_crl.err
+
+    // For non-TLS programs, omitted and explicit `.None` behave consistently (zero cost, non-fatal hint)
+    let _ = fs.write_text(fs.path_join(dir, "src/main.grace"), plain_src)
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), base + "}\n")
+    let r_plain_omit = run_cmd(gbin, dir, cache, audit_args)
+    assert r_plain_omit.code == 0, str.concat(r_plain_omit.err, r_plain_omit.out)
+    assert str.contains(r_plain_omit.out, "revocation: .None"), r_plain_omit.out
+    assert str.contains(r_plain_omit.err, "hint[revocation_policy]"), r_plain_omit.err
+
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), base + "revocation: .None\n}\n")
+    let r_plain_none = run_cmd(gbin, dir, cache, audit_args)
+    assert r_plain_none.code == 0, str.concat(r_plain_none.err, r_plain_none.out)
+    assert str.contains(r_plain_none.out, "revocation: .None"), r_plain_none.out
+    assert str.contains(r_plain_none.err, "hint[revocation_policy]"), r_plain_none.err
+
+    // Illegal revocation enum values fail closed on every command
+    let bad = base + "revocation: .CRLActive\n}\n"
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), bad)
+    let r_bad = run_cmd(gbin, dir, cache, mk_args("check", "src/main.grace"))
+    assert r_bad.code != 0, r_bad.out
+    assert str.contains(r_bad.err, "manifest_parse"), r_bad.err
+    assert str.contains(r_bad.err, "revocation"), r_bad.err
+    let r_bad_aud = run_cmd(gbin, dir, cache, mk_args("audit", "src/main.grace"))
+    assert r_bad_aud.code != 0 && str.contains(r_bad_aud.err, "manifest_parse"), r_bad_aud.err
 }

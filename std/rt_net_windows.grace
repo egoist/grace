@@ -2,6 +2,9 @@
 //! SOCKET and HANDLE are pointer-sized. Winsock int results use only EAX.
 use std.str
 use std.rt_os.*
+// Explicit Win32 ABI helpers in addition to the `std.rt_os` platform alias so
+// this file also type-checks when linted on a non-Windows host.
+use std.rt_windows.{win_i32, win_u32, win_wcslen, win_utf8_to_utf16, win_utf16_to_utf8}
 use std.rt_common.*
 use std.rt_alloc.*
 
