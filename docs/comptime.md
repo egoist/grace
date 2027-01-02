@@ -165,6 +165,7 @@ Grace supports pure staged metaprogramming built on top of `comptime`:
       n
   }
   ```
+  The concrete struct argument is resolved at the generic instantiation site, so the generic function may live in a different module from the struct (including when both modules declare a type with the same short name). Qualified iterator forms such as `Type.fields(models.Model)` resolve through module aliases; non-public or unresolved types fail closed. `Type.fields(...)` is a `comptime for` iterator, not a general runtime expression.
 - **Declarative `@derive(...)`:** Built-in derives for `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Display`, `Default`, `Json`, `Pack`, `SoA` (synthesizing columnar `<Name>SoA` structs), and `Abi.C`.
 - **`@derive(Clone)`** makes a `clone` that copies every field or payload deeply: vectors, maps, `Option`s, tuples, and other structs and enums with a `clone`. A field whose type owns something but has no `clone` is `error[missing_clone]`. It also works on generic types (`@derive(Clone) struct Page[T] { rows: Vec[T] }`); the other derives need a type without parameters. See [Copying a Value](./ownership.html#copying-a-value-with-clone).
 - **User-defined `@tag_literal("...")` & `.rodata` regex bytecode:** Custom compile-time tagged string handlers plus zero-alloc `.rodata` regex bytecode matching for `re"...".is_match(s)`.

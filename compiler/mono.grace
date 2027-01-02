@@ -440,6 +440,32 @@ fn mono_resolve_decl_for_ty(ty: i64, cur_mod: i64) -> i64 {
     -1
 }
 
+// Resolves a monomorphized concrete type argument `sub` to its declaring
+// `NK_STRUCT` node and registers a collision-free import alias in `cur_mod`
+// (the generic's defining module). Post-mono `comptime for Type.fields(T)`
+// expansion resolves the rewritten path in `cur_mod`, so carrying only the
+// short name loses cross-module identity. Fail-closed on unresolved,
+// non-struct, or non-public cross-module types.
+fn mono_refl_path_for_ty(sub: i64, cur_mod: i64) -> i64 {
+    if sub < 0 || g_n_kind[sub] != NK_TY_PATH { return -1 }
+    let decl = mono_resolve_decl_for_ty(sub, cur_mod)
+    if decl < 0 || g_n_kind[decl] != NK_STRUCT { return -1 }
+    let dmod = g_n_mod[decl]
+    let dsym = g_n_sym0[decl]
+    if dmod < 0 || dsym <= 0 { return -1 }
+    if dmod != cur_mod && g_mod_is_std[dmod] == 0 {
+        let mp = mod_resolve_member_pure(dmod, dsym)
+        if mp.nid != decl || mp.rpub == 0 { return -1 }
+    }
+    let aname = str.concat("__refl_", str.concat(str.from_i64(cur_mod),
+        str.concat("_", str.concat(str.from_i64(dmod), str.concat("_", sym_str(dsym))))))
+    let asym = sym_intern_str(aname)
+    mod_add_sym_import_sym(cur_mod, asym, dmod, dsym)
+    let res = mod_resolve_local_pure(cur_mod, asym)
+    if res.nid != decl || res.rmod != dmod { return -1 }
+    ast_new_sym(NK_PATH, g_n_start[sub], g_n_end[sub], 0, 0, 0, 0, asym, dsym)
+}
+
 fn mono_resolve_trait_for_ty(ty: i64, cur_mod: i64) -> i64 {
     if ty < 0 { return -1 }
     let full_sym: i64 = g_n_sym0[ty]
@@ -3638,9 +3664,11 @@ fn mono_clone_expr(e: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty: i6
         // Post-monomorphization generic reflection: `T.fields` -> `ConcreteStruct.fields`
         if base >= 0 && g_n_kind[base] == NK_PATH && str.eq(sym_str(fsym), "fields") && snames.len() > 0 {
             let sub = mono_sub_lookup(g_n_sym0[base], snames, stys)
-            if sub >= 0 && g_n_kind[sub] == NK_TY_PATH {
-                let cbase = ast_new_sym(NK_PATH, g_n_start[base], g_n_end[base], 0, 0, 0, 0, g_n_sym1[sub], g_n_sym1[sub])
-                return ast_new_sym(NK_FIELD_ACCESS, st, en, cbase, 0, 0, 0, fsym, 0)
+            if sub >= 0 {
+                let cbase = mono_refl_path_for_ty(sub, cur_mod)
+                if cbase >= 0 {
+                    return ast_new_sym(NK_FIELD_ACCESS, st, en, cbase, 0, 0, 0, fsym, 0)
+                }
             }
         }
         let nbase = mono_clone_expr(base, cur_mod, snames, stys, -1)
@@ -4118,14 +4146,16 @@ fn mono_clone_expr(e: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty: i6
             let av0 = g_n_i0[a0]
             if av0 >= 0 && g_n_kind[av0] == NK_PATH {
                 let sub = mono_sub_lookup(g_n_sym0[av0], snames, stys)
-                if sub >= 0 && g_n_kind[sub] == NK_TY_PATH {
-                    let nr0 = ast_new_sym(NK_PATH, g_n_start[r], g_n_end[r], 0, 0, 0, 0, g_n_sym0[r], g_n_sym1[r])
-                    let ca = ast_new_sym(NK_PATH, g_n_start[av0], g_n_end[av0], 0, 0, 0, 0, g_n_sym1[sub], g_n_sym1[sub])
-                    var fk = Vec.with_capacity(1)
-                    fk.push(ast_new_sym(NK_ARG, g_n_start[a0], g_n_end[a0], ca, PM_READ, 0, 0, 0, 0))
-                    let mc = ast_new_sym(NK_METHOD_CALL, st, en, nr0, 0, 0, 0, msym, 0)
-                    ast_set_children(mc, fk)
-                    return mc
+                if sub >= 0 {
+                    let ca = mono_refl_path_for_ty(sub, cur_mod)
+                    if ca >= 0 {
+                        let nr0 = ast_new_sym(NK_PATH, g_n_start[r], g_n_end[r], 0, 0, 0, 0, g_n_sym0[r], g_n_sym1[r])
+                        var fk = Vec.with_capacity(1)
+                        fk.push(ast_new_sym(NK_ARG, g_n_start[a0], g_n_end[a0], ca, PM_READ, 0, 0, 0, 0))
+                        let mc = ast_new_sym(NK_METHOD_CALL, st, en, nr0, 0, 0, 0, msym, 0)
+                        ast_set_children(mc, fk)
+                        return mc
+                    }
                 }
             }
         }

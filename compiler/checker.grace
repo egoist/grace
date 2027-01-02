@@ -2209,7 +2209,16 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
             let dot = str.find(full, ".")
             if dot > 0 {
                 let alias = str.slice(full, 0, dot)
-                let tmod = mod_resolve_alias(c.cur_mod, alias)
+                var tmod = mod_resolve_alias(c.cur_mod, alias)
+                // A qualified type nested inside a generic instantiation may be
+                // checked while `cur_mod` is the generic's defining module. The
+                // node's own module is the one whose source text contains this
+                // path, so its `use` aliases are in scope here too; still fail
+                // closed if neither module imports `alias`.
+                let src_mod: i64 = g_n_mod[ty]
+                if tmod < 0 && src_mod >= 0 && src_mod != c.cur_mod {
+                    tmod = mod_resolve_alias(src_mod, alias)
+                }
                 let st: i64 = g_n_start[ty]
                 let en: i64 = g_n_end[ty]
                 if tmod < 0 {

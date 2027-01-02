@@ -634,6 +634,16 @@ fn cf_resolve_type_expr(e: i64, mid: i64) -> i64 {
     if k == NK_PATH {
         let sym: i64 = g_n_sym0[e]
         g_cf_err_tname = sym_str(sym)
+        let dot = sym_find_dot(sym)
+        if dot > 0 {
+            let tmod = mod_resolve_alias_sym(mid, sym_prefix_sym(sym, dot))
+            if tmod < 0 { return -1 }
+            let nid = mod_resolve_member_sym(tmod, g_n_sym1[e])
+            if nid >= 0 && g_n_kind[nid] == NK_TYPE_ALIAS {
+                return drv_resolve_type_item(g_n_i0[nid], tmod, 0)
+            }
+            return nid
+        }
         let nid = mod_resolve_local_sym(mid, sym)
         if nid >= 0 && g_n_kind[nid] == NK_TYPE_ALIAS {
             return drv_resolve_type_item(g_n_i0[nid], g_res_mod, 0)
@@ -1013,7 +1023,9 @@ fn cf_clone_node(id: i64) -> i64 {
         return ast_new_sym(NK_FIELD_ACCESS, st, en, cf_clone_node(i0), 0, 0, 0, s0, s1)
     }
 
-    // 3. Fold `TypeName.fields.len()` / `Type.fields(TypeName).len()` -> integer literal
+    // 3. Fold a resolved `fields` iterator `.len()` -> integer literal when
+    //    reached during comptime expansion (`Type.fields(...)` is only a
+    //    `comptime for` iterator, not a general expression).
     if k == NK_METHOD_CALL && s0 == SYM_LEN && ast_clen(id) == 0 {
         let sn = cf_resolve_fields_iter(i0, g_cf_cur_mod)
         if sn >= 0 { return d_lit_int(ast_clen(sn), st, en) }
