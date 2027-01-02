@@ -338,6 +338,11 @@ static mut g_ml_reads: HashMap          = 0 // name -> 1 when no function of tha
 static mut g_ml_text_use: HashMap       = 0 // name -> TEXT_* of the functions with that name, plus 1
 static mut g_ml_text_fn: HashMap        = 0 // function -> the same for that one alone
 static mut g_ml_text_rounds: i64        = 0
+static mut g_tu_on: i64 = 0
+static mut g_tu_ix: HashMap = 0
+static mut g_tu_base: Vec[i64] = 0
+static mut g_tu_lo: Vec[i64] = 0
+static mut g_tu_calls: Vec[i64] = 0
 static mut g_ml_fn_syms: Vec[i64]       = 0 // the names of `g_ml_own_fns`
 static mut g_ml_copy_fields: HashMap    = 0 // field name -> 1 when every field of that name copies the text put in it, else 2
 static mut g_ml_fn_lit_ret: HashMap     = 0 // functions that return text they made, or a literal
@@ -13720,8 +13725,9 @@ fn ml_find_text_use(mut ml: MlCtx) {
     let mid = ml.cur_mod
     g_ml_text_use.clear()
     g_ml_text_fn.clear()
-    for n in 0..g_n_kind.len() {
-        if g_n_kind[n] != NK_FIELD || g_ml_text_rounds > 0 { continue }
+    if g_ml_text_rounds == 0 { g_tu_ix = HashMap.with_capacity(1024); g_tu_base = Vec[i64].new(); g_tu_lo = Vec[i64].new(); g_tu_calls = Vec[i64].new() }
+    for n in 0..(if g_ml_text_rounds > 0 { 0 } else { g_n_kind.len() }) {
+        if g_n_kind[n] != NK_FIELD { continue }
         ml.cur_mod = g_n_mod[n]
         let copies = ml_lk_copies_text(ml_infer_type_node_kind(mut ml, g_n_i0[n])) && g_ml_copy_fields.get_or(g_n_sym0[n], 1) == 1
         g_ml_copy_fields.insert(g_n_sym0[n], if copies { 1 } else { 2 })
@@ -13751,12 +13757,26 @@ fn ml_find_text_use(mut ml: MlCtx) {
             let had = g_ml_text_fn.get_or(f, 0)
             if had > TEXT_KEEP { continue }
             ml.cur_mod = g_n_mod[f]
-            names.clear()
-            for i in 0..ast_clen(f) { let p = ast_child(f, i); if ml_text_param(mut ml, f, p) { names.push(g_n_sym0[p]) } }
-            var u = ml_text_use(mut ml, f, g_n_i2[f], mut names)
-            var n = 0
-            while n != names.len() && u < TEXT_KEEP { n = names.len(); u = ml_text_use(mut ml, f, g_n_i2[f], mut names) }
-            if ml_is_text_of(g_n_i2[f], names) { u = TEXT_KEEP }
+            var ix = g_tu_ix.get_or(f, -1)
+            if ix < 0 {
+                names.clear()
+                for i in 0..ast_clen(f) { let p = ast_child(f, i); if ml_text_param(mut ml, f, p) { names.push(g_n_sym0[p]) } }
+                ix = g_tu_base.len()
+                g_tu_ix.insert(f, ix)
+                let lo = g_tu_calls.len()
+                g_tu_lo.push(lo)
+                g_tu_on = 1
+                var s = ml_text_use(mut ml, f, g_n_i2[f], mut names)
+                var n = 0
+                while n != names.len() && s < TEXT_KEEP { n = names.len(); g_tu_calls.truncate(lo); s = ml_text_use(mut ml, f, g_n_i2[f], mut names) }
+                if ml_is_text_of(g_n_i2[f], names) { s = TEXT_KEEP }
+                g_tu_on = 0
+                g_tu_base.push(s)
+            }
+            var u: i64 = g_tu_base[ix]
+            var ci: i64 = g_tu_lo[ix]
+            let ce = if ix + 1 < g_tu_lo.len() { g_tu_lo[ix + 1] } else { g_tu_calls.len() }
+            while ci < ce && u < TEXT_KEEP { u = ml_max(u, ml_call_text_use(mut ml, f, g_tu_calls[ci])); ci += 1 }
             if u == TEXT_RT && ml_callee_only_reads(mut ml, syms.get_or(f, 0)) { u = TEXT_READ }
             if u + 1 > had {
                 g_ml_text_fn.insert(f, u + 1)
@@ -13836,6 +13856,7 @@ fn ml_text_use(mut ml: MlCtx, f: i64, e: i64, mut names: Vec[i64]) -> i64 {
             if ml_is_text_of(v, names) { given = true }
             u = ml_max(u, ml_text_use(mut ml, f, v, mut names))
         }
+        if given && g_tu_on != 0 { g_tu_calls.push(e); return u }
         return if given && u < TEXT_KEEP { ml_max(u, ml_call_text_use(mut ml, f, e)) } else { u }
     }
     if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR || k == NK_BLOCK {
