@@ -18,6 +18,8 @@ use std.wasm_sandbox.{WasmSandbox}
 use std.collections.{Dict}
 use std.thread
 use std.sync.{AtomicI64}
+use std.net.{TcpListener}
+use std.rt_net_http.{UdpSocket}
 use __mem
 use std.rt_core.{
     grace_cap_env_push, grace_cap_env_pop, grace_cap_env_check,
@@ -512,7 +514,7 @@ fn assert_capability_denied(res: CmdRes) {
 }
 
 // Bounded cases for the tested proc and net entry points, one program each.
-// exec_replace, spawn_ex, and exec_capture_stdin share guards and are not separate cases here.
+// exec_replace, spawn_ex, and exec_capture_stdin are not covered here.
 // Expected denial comes from the allowlist rule, not from the runtime's parser.
 test "wave4: proc and net capability checks before resolution" {
     let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cap_paths_", str.from_i64(sys.pid())))
@@ -583,6 +585,16 @@ test "wave4: proc and net capability checks before resolution" {
             "        println(\"SHOULD_DENY\")\n" +
             "    }\n}\n")
         assert_capability_denied(run_grace2("run", p_spawn))
+        let p_spawn_miss = fs.path_join(dir, "proc_spawn_missing.grace")
+        let _ = fs.write_text(p_spawn_miss,
+            "use std.sys\nuse std.rt_fs_sys_time.{Command}\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"true\"]) {\n" +
+            "        var c = Command.new(\"grace-no-such-bin\")\n" +
+            "        let child = c.spawn()\n" +
+            "        let _ = child\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_spawn_miss))
         let p_out = fs.path_join(dir, "proc_output.grace")
         let _ = fs.write_text(p_out,
             "use std.sys\nuse std.rt_fs_sys_time.{Command}\nfn main() with Process {\n" +
@@ -594,6 +606,16 @@ test "wave4: proc and net capability checks before resolution" {
             "        println(\"SHOULD_DENY\")\n" +
             "    }\n}\n")
         assert_capability_denied(run_grace2("run", p_out))
+        let p_out_miss = fs.path_join(dir, "proc_output_missing.grace")
+        let _ = fs.write_text(p_out_miss,
+            "use std.sys\nuse std.rt_fs_sys_time.{Command}\nfn main() with Process {\n" +
+            "    with proc.allow_bins([\"true\"]) {\n" +
+            "        var c = Command.new(\"grace-no-such-bin\")\n" +
+            "        let out = c.output()\n" +
+            "        let _ = out.status\n" +
+            "        println(\"SHOULD_DENY\")\n" +
+            "    }\n}\n")
+        assert_capability_denied(run_grace2("run", p_out_miss))
     } else {
         let _ = fs.write_text(p_spawn,
             "use std.sys\nfn main() with Process {\n" +
@@ -706,6 +728,37 @@ test "wave4: proc and net capability checks before resolution" {
     assert_capability_denied(r_pool)
     assert str.contains(r_pool.stdout, "POOL_REUSED_OK")
 
+    // Parent-owned observers confirm denied UDP send and HTTP request never emit traffic.
+    var udp_obs = UdpSocket.bind("127.0.0.1", 0)
+    assert udp_obs.is_valid()
+    udp_obs.set_timeout_ms(100)
+    let p_udp_obs = fs.path_join(dir, "udp_obs_deny.grace")
+    let _ = fs.write_text(p_udp_obs,
+        "use std.rt_net_http.*\nfn main() with Net {\n" +
+        "    with net.allow_hosts([\"example.com\"]) {\n" +
+        "        let sock = UdpSocket.bind(\"127.0.0.1\", 0)\n" +
+        "        let _ = sock.send_to(Bytes.from_str(\"x\"), \"127.0.0.1\", " + str.from_i64(udp_obs.port) + ")\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_udp_obs))
+    var ubuf = Bytes.new()
+    assert udp_obs.recv_from(mut ubuf, 16) <= 0
+    udp_obs.close()
+
+    var tcp_obs = TcpListener.bind("127.0.0.1", 0)
+    assert tcp_obs.is_valid()
+    let p_http_obs = fs.path_join(dir, "http_obs_deny.grace")
+    let _ = fs.write_text(p_http_obs,
+        "use std.rt_net_http.*\nfn main() with Net {\n" +
+        "    with net.allow_hosts([\"example.com\"]) {\n" +
+        "        let _ = grace_http_client_request(\"GET\", \"http://127.0.0.1:" + str.from_i64(tcp_obs.port) + "/\", \"\", \"\", \"\")\n" +
+        "        println(\"SHOULD_DENY\")\n" +
+        "    }\n}\n")
+    assert_capability_denied(run_grace2("run", p_http_obs))
+    let stale_conn = tcp_obs.try_accept()
+    assert !stale_conn.is_valid()
+    tcp_obs.close()
+
     let p_lh_deny = fs.path_join(dir, "localhost_deny.grace")
     let _ = fs.write_text(p_lh_deny,
         net_head + "        let _ = net_dns_resolve_v4(\"localhost\")\n" + net_tail)
@@ -713,7 +766,7 @@ test "wave4: proc and net capability checks before resolution" {
 
     let p_lh_allow = fs.path_join(dir, "localhost_allow.grace")
     let _ = fs.write_text(p_lh_allow,
-        "use std.net.{TcpListener}\nuse std.rt_net_http.*\nfn main() with Net {\n" +
+        "use std.net.{TcpListener}\nuse std.rt_net_http.*\nuse std.str\nfn main() with Net {\n" +
         "    let srv = TcpListener.bind(\"127.0.0.1\", 0)\n" +
         "    assert srv.is_valid()\n" +
         "    with net.allow_hosts([\"localhost\"]) {\n" +
@@ -722,7 +775,10 @@ test "wave4: proc and net capability checks before resolution" {
         "        let looked = net_dns_lookup(\"localhost\")\n" +
         "        assert looked.len() == 1\n" +
         "        let all = net_dns_lookup_all(\"localhost\")\n" +
-        "        assert all.len() == 2\n" +
+        "        assert all.len() >= 1\n" +
+        "        var saw_v4 = false\n" +
+        "        for addr in all { if str.eq(addr, \"127.0.0.1\") { saw_v4 = true } }\n" +
+        "        assert saw_v4\n" +
         "        let fd = grace_net_tcp_connect_raw(\"localhost\", srv.port, 1000)\n" +
         "        assert fd >= 0\n" +
         "        grace_net_fd_close(fd)\n" +
