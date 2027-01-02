@@ -821,6 +821,562 @@ fn adv_pure_lit_opt_local() -> Option[str] {
 }
 
 // ---------------------------------------------------------------------------
+// 8. Adversarial re-review regression helpers (Findings #1-#6, e1-e14)
+// ---------------------------------------------------------------------------
+
+enum BoxOwn {
+    Val(OwnedItem),
+}
+
+enum BoxBor {
+    Val(BorrowedItem),
+    Alt(BorrowedItem),
+}
+
+enum BoxStat {
+    Val(StaticBorrowedItem),
+    Alt(StaticBorrowedItem),
+}
+
+fn throw_owned_str_borrowed(do_throw: bool) -> str throws BorrowedItem {
+    if do_throw {
+        throw BorrowedItem { tag: 1 }
+    }
+    str.from_i64(100000)
+}
+
+fn throw_owned_str_static(do_throw: bool) -> str throws StaticBorrowedItem {
+    if do_throw {
+        throw StaticBorrowedItem { tag: 1 }
+    }
+    str.from_i64(100000)
+}
+
+// e1: `if` then-block / else-block `let` shadowing outer `OwnedItem`
+// Note: `s` is a non-returned local so `ml_emit_let` emits `grace_str_free(s)` immediately on scope exit
+// if lowering ever mis-infers `s` as owned (instantly crashing on `.rodata` or corrupting `g_borrowed_heap`).
+fn e1_rodata(flag: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = if flag {
+        let h = StaticBorrowedItem { tag: 1 }
+        h.render_val(0)
+    } else {
+        "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e1_bor(flag: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = if flag {
+        let h = BorrowedItem { tag: 1 }
+        h.render_val(0)
+    } else {
+        "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e1_else_rodata(flag: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = if flag {
+        "static"
+    } else {
+        let h = StaticBorrowedItem { tag: 1 }
+        h.render_val(0)
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// e2: `if opt is Option.Some(h)` shadowing outer `OwnedItem`
+fn e2_rodata(opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = if opt is Option.Some(h) {
+        h.render_val(0)
+    } else {
+        "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e2_bor(opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = if opt is Option.Some(h) {
+        h.render_val(0)
+    } else {
+        "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// e3: `match` guard `if opt is Option.Some(h)` shadowing outer `OwnedItem`
+fn e3_rodata(flag: bool, opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = match flag {
+        true if opt is Option.Some(h) => h.render_val(0)
+        _ => "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e3_bor(flag: bool, opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = match flag {
+        true if opt is Option.Some(h) => h.render_val(0)
+        _ => "static"
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// e4: inner block `let opt = BoxBor/BoxStat.Val(...)` consumed only in `if opt is Box*.Val(v)`
+fn e4_rodata(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let s = {
+        let opt = BoxStat.Val(StaticBorrowedItem { tag: 1 })
+        if opt is BoxStat.Val(v) {
+            v.render_val(0)
+        } else {
+            "static"
+        }
+    }
+    assert str.eq(s, expect)
+    let _ = opt
+    let _ = v.base
+    s.len()
+}
+
+fn e4_bor(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let s = {
+        let opt = BoxBor.Val(BorrowedItem { tag: 1 })
+        if opt is BoxBor.Val(v) {
+            v.render_val(0)
+        } else {
+            "static"
+        }
+    }
+    assert str.eq(s, expect)
+    let _ = opt
+    let _ = v.base
+    s.len()
+}
+
+fn e4_opt_rodata(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let res = {
+        let opt = BoxStat.Val(StaticBorrowedItem { tag: 1 })
+        if opt is BoxStat.Val(v) {
+            v.opt_val(0)
+        } else {
+            Option[str].None
+        }
+    }
+    let text = res ?? ""
+    assert str.eq(text, expect)
+    let _ = opt
+    let _ = v.base
+    text.len()
+}
+
+fn e4_opt_bor(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let res = {
+        let opt = BoxBor.Val(BorrowedItem { tag: 1 })
+        if opt is BoxBor.Val(v) {
+            v.opt_val(0)
+        } else {
+            Option[str].None
+        }
+    }
+    let text = res ?? ""
+    assert str.eq(text, expect)
+    let _ = opt
+    let _ = v.base
+    text.len()
+}
+
+// e5: inner block `let opt = BoxStat/BoxBor.Val(...)` consumed only in `match` guard
+fn e5_rodata(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let s = {
+        let opt = BoxStat.Val(StaticBorrowedItem { tag: 1 })
+        match true {
+            true if opt is BoxStat.Val(v) => v.render_val(0)
+            _ => "static"
+        }
+    }
+    assert str.eq(s, expect)
+    let _ = opt
+    let _ = v.base
+    s.len()
+}
+
+fn e5_bor(expect: str) -> i64 {
+    let opt = BoxOwn.Val(OwnedItem { base: 100000 })
+    let v = OwnedItem { base: 100000 }
+    let s = {
+        let opt = BoxBor.Val(BorrowedItem { tag: 1 })
+        match true {
+            true if opt is BoxBor.Val(v) => v.render_val(0)
+            _ => "static"
+        }
+    }
+    assert str.eq(s, expect)
+    let _ = opt
+    let _ = v.base
+    s.len()
+}
+
+// e6: `catch h => { h.render_val(0) }` with owned `str` try-branch and outer `OwnedItem`
+fn e6_rodata(do_throw: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = throw_owned_str_static(do_throw) catch h => {
+        h.render_val(0)
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e6_bor(do_throw: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = throw_owned_str_borrowed(do_throw) catch h => {
+        h.render_val(0)
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// e7: `let opt = { let h = Static/BorrowedItem...; h.opt_val(0) }` (ml_opt_bits f < 0 NK_BLOCK)
+fn e7_rodata(expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = {
+        let h = StaticBorrowedItem { tag: 1 }
+        h.opt_val(0)
+    }
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e7_bor(expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = {
+        let h = BorrowedItem { tag: 1 }
+        h.opt_val(0)
+    }
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e7_discard_rodata() {
+    let h = OwnedItem { base: 100000 }
+    let opt = {
+        let h = StaticBorrowedItem { tag: 1 }
+        h.opt_val(0)
+    }
+    let _ = h.base
+    let _ = opt
+}
+
+fn e7_discard_bor() {
+    let h = OwnedItem { base: 100000 }
+    let opt = {
+        let h = BorrowedItem { tag: 1 }
+        h.opt_val(0)
+    }
+    let _ = h.base
+    let _ = opt
+}
+
+// e8: `let opt = if opt_item is Option.Some(h) { h.opt_val(0) } else { Option[str].None }` (ml_opt_bits f < 0 NK_IF)
+fn e8_rodata(opt_item: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = if opt_item is Option.Some(h) {
+        h.opt_val(0)
+    } else {
+        Option[str].None
+    }
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e8_bor(opt_item: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = if opt_item is Option.Some(h) {
+        h.opt_val(0)
+    } else {
+        Option[str].None
+    }
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e8_discard_rodata(opt_item: Option[StaticBorrowedItem]) {
+    let h = OwnedItem { base: 100000 }
+    let opt = if opt_item is Option.Some(h) {
+        h.opt_val(0)
+    } else {
+        Option[str].None
+    }
+    let _ = h.base
+    let _ = opt
+}
+
+fn e8_discard_bor(opt_item: Option[BorrowedItem]) {
+    let h = OwnedItem { base: 100000 }
+    let opt = if opt_item is Option.Some(h) {
+        h.opt_val(0)
+    } else {
+        Option[str].None
+    }
+    let _ = h.base
+    let _ = opt
+}
+
+// e10: tuple inference with shadowing in `match` (arm pattern, diverging first arm, guard is-pat)
+fn e10_tkinds_match_rodata(opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let tup = match opt {
+        Option.Some(h) => (h, 1)
+        Option.None => (StaticBorrowedItem { tag: 1 }, 2)
+    }
+    let s = tup.0.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    let _ = tup.1
+    s.len()
+}
+
+fn e10_tkinds_match_bor(opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let tup = match opt {
+        Option.None => return 0
+        Option.Some(h) => (h, 1)
+    }
+    let s = tup.0.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    let _ = tup.1
+    s.len()
+}
+
+fn e10_tkinds_match_guard_rodata(flag: bool, opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let tup = match flag {
+        true if opt is Option.Some(h) => (h, 1)
+        _ => return 0
+    }
+    let s = tup.0.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    let _ = tup.1
+    s.len()
+}
+
+// e11: tuple inference with shadowing in `if is`
+fn e11_tkinds_if_is_rodata(opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let tup = if opt is Option.Some(h) {
+        (h, 1)
+    } else {
+        (StaticBorrowedItem { tag: 1 }, 2)
+    }
+    let s = tup.0.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    let _ = tup.1
+    s.len()
+}
+
+fn e11_tkinds_if_is_bor(opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let tup = if opt is Option.Some(h) {
+        (h, 1)
+    } else {
+        (BorrowedItem { tag: 1 }, 2)
+    }
+    let s = tup.0.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    let _ = tup.1
+    s.len()
+}
+
+// e12: Vec element type inference with shadowing in `if is` and `match` guard
+fn e12_velem_if_is_rodata(opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let items = if opt is Option.Some(h) {
+        [h]
+    } else {
+        [StaticBorrowedItem { tag: 1 }]
+    }
+    let s = items[0].render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e12_velem_if_is_bor(opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let items = if opt is Option.Some(h) {
+        [h]
+    } else {
+        [BorrowedItem { tag: 1 }]
+    }
+    let s = items[0].render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e12_velem_match_guard_rodata(flag: bool, opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let items = match flag {
+        true if opt is Option.Some(h) => [h]
+        _ => return 0
+    }
+    let s = items[0].render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// e13: `Option.Some(if ...)` payload with `then`-block `let` and `if is`
+fn e13_opt_payload_let_rodata(flag: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = Option.Some(
+        if flag {
+            let h = StaticBorrowedItem { tag: 1 }
+            h.render_val(0)
+        } else {
+            "static"
+        }
+    )
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e13_opt_payload_let_bor(flag: bool, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = Option.Some(
+        if flag {
+            let h = BorrowedItem { tag: 1 }
+            h.render_val(0)
+        } else {
+            "static"
+        }
+    )
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e13_opt_payload_if_is_rodata(opt_item: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let opt = Option.Some(
+        if opt_item is Option.Some(h) {
+            h.render_val(0)
+        } else {
+            "static"
+        }
+    )
+    let text = opt ?? ""
+    assert str.eq(text, expect)
+    let _ = h.base
+    text.len()
+}
+
+fn e13_opt_payload_discard_rodata(flag: bool, opt_item: Option[StaticBorrowedItem]) {
+    let h = OwnedItem { base: 100000 }
+    let o1 = Option.Some(
+        if flag {
+            let h = StaticBorrowedItem { tag: 1 }
+            h.render_val(0)
+        } else {
+            "static"
+        }
+    )
+    let o2 = Option.Some(
+        if opt_item is Option.Some(h) {
+            h.render_val(0)
+        } else {
+            "static"
+        }
+    )
+    let _ = h.base
+    let _ = o1
+    let _ = o2
+}
+
+// e14: type tag inference with shadowing in `if is` and `match` guard + OR-pattern
+fn e14_type_tag_if_is_rodata(opt: Option[StaticBorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let picked = if opt is Option.Some(h) {
+        h
+    } else {
+        StaticBorrowedItem { tag: 1 }
+    }
+    let s = picked.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e14_type_tag_if_is_bor(opt: Option[BorrowedItem], expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let picked = if opt is Option.Some(h) {
+        h
+    } else {
+        BorrowedItem { tag: 1 }
+    }
+    let s = picked.render_val(0)
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+fn e14_or_pat_match_rodata(b: BoxStat, expect: str) -> i64 {
+    let h = OwnedItem { base: 100000 }
+    let s = match b {
+        BoxStat.Val(h) | BoxStat.Alt(h) => h.render_val(0)
+    }
+    assert str.eq(s, expect)
+    let _ = h.base
+    s.len()
+}
+
+// ---------------------------------------------------------------------------
 // Helpers for MIR & RSS verification
 // ---------------------------------------------------------------------------
 
@@ -829,6 +1385,9 @@ fn grace_bin() -> str with fs.Read {
 }
 
 fn resident_kb() -> i64 with fs.Read {
+    if !fs.exists("/proc/self/status") {
+        return 0
+    }
     let status = fs.read_text("/proc/self/status")
     let at = str.find(status, "VmRSS:")
     if at < 0 {
@@ -1099,6 +1658,8 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "@noinline fn caller_custom_add(a: BorrowedOps, b: BorrowedOps) -> i64 { let s = custom_add_bor(a, b); s.len() }\n" +
         "@noinline fn caller_cstr(c: CStr) -> i64 { let s = fwd_cstr(c); s.len() }\n" +
         "@noinline fn caller_dyn(d: dyn Renderable, i: i64) -> i64 { let s = fwd_dyn(d, i); s.len() }\n" +
+        "@noinline fn caller_match_borrows_tmp(i: i64) -> i64 { let tmp = str.repeat(\"abcdefgh\", 8); let s = match 0 { 0 => tmp, _ => \"static\" }; s.len() + i }\n" +
+        "@noinline fn caller_discard_if_lit(flag: bool) { let _ = if flag { str.from_i64(100000) } else { \"static\" } }\n" +
         "fn main() {\n" +
         "    let l = RevLabel { base: 100000 }\n" +
         "    let w = CrossWrap { h: helper.CrossHelper.new(100000) }\n" +
@@ -1109,7 +1670,8 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "    let hb = Holder[BorrowedItem] { item: BorrowedItem { tag: 1 } }\n" +
         "    let d1: dyn Renderable = OwnedItem { base: 100000 }\n" +
         "    let d2: dyn Renderable = BorrowedItem { tag: 1 }\n" +
-        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_cross_static_opt(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_via_var(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_pure_lit() + caller_pure_lit_opt() + caller_pure_lit_opt_direct() + caller_custom_slice(bo) + caller_custom_add(bo, bo) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1)\n" +
+        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_cross_static_opt(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_via_var(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_pure_lit() + caller_pure_lit_opt() + caller_pure_lit_opt_direct() + caller_custom_slice(bo) + caller_custom_add(bo, bo) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1) + caller_match_borrows_tmp(1)\n" +
+        "    caller_discard_if_lit(false)\n" +
         "    assert total > 0\n" +
         "}\n"
 
@@ -1178,6 +1740,17 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
     assert borrow_var_mir.len() > 0
     assert !str.contains(borrow_var_mir, "grace_str_dup")
     assert !str.contains(borrow_var_mir, "grace_str_own")
+
+    // Re-review #5 & #6: `match` borrowing outer owned `tmp` still frees `tmp`, and discarded `if` never dups literal
+    let match_tmp_mir = mir_fn_body(mir_text, "caller_match_borrows_tmp")
+    assert match_tmp_mir.len() > 0
+    assert str.contains(match_tmp_mir, "grace_str_free")
+    assert !str.contains(match_tmp_mir, "grace_str_dup")
+
+    let discard_if_mir = mir_fn_body(mir_text, "caller_discard_if_lit")
+    assert discard_if_mir.len() > 0
+    assert str.contains(discard_if_mir, "grace_str_free")
+    assert !str.contains(discard_if_mir, "grace_str_dup")
 
     let _ = fs.remove_all(dir)
 }
@@ -1379,6 +1952,166 @@ test "sustained 120k-iteration forwarded owned-str loop has bounded RSS" {
         sum += s1.len() + s2.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + label.fwd1(i).len() + s8.len()
     }
     assert sum == 125000 * 112
+    if before > 0 {
+        let delta = resident_kb() - before
+        assert delta <= 256
+    }
+}
+
+test "adversarial re-review #1-#4: e1-e14 lexical scoping across if/match/catch/opt/tkinds/velem/type_tag" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+    let rodata_item = "static_rodata_item_payload_0123456789abcdef0123456789abcdef"
+    let rodata_opt = "static_rodata_opt_payload_0123456789abcdef0123456789abcdef"
+
+    for _ in 0..32 {
+        // e1: `if` then-block and else-block `let`
+        assert e1_rodata(true, rodata_item) == rodata_item.len()
+        assert e1_rodata(false, "static") == 6
+        assert e1_bor(true, expected_64()) == 64
+        assert e1_bor(false, "static") == 6
+        assert e1_else_rodata(false, rodata_item) == rodata_item.len()
+        assert e1_else_rodata(true, "static") == 6
+
+        // e2: `if opt is Option.Some(h)`
+        assert e2_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e2_rodata(Option.None, "static") == 6
+        assert e2_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+        assert e2_bor(Option.None, "static") == 6
+
+        // e3: `match` guard `if opt is Option.Some(h)`
+        assert e3_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e3_rodata(false, Option.Some(StaticBorrowedItem { tag: 1 }), "static") == 6
+        assert e3_bor(true, Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+
+        // e4: inner block `let opt = Box*.Val(...)` consumed only in `if opt is Box*.Val(v)`
+        assert e4_rodata(rodata_item) == rodata_item.len()
+        assert e4_bor(expected_64()) == 64
+        assert e4_opt_rodata(rodata_opt) == rodata_opt.len()
+        assert e4_opt_bor(expected_64()) == 64
+
+        // e5: inner block `let opt = Box*.Val(...)` consumed only in `match` guard
+        assert e5_rodata(rodata_item) == rodata_item.len()
+        assert e5_bor(expected_64()) == 64
+
+        // e6: `catch h => { h.render_val(0) }` with owned `str` try-branch
+        assert e6_rodata(true, rodata_item) == rodata_item.len()
+        assert e6_rodata(false, "100000") == 6
+        assert e6_bor(true, expected_64()) == 64
+        assert e6_bor(false, "100000") == 6
+
+        // e7: `let opt = { let h = ...; h.opt_val(0) }`
+        assert e7_rodata(rodata_opt) == rodata_opt.len()
+        assert e7_bor(expected_64()) == 64
+        e7_discard_rodata()
+        e7_discard_bor()
+
+        // e8: `let opt = if opt_item is Option.Some(h) { h.opt_val(0) } else { Option[str].None }`
+        assert e8_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_opt) == rodata_opt.len()
+        assert e8_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+        e8_discard_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        e8_discard_bor(Option.Some(BorrowedItem { tag: 1 }))
+
+        // e10: tuple inference with shadowing in `match`
+        assert e10_tkinds_match_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e10_tkinds_match_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+        assert e10_tkinds_match_guard_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+
+        // e11: tuple inference with shadowing in `if is`
+        assert e11_tkinds_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e11_tkinds_if_is_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+
+        // e12: Vec element inference with shadowing in `if is` and `match` guard
+        assert e12_velem_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e12_velem_if_is_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+        assert e12_velem_match_guard_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+
+        // e13: `Option.Some(if ...)` payload
+        assert e13_opt_payload_let_rodata(true, rodata_item) == rodata_item.len()
+        assert e13_opt_payload_let_bor(true, expected_64()) == 64
+        assert e13_opt_payload_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        e13_opt_payload_discard_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 }))
+
+        // e14: type tag inference with shadowing in `if is` and OR-pattern
+        assert e14_type_tag_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+        assert e14_type_tag_if_is_bor(Option.Some(BorrowedItem { tag: 1 }), expected_64()) == 64
+        assert e14_or_pat_match_rodata(BoxStat.Alt(StaticBorrowedItem { tag: 1 }), rodata_item) == rodata_item.len()
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
+}
+
+test "adversarial re-review #5: match/if borrowing outer owned tmp has no UAF and bounded RSS over 100k iters" {
+    // Heap-churn UAF check: `tmp` is not referenced again after `let s = match/if ...`, only `s` is read after `churn()`.
+    for k in [0, 1] {
+        let tmp = str.repeat("abcdefgh", 8)
+        let s = match k {
+            0 => tmp
+            _ => "static"
+        }
+        churn()
+        if k == 0 {
+            assert str.eq(s, expected_64())
+        } else {
+            assert str.eq(s, "static")
+        }
+    }
+    for flag in [true, false] {
+        let tmp = str.repeat("abcdefgh", 8)
+        let s = if flag {
+            tmp
+        } else {
+            "static"
+        }
+        churn()
+        if flag {
+            assert str.eq(s, expected_64())
+        } else {
+            assert str.eq(s, "static")
+        }
+    }
+    // Block arm returning outer `tmp` must not steal `tmp`'s drop slot either.
+    for _ in 0..32 {
+        let tmp = str.repeat("abcdefgh", 8)
+        let s = match 0 {
+            0 => {
+                let _ = 1
+                tmp
+            }
+            _ => "static"
+        }
+        churn()
+        assert str.eq(s, expected_64())
+    }
+
+    // 100k-iteration RSS leak check (portable guard: `resident_kb()` returns 0 on non-Linux).
+    var sum: i64 = 0
+    var before: i64 = 0
+    for i in 0..105000 {
+        if i == 5000 {
+            before = resident_kb()
+        }
+        let tmp = str.repeat("abcdefgh", 8)
+        let s = match 0 {
+            0 => tmp
+            _ => "static"
+        }
+        let tmp2 = str.repeat("abcdefgh", 8)
+        let s2 = if true {
+            tmp2
+        } else {
+            "static"
+        }
+        let tmp3 = str.repeat("abcdefgh", 8)
+        let s3 = match 0 {
+            0 => {
+                let _ = i
+                tmp3
+            }
+            _ => "static"
+        }
+        sum += s.len() + s2.len() + s3.len()
+    }
+    assert sum == 105000 * 192
     if before > 0 {
         let delta = resident_kb() - before
         assert delta <= 256
