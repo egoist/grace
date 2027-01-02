@@ -826,6 +826,7 @@ fn build_abs_from_parts(parts: StrVec) -> str {
 
 /// Resolves `path` to a normalized absolute filesystem path, expanding symlinks
 /// via `SYS_readlink` (pure Grace `realpath` + lexical fallback for non-existent paths).
+/// Returns `""` when the path needs more than `MAX_SYMLINK_DEPTH` (40) symlinks, as the kernel does.
 pub fn grace_fs_abs_path(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     var initial: str = ""
@@ -856,18 +857,18 @@ pub fn grace_fs_abs_path(path: str) -> str {
             continue
         }
         resolved.push(seg)
-        if symlinks_followed < MAX_SYMLINK_DEPTH {
-            let cand = build_abs_from_parts(resolved)
-            let nr = __sys.call4(SYS_READLINKAT, AT_FDCWD, __mem.ptr_of(cand), lbptr, 4096)
-            if nr > 0 {
-                symlinks_followed += 1
-                let _ = resolved.pop()
-                let target = link_buf.slice_str(0, nr)
-                if str.len(target) > 0 && str.byte_at(target, 0) == 47 {
-                    resolved.clear()
-                }
-                push_path_parts_rev(target, mut pending)
+        let cand = build_abs_from_parts(resolved)
+        let nr = __sys.call4(SYS_READLINKAT, AT_FDCWD, __mem.ptr_of(cand), lbptr, 4096)
+        if nr > 0 {
+            // A path naming this link would still open its target, so refuse it like ELOOP.
+            if symlinks_followed >= MAX_SYMLINK_DEPTH { return dup_str("") }
+            symlinks_followed += 1
+            let _ = resolved.pop()
+            let target = link_buf.slice_str(0, nr)
+            if str.len(target) > 0 && str.byte_at(target, 0) == 47 {
+                resolved.clear()
             }
+            push_path_parts_rev(target, mut pending)
         }
     }
 
