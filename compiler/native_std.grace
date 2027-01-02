@@ -69,13 +69,5 @@ pub fn native_std_symbol(name: str) -> str {
     if str.starts_with(name, "grace_ui_") {
         return native_method("std.web_pure", "PureUiNode", str.slice(name, 9, n))
     }
-    if str.starts_with(name, "grace_cli_") {
-        let method = str.slice(name, 10, n)
-        if str.eq(method, "prompt") || str.eq(method, "confirm") { return native_member("std.cli_pure", method) }
-        return native_method("std.cli_pure", "PureCli", method)
-    }
-    if str.eq(name, "grace_term_width") { return native_member("std.cli_pure", "term_width") }
-    if str.eq(name, "grace_ansi_wrap") { return native_member("std.cli_pure", "style_with") }
-    if str.eq(name, "grace_ansi_strip") { return native_member("std.cli_pure", "strip_ansi") }
     ""
 }

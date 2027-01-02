@@ -505,7 +505,7 @@ fn rp_init_syms() {
                "reduce_add", "reduce_min", "reduce_max", "sat_add", "sat_sub", "lane", "with_lane", "movemask", "fma", "sqrt"]
     for t in sms { let _ = g_rp_simd_m.insert(sym_intern_str(t)) }
     let pts = ["BitSet", "HashMap", "SecureMap", "HashSet", "StrMap", "Dict", "Deque", "BinaryHeap", "Rng",
-               "Regex", "JsonDoc", "JsonBuilder", "Html", "Cli", "HttpResp"]
+               "Regex", "JsonDoc", "JsonBuilder", "Html", "HttpResp"]
     for t in pts { g_rp_ptys.push(sym_intern_str(t)) }
     RPS_ZEROED = sym_intern_str("zeroed")
     RPS_RESULT = sym_intern_str("result")
@@ -549,7 +549,7 @@ fn rp_classify_rt(s: str) -> i64 {
     if str.ends_with(s, "_free") || str.eq(s, "free") || str.eq(s, "alloc") || str.eq(s, "realloc") { return 0 }
     if str.ends_with(s, "_into") { return 2 }
     if str.eq(s, "bytes_count_byte") || str.eq(s, "bytes_eq") || str.eq(s, "bytes_fill") || str.eq(s, "bytes_find_byte") { return 0 }
-    if rp_has_prefix(s, ["str_", "math_", "bits_", "hash_", "hint_", "fs_", "sys_", "time_", "io_", "cli_",
+    if rp_has_prefix(s, ["str_", "math_", "bits_", "hash_", "hint_", "fs_", "sys_", "time_", "io_",
                          "web_", "term_", "tls_cache_", "json_", "sandbox_", "regex_", "mt_", "crypto_", "net_"]) { return 0 }
     2
 }

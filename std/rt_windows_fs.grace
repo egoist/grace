@@ -110,6 +110,7 @@ const ERROR_NO_MORE_FILES: i64 = 18
 const ERROR_NOT_SUPPORTED: i64 = 50
 const ERROR_ALREADY_EXISTS: i64 = 183
 const ERROR_OPERATION_ABORTED: i64 = 995
+const ERROR_CANT_RESOLVE_FILENAME: i64 = 1921 // too many links, or links in a circle
 const ERROR_ENVVAR_NOT_FOUND: i64 = 203
 const FILETIME_UNIX_EPOCH: i64 = 116444736000000000
 const IO_CHUNK: i64 = 65536
@@ -241,14 +242,19 @@ fn full_path(wide: i64) -> i64 {
     0
 }
 
-// Where the file or directory `path` really is, or "" if it cannot be opened. Junctions, symbolic links,
-// 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
-fn final_path(path: str) -> str {
+// A handle to what `path` leads to, or the negated Windows error
+fn open_target(path: str) -> i64 {
     let p = wide_path(path)
-    if p == 0 { return dup_str("") }
+    if p == 0 { return 0 - ERROR_PATH_NOT_FOUND }
     let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    let err = if h == -1 { win_u32(GetLastError()) } else { 0 }
     grace_free(p)
-    if h == -1 { return dup_str("") }
+    if h == -1 { 0 - err } else { h }
+}
+
+// Where the open file or directory `h` really is, or "" if it has no such name. Closes `h`. Junctions,
+// symbolic links, 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
+fn final_path(h: i64) -> str {
     let buf = grace_alloc(65538)
     let n = win_u32(GetFinalPathNameByHandleW(h, buf, 32768, 0))
     close_handle(h)
@@ -286,17 +292,22 @@ fn is_link(path: str) -> bool {
     link
 }
 
-// As on other systems, links are resolved for as much of the path as exists. A write through a link
-// that cannot be opened may create its target, so such a path has no answer but "".
+// As on other systems, links are resolved for as much of the path as exists.
+// Returns "" when Windows gives up on the links (`ERROR_CANT_RESOLVE_FILENAME`) or when
+// a link cannot be opened: a path that still names an unexpanded link is not where it leads,
+// and a write through a dangling link may create its target outside a root.
 pub fn grace_fs_abs_path(path: str) -> str {
     let full = lexical_abs(path)
     let root = root_len(full)
     var end = str.len(full)
     while end > 0 {
-        let found = final_path(str.slice(full, 0, end))
+        let sub = str.slice(full, 0, end)
+        let h = open_target(sub)
+        if h == 0 - ERROR_CANT_RESOLVE_FILENAME { return dup_str("") }
+        let found = if h > 0 { final_path(h) } else { dup_str("") }
         if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
         if end <= root { break }
-        if is_link(str.slice(full, 0, end)) { return dup_str("") }
+        if is_link(sub) { return dup_str("") }
         end -= 1
         while end > root && !sep(str.byte_at(full, end)) { end -= 1 }
     }

@@ -2,7 +2,7 @@
 
 Grace is a systems and web programming language with ownership, explicit effects and static checks for bounds and arithmetic. The self-hosted compiler, native runtime and standard library are written in Grace. The compiler generates x86-64 and ARM64 machine code and writes ELF, Mach-O and PE executables directly. It also emits WebAssembly.
 
-[Language tour](docs/tour.md) · [Standard library](STDLIB.md) · [SQLite and PostgreSQL](docs/guide-databases.md) · [Build guide](docs/guide-build.md) · [Examples](examples/) · [Website](https://grace.egoist.dev)
+[Language tour](docs/tour.md) · [AI coding guide](docs/guide-ai.md) · [From Rust and Zig](docs/from-rust-zig.md) · [Standard library](STDLIB.md) · [SQLite and PostgreSQL](docs/guide-databases.md) · [Build guide](docs/guide-build.md) · [Examples](examples/) · [Website](https://grace.egoist.dev)
 
 ## Build from source
 

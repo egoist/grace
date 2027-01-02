@@ -11,6 +11,19 @@ fn run(a: str, b: str, c: str, d: str, e: str) -> bool {
 
 fn win() -> bool { str.eq(sys.os(), "windows") }
 
+fn win_mklink(flag: str, at: str, target: str) -> bool {
+    let win_at = str.replace_all(at, "/", "\\")
+    let win_target = str.replace_all(target, "/", "\\")
+    var argv = StrVec.new()
+    argv.push("cmd")
+    argv.push("/c")
+    argv.push("mklink")
+    if str.len(flag) > 0 { argv.push(flag) }
+    argv.push(win_at)
+    argv.push(win_target)
+    sys.exec_capture(argv) == 0
+}
+
 test "file_id and link_count see through names" {
     let dir = fs.make_temp_dir("grace_ident_")
     defer { let _ = fs.remove_all(dir) }
@@ -23,7 +36,7 @@ test "file_id and link_count see through names" {
     assert(str.len(fs.file_id(fs.path_join(dir, "none"))) == 0 && fs.link_count(fs.path_join(dir, "none")) == 0)
     assert(str.len(fs.file_id(dir)) > 2 && !str.eq(fs.file_id(dir), id))
     let hard = fs.path_join(dir, "hard.txt")
-    let made = if win() { run("cmd", "/c", "mklink /H " + hard + " " + a, "", "") } else { run("ln", a, hard, "", "") }
+    let made = if win() { win_mklink("/H", hard, a) } else { run("ln", a, hard, "", "") }
     assert(made && str.eq(fs.file_id(hard), id) && fs.link_count(a) == 2)
 }
 
@@ -34,7 +47,7 @@ test "abs_path resolves directory links, also for files that do not exist yet" {
     let link = fs.path_join(dir, "link")
     assert(fs.mkdir_all(real))
     let _ = fs.write_text(fs.path_join(real, "f.txt"), "x")
-    assert(if win() { run("cmd", "/c", "mklink /J " + link + " " + real, "", "") } else { run("ln", "-s", real, link, "") })
+    assert(if win() { win_mklink("/J", link, real) } else { run("ln", "-s", real, link, "") })
     assert(str.eq(fs.abs_path(fs.path_join(link, "f.txt")), fs.path_join(real, "f.txt")))
     assert(str.eq(fs.realpath(link), real))
     assert(str.eq(fs.abs_path(fs.path_join(link, "new.txt")), fs.path_join(real, "new.txt")))
@@ -47,8 +60,7 @@ test "abs_path resolves directory links, also for files that do not exist yet" {
 
 fn make_link(target: str, at: str, directory: bool) -> bool with fs.Write {
     if !win() { return fs.symlink(target, at) }
-    let kind = if directory { "/J " } else { "" }
-    run("cmd", "/c", "mklink " + kind + at + " " + target, "", "")
+    win_mklink(if directory { "/J" } else { "" }, at, target)
 }
 
 test "realpath never answers with a dangling link, so a confined write stays inside" {

@@ -120,9 +120,11 @@ pub fn walk_dir(root: str) -> StrVec with fs.Read {
 }
 
 /// Resolves `path` to an absolute filesystem path, following links for as much of it as exists.
-/// A link whose target is missing leads to that target, where a write through it would create the
-/// file. Returns `""` when a link cannot be followed: in a loop or past the system's limit (40 links
-/// on Linux), and on Windows also when its target is missing.
+/// On Linux and macOS, a dangling symlink resolves to its missing target (where a write through it
+/// would create the file). Returns `""` on link loops, when resolving exceeds the OS link limit
+/// (`> 40` symlinks on Linux, `ELOOP` or `> 32` dangling links on macOS,
+/// `ERROR_CANT_RESOLVE_FILENAME` on Windows), or on Windows when a path traverses any link or
+/// junction whose target cannot be opened (including dangling links).
 pub fn abs_path(path: str) -> str with fs.Read {
     __rt.fs_abs_path(path)
 }
@@ -354,11 +356,12 @@ pub fn link_count(path: str) -> i64 with fs.Read {
 }
 
 /// Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
-/// On Linux, returns `""` rather than a path that still holds a link when resolving
-/// needs more than 40 symbolic links, the kernel's own limit. macOS does so for links the system
-/// gives up on, and Windows for any link it cannot open, such as one whose target is missing.
-/// To confine a write, check that the result is inside the root and write to the result; `""`
-/// is never inside.
+/// Never returns a path that still names an unexpanded link: on Linux and macOS, dangling links
+/// resolve to their missing target, and returns `""` on link loops or past the OS link limit
+/// (`> 40` symlinks on Linux, `ELOOP` or `> 32` dangling links on macOS); on Windows, returns `""`
+/// on link loops, past the reparse limit (`ERROR_CANT_RESOLVE_FILENAME`), or for any link or
+/// junction that cannot be opened (such as one with a missing target). To confine a write, check
+/// that the result is inside the root and write to the result; `""` is never inside.
 pub fn realpath(path: str) -> str with fs.Read {
     abs_path(path)
 }

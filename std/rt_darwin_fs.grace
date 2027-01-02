@@ -580,7 +580,7 @@ pub fn fs_symlink(target: str, linkpath: str) -> bool {
 pub fn fs_read_link(path: str) -> str {
     var buf = Bytes.zeroed(4096)
     let n = readlink(__mem.ptr_of(path), bytes_data(buf), 4096)
-    if n <= 0 { return dup_str("") }
+    if n <= 0 || n >= 4096 { return dup_str("") }
     buf.slice_str(0, n)
 }
 
@@ -742,6 +742,10 @@ fn push_parts_reversed(path: str, mut out: StrVec) {
     }
 }
 
+/// Resolves links for as much of `path` as exists, following dangling links to their missing
+/// target. Returns `""` when the system gives up on them (`ELOOP`) or when expanding dangling
+/// links exceeds `MAX_SYMLINKS` (32) or fails to read a link target: a path that still names a
+/// link is not where it leads.
 pub fn grace_fs_abs_path(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let buf = __mem.stack_alloc(4096)

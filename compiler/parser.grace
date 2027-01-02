@@ -6064,7 +6064,6 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
             }
             if g_mod_by_key.contains("std.json") { let _ = discover_module_dfs("std.json_pure", entry_dir, mut dm) }
             if g_mod_by_key.contains("std.regex") { let _ = discover_module_dfs("std.regex_pure", entry_dir, mut dm) }
-            if g_mod_by_key.contains("std.cli") { let _ = discover_module_dfs("std.cli_pure", entry_dir, mut dm) }
             if g_mod_by_key.contains("std.web") { let _ = discover_module_dfs("std.web_pure", entry_dir, mut dm) }
             if g_mod_by_key.contains("std.sys") || g_mod_by_key.contains("std.fs") || g_mod_by_key.contains("std.term") ||
                g_mod_by_key.contains("std.time") || g_mod_by_key.contains("std.sqlite") {
@@ -6137,7 +6136,6 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         }
         if g_mod_by_key.contains("std.json") { let _ = ensure_module_loaded("std.json_pure", entry_dir) }
         if g_mod_by_key.contains("std.regex") { let _ = ensure_module_loaded("std.regex_pure", entry_dir) }
-        if g_mod_by_key.contains("std.cli") { let _ = ensure_module_loaded("std.cli_pure", entry_dir) }
         if g_p_has_view != 0 || g_mod_by_key.contains("std.web") {
             let _ = ensure_module_loaded("std.web_pure", entry_dir)
         }
