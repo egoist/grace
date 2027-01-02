@@ -252,6 +252,14 @@ fn open_target(path: str) -> i64 {
     if h == -1 { 0 - err } else { h }
 }
 
+// `rest` below the resolved directory `dir`. Unlike `grace_fs_path_join`, never reads the `a:` of
+// a missing stream `a:s` as a drive.
+fn join_below(dir: str, rest: str) -> str {
+    let delim = if sep(str.byte_at(dir, str.len(dir) - 1)) { "" } else { "\\" }
+    let tail = str.concat(delim, rest)
+    str.concat(dir, tail)
+}
+
 // Where the open file or directory `h` really is, or "" if it has no such name. Closes `h`. Junctions,
 // symbolic links, 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
 fn final_path(h: i64) -> str {
@@ -305,7 +313,7 @@ pub fn grace_fs_abs_path(path: str) -> str {
         let h = open_target(sub)
         if h == 0 - ERROR_CANT_RESOLVE_FILENAME { return dup_str("") }
         let found = if h > 0 { final_path(h) } else { dup_str("") }
-        if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
+        if str.len(found) > 0 { return if end >= str.len(full) { found } else { join_below(found, str.slice(full, end + 1, str.len(full))) } }
         if end <= root { break }
         if is_link(sub) { return dup_str("") }
         end -= 1
