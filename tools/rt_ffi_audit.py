@@ -43,6 +43,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import sys
@@ -407,17 +408,9 @@ def _scan_char_literal(src: str, pos: int, rel_path: str, line: int) -> tuple[in
     raise AuditError("lex_error", "unterminated char literal", f"{rel_path}:{start_line}")
 
 
-_TOKEN_CACHE: dict[tuple[str, str], list[Tok]] = {}
-
-
 def tokenize(src: str, rel_path: str) -> list[Tok]:
-    """Memoized per run; keyed on the source text so an edited file is always re-lexed."""
-    key = (src, rel_path)
-    cached = _TOKEN_CACHE.get(key)
-    if cached is None:
-        cached = _tokenize_uncached(src, rel_path)
-        _TOKEN_CACHE[key] = cached
-    return cached
+    """Lex `src`. `--selftest` swaps in `_tokenize_cached`, which reuses tokens only for an exact (text, path) match."""
+    return _tokenize_impl(src, rel_path)
 
 
 def _tokenize_uncached(src: str, rel_path: str) -> list[Tok]:
@@ -600,6 +593,10 @@ def _tokenize_uncached(src: str, rel_path: str) -> list[Tok]:
         raise AuditError("lex_error", f"unrecognized source character {ch!r}", f"{rel_path}:{line}")
 
     return tokens
+
+
+_tokenize_cached = functools.cache(_tokenize_uncached)
+_tokenize_impl = _tokenize_uncached
 
 
 def match_close(tokens: list[Tok], start: int, opener: str, closer: str, rel_path: str) -> int:
@@ -1850,7 +1847,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.selftest or args.command == "selftest":
-        return selftest(args.baseline)
+        global _tokenize_impl
+        _tokenize_impl = _tokenize_cached
+        try:
+            return selftest(args.baseline)
+        finally:
+            _tokenize_impl = _tokenize_uncached
+            _tokenize_cached.cache_clear()
     if args.update_baseline or args.command == "update-baseline":
         try:
             data = build_baseline(args.root)
