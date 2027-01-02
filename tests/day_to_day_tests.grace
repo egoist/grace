@@ -1569,6 +1569,126 @@ test "package.grace manifest, local path deps, git third-party deps, and grace.l
     assert(!fs.read_text(fs.path_join(app_dir, "package.grace")).contains("\"mathkit\""))
 }
 
+test "grace new --strict scaffolds production guardrails and a passing starter test" {
+    let base = fs.path_join(sys.temp_dir(), "grace_new_strict_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    assert(fs.mkdir_all(base))
+    let grace_bin = fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
+    let old_cwd = sys.cwd()
+    let had_cache = sys.has_env("GRACE_CACHE_DIR")
+    let old_cache = sys.env("GRACE_CACHE_DIR")
+    let _ = sys.set_env("GRACE_CACHE_DIR", fs.path_join(base, "cache"))
+    // `grace test -k` exports GRACE_TEST_FILTER to the test binary, so the nested
+    // `grace test` calls below must not inherit this run's filter.
+    let had_filter = sys.has_env("GRACE_TEST_FILTER")
+    let old_filter = sys.env("GRACE_TEST_FILTER")
+    let _ = sys.unset_env("GRACE_TEST_FILTER")
+    defer {
+        let _ = sys.chdir(old_cwd)
+        if had_cache { let _ = sys.set_env("GRACE_CACHE_DIR", old_cache) }
+        else { let _ = sys.unset_env("GRACE_CACHE_DIR") }
+        if had_filter { let _ = sys.set_env("GRACE_TEST_FILTER", old_filter) }
+    }
+    assert(sys.chdir(base))
+
+    // 1. Strict app: manifest declares the guardrails, starter test/run/audit all pass.
+    var new_strict = StrVec.new()
+    new_strict.push(grace_bin); new_strict.push("new"); new_strict.push("--strict"); new_strict.push("strict_app")
+    assert(sys.exec_capture(new_strict) == 0)
+    assert(sys.last_stdout().contains("--strict-ffi --strict-prod"))
+    let manifest = fs.read_text(fs.path_join(base, "strict_app/package.grace"))
+    assert(manifest.contains("caps: []"))
+    assert(manifest.contains("ffi: .Deny"))
+    assert(manifest.contains("arith: .Trap"))
+    assert(manifest.contains("hash: .Secure"))
+
+    assert(sys.chdir(fs.path_join(base, "strict_app")))
+    var test_argv = StrVec.new()
+    test_argv.push(grace_bin); test_argv.push("test"); test_argv.push("src/main.grace")
+    assert(sys.exec_capture(test_argv) == 0)
+    assert(sys.last_stdout().contains("1 passed"))
+    var audit_argv = StrVec.new()
+    audit_argv.push(grace_bin); audit_argv.push("audit"); audit_argv.push("src/main.grace")
+    audit_argv.push("--strict-ffi"); audit_argv.push("--strict-prod")
+    assert(sys.exec_capture(audit_argv) == 0)
+    assert(sys.last_stdout().contains("[MANIFEST] arith: .Trap"))
+    assert(sys.last_stdout().contains("[MANIFEST] hash: .Secure"))
+    var run_argv = StrVec.new()
+    run_argv.push(grace_bin); run_argv.push("run"); run_argv.push("src/main.grace")
+    assert(sys.exec_capture(run_argv) == 0)
+    assert(sys.last_stdout().trim() == "Hello from Grace, world!")
+
+    // 2. The guardrails are enforced, not just declared: unkeyed hash containers are rejected.
+    assert(fs.write_text(fs.path_join(base, "strict_app/src/hash.grace"),
+        "use std.collections.{Dict}\n\npub fn make() -> Dict[str, i64] {\n    Dict.new()\n}\n"))
+    var hash_argv = StrVec.new()
+    hash_argv.push(grace_bin); hash_argv.push("check"); hash_argv.push("src/hash.grace")
+    assert(sys.exec_capture(hash_argv) != 0)
+    assert(sys.last_stderr().contains("insecure_hash_default"))
+
+    // 3. Plain `grace new` keeps the permissive manifest and still fails the strict audit.
+    assert(sys.chdir(base))
+    var new_plain = StrVec.new()
+    new_plain.push(grace_bin); new_plain.push("new"); new_plain.push("plain_app")
+    assert(sys.exec_capture(new_plain) == 0)
+    assert(!sys.last_stdout().contains("--strict-prod"))
+    assert(!fs.read_text(fs.path_join(base, "plain_app/package.grace")).contains("arith:"))
+    var plain_audit = StrVec.new()
+    plain_audit.push(grace_bin); plain_audit.push("audit"); plain_audit.push("plain_app/src/main.grace")
+    plain_audit.push("--strict-prod")
+    assert(sys.exec_capture(plain_audit) == 1)
+    assert(sys.last_stderr().contains("strict_prod"))
+
+    // 4. `--agent` is a --strict alias; `--lib --strict` and `--workspace --strict` cover the other scaffolds.
+    var new_agent = StrVec.new()
+    new_agent.push(grace_bin); new_agent.push("new"); new_agent.push("--agent"); new_agent.push("agent_app")
+    assert(sys.exec_capture(new_agent) == 0)
+    assert(fs.read_text(fs.path_join(base, "agent_app/package.grace")).contains("arith: .Trap"))
+
+    var new_lib = StrVec.new()
+    new_lib.push(grace_bin); new_lib.push("new"); new_lib.push("--lib"); new_lib.push("--strict"); new_lib.push("strict_lib")
+    assert(sys.exec_capture(new_lib) == 0)
+    var lib_audit = StrVec.new()
+    lib_audit.push(grace_bin); lib_audit.push("audit"); lib_audit.push("strict_lib/src/lib.grace"); lib_audit.push("--strict-prod")
+    assert(sys.exec_capture(lib_audit) == 0)
+    var lib_test = StrVec.new()
+    lib_test.push(grace_bin); lib_test.push("test"); lib_test.push("strict_lib/src/lib.grace")
+    assert(sys.exec_capture(lib_test) == 0)
+    assert(sys.last_stdout().contains("1 passed"))
+
+    var new_ws = StrVec.new()
+    new_ws.push(grace_bin); new_ws.push("new"); new_ws.push("--workspace"); new_ws.push("--strict"); new_ws.push("strict_ws")
+    assert(sys.exec_capture(new_ws) == 0)
+    assert(fs.read_text(fs.path_join(base, "strict_ws/crates/core/package.grace")).contains("hash: .Secure"))
+    assert(fs.read_text(fs.path_join(base, "strict_ws/crates/app/package.grace")).contains("arith: .Trap"))
+    var ws_audit = StrVec.new()
+    ws_audit.push(grace_bin); ws_audit.push("audit"); ws_audit.push("strict_ws/crates/app/src/main.grace")
+    ws_audit.push("--strict-prod")
+    assert(sys.exec_capture(ws_audit) == 0)
+    var ws_app_test = StrVec.new()
+    ws_app_test.push(grace_bin); ws_app_test.push("test"); ws_app_test.push("strict_ws/crates/app/src/main.grace")
+    assert(sys.exec_capture(ws_app_test) == 0)
+    assert(sys.last_stdout().contains("ok: app greet works"))
+    assert(sys.last_stdout().contains("2 passed"))
+    var ws_core_test = StrVec.new()
+    ws_core_test.push(grace_bin); ws_core_test.push("test"); ws_core_test.push("strict_ws/crates/core/src/lib.grace")
+    assert(sys.exec_capture(ws_core_test) == 0)
+    assert(sys.last_stdout().contains("ok: core greet works"))
+    assert(sys.last_stdout().contains("1 passed"))
+    var ws_app_fmt = StrVec.new()
+    ws_app_fmt.push(grace_bin); ws_app_fmt.push("fmt"); ws_app_fmt.push("--check"); ws_app_fmt.push("strict_ws/crates/app/src/main.grace")
+    assert(sys.exec_capture(ws_app_fmt) == 0)
+    var ws_core_fmt = StrVec.new()
+    ws_core_fmt.push(grace_bin); ws_core_fmt.push("fmt"); ws_core_fmt.push("--check"); ws_core_fmt.push("strict_ws/crates/core/src/lib.grace")
+    assert(sys.exec_capture(ws_core_fmt) == 0)
+    var ws_app_lint = StrVec.new()
+    ws_app_lint.push(grace_bin); ws_app_lint.push("lint"); ws_app_lint.push("strict_ws/crates/app/src/main.grace")
+    assert(sys.exec_capture(ws_app_lint) == 0)
+    var ws_core_lint = StrVec.new()
+    ws_core_lint.push(grace_bin); ws_core_lint.push("lint"); ws_core_lint.push("strict_ws/crates/core/src/lib.grace")
+    assert(sys.exec_capture(ws_core_lint) == 0)
+}
+
 fn custom_lcg_step(n: i64, state: i64) -> i64 {
     if n <= 0 { return state }
     let next = (state * 1103515245 + 12347) & 2147483647

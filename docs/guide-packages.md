@@ -14,9 +14,17 @@ grace run
 
 # Reusable library package (creates package.grace + src/lib.grace)
 grace new --lib mathkit
+
+# Production-hardened app: strict manifest guardrails + a starter test block
+grace new --strict my_service
+cd my_service
+grace test src/main.grace
+grace audit src/main.grace --strict-ffi --strict-prod
 ```
 
 When you run `grace check`, `grace run`, or `grace build` inside a package directory without passing a file path, Grace automatically reads `entry:` from `package.grace` (defaulting to `src/main.grace`).
+
+`grace new --strict` (alias: `--agent`) writes the production guardrails from [docs/guide-build.md](./guide-build.md) into `package.grace`: `caps: []`, `ffi: .Deny`, `arith: .Trap` and `hash: .Secure`, so the new package passes `grace audit --strict-prod` out of the box. It starts with no host capabilities and no FFI — add only what the program needs to `caps` (for example `[.FsRead, .NetHttp]`) — and `hash: .Secure` turns unkeyed `std.collections` hash containers into a compile-time `error[insecure_hash_default]` with a hint to use `SecureMap` or `BTreeMap`. The starter `src/main.grace` includes a `test` block so `grace test src/main.grace` runs immediately. `--strict` also composes with `--lib` and `--workspace` (both workspace members get the guardrails and starter tests). `grace new --help` prints usage, and unknown options, extra positional arguments, or combining `--lib` with `--workspace` exit `1` without creating files.
 
 ## Anatomy of `package.grace`
 
@@ -157,7 +165,7 @@ Set `GRACE_CACHE_TRACE=1` to see hits on standard error. See [Builds and caching
 
 | Command | Action |
 |---|---|
-| `grace new [--lib \| --workspace] <name>` | Scaffold a new app (`src/main.grace`), library (`src/lib.grace`), or multi-package workspace (`workspace.grace`) |
+| `grace new [--lib \| --workspace] [--strict] <name>` | Scaffold a new app (`src/main.grace`), library (`src/lib.grace`), or multi-package workspace (`workspace.grace`); `--strict` (alias `--agent`) writes production guardrails that pass `grace audit --strict-prod` |
 | `grace add <spec> [--as a] [--tag t \| --branch b \| --rev sha]` | Add a path, `github:owner/repo`, or Git URL dependency, fetch it, and update `grace.lock` |
 | `grace install` | Fetch & verify all dependencies from `package.grace` honoring pinned commits in `grace.lock` |
 | `grace remove <alias>` | Remove a dependency from `package.grace` and update `grace.lock` |

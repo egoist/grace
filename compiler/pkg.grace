@@ -3232,20 +3232,72 @@ fn pkg_remove_manifest_dep(pkg_root: str, alias: str) -> bool with fs.Read + fs.
 // ---------------------------------------------------------------------------
 // Public CLI Handlers: `grace new`, `grace add`, `grace install`, `grace remove`, `grace pkg`
 // ---------------------------------------------------------------------------
+fn pkg_new_usage_text() -> str {
+    "usage: grace new [--lib | --workspace] [--strict] <name>\n\n" +
+    "  --lib        Create a library package (src/lib.grace)\n" +
+    "  --workspace  Create a multi-package workspace (workspace.grace + crates/)\n" +
+    "  --strict     Write production guardrails into package.grace: caps [], ffi .Deny,\n" +
+    "               arith .Trap, hash .Secure (passes `grace audit --strict-prod`)\n" +
+    "  --agent      Alias for --strict"
+}
+
+/// Manifest lines emitted only by `grace new --strict`, commented so the
+/// guardrails are self-explanatory in the scaffolded `package.grace`.
+fn pkg_new_strict_fields() -> str {
+    "    // Production guardrails (checked by `grace audit --strict-prod`):\n" +
+    "    caps: [] // capabilities the program may use, e.g. [.FsRead, .NetHttp]\n" +
+    "    ffi: .Deny // no extern FFI\n" +
+    "    arith: .Trap // trap on signed integer overflow\n" +
+    "    hash: .Secure // reject unkeyed hash containers\n"
+}
+
+/// Manifest lines for workspace members that already declare `caps`/`ffi`.
+fn pkg_new_strict_tail(strict: bool) -> str {
+    if strict { "    arith: .Trap\n    hash: .Secure\n" } else { "" }
+}
+
+fn pkg_new_print_strict(dir: str, entry_rel: str) {
+    println("strict guardrails: caps [], ffi .Deny, arith .Trap, hash .Secure")
+    println(str.concat("  verify: grace audit ", str.concat(fs.path_join(dir, entry_rel), " --strict-ffi --strict-prod")))
+}
+
 pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
+    var hi: i64 = 2
+    while hi < argc {
+        let ha = sys.arg(hi)
+        if str.eq(ha, "--help") || str.eq(ha, "-h") {
+            println(pkg_new_usage_text())
+            return 0
+        }
+        hi += 1
+    }
     var name: str = ""
     var is_lib = false
     var is_ws = false
+    var is_strict = false
     var i: i64 = 2
     while i < argc {
         let a = sys.arg(i)
         if str.eq(a, "--lib") { is_lib = true }
         else if str.eq(a, "--workspace") { is_ws = true }
-        else if !str.starts_with(a, "-") && str.len(name) == 0 { name = a }
+        else if str.eq(a, "--strict") || str.eq(a, "--agent") { is_strict = true }
+        else if str.starts_with(a, "-") {
+            io.eprintln(str.concat("error: unknown new option `", str.concat(a, "` (run `grace new --help`)")))
+            return 1
+        } else if str.len(name) == 0 {
+            name = a
+        } else {
+            io.eprintln(str.concat("error: unexpected new argument `", str.concat(a, "` (run `grace new --help`)")))
+            return 1
+        }
         i += 1
     }
+    if is_lib && is_ws {
+        io.eprintln("error: cannot combine --lib and --workspace (run `grace new --help`)")
+        return 1
+    }
     if str.len(name) == 0 {
-        io.eprintln("usage: grace new [--lib|--workspace] <name>")
+        io.eprintln(pkg_new_usage_text())
         return 1
     }
     if is_ws {
@@ -3263,15 +3315,31 @@ pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
         ws_m.push_str("    shared_lock: true\n")
         ws_m.push_str("}\n")
         let _ = fs.write_text(fs.path_join(name, "workspace.grace"), ws_m.finish())
+        let strict_tail = pkg_new_strict_tail(is_strict)
         let _ = fs.write_text(fs.path_join(name, "crates/core/package.grace"),
-            "Package {\n    name: \"core\"\n    version: \"0.1.0\"\n    entry: \"src/lib.grace\"\n    caps: []\n    ffi: .Deny\n    deps: {\n        \"std\": Dep { source: .Std, caps: [] }\n    }\n}\n")
-        let _ = fs.write_text(fs.path_join(lib_src, "lib.grace"),
-            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n")
+            "Package {\n    name: \"core\"\n    version: \"0.1.0\"\n    entry: \"src/lib.grace\"\n    caps: []\n    ffi: .Deny\n" +
+            strict_tail +
+            "    deps: {\n        \"std\": Dep { source: .Std, caps: [] }\n    }\n}\n")
+        let core_lib = if is_strict {
+            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n\ntest \"core greet works\" {\n    assert greet(\"Grace\") == \"hello, Grace\"\n}\n"
+        } else {
+            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n"
+        }
+        let _ = fs.write_text(fs.path_join(lib_src, "lib.grace"), core_lib)
         let _ = fs.write_text(fs.path_join(name, "crates/app/package.grace"),
-            "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n    deps: {\n        \"std\": Dep { source: .Std, caps: [] },\n        \"core\": Dep { path: \"../core\", caps: [], ffi: .Deny }\n    }\n}\n")
-        let _ = fs.write_text(fs.path_join(app_src, "main.grace"),
-            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n")
+            "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n" +
+            strict_tail +
+            "    deps: {\n        \"std\": Dep { source: .Std, caps: [] },\n        \"core\": Dep { path: \"../core\", caps: [], ffi: .Deny }\n    }\n}\n")
+        let app_main = if is_strict {
+            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n\ntest \"app greet works\" {\n    assert greet(\"workspace\") == \"hello, workspace\"\n}\n"
+        } else {
+            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n"
+        }
+        let _ = fs.write_text(fs.path_join(app_src, "main.grace"), app_main)
         println(str.concat("created Grace workspace `", str.concat(name, "` (workspace.grace + crates/core + crates/app)")))
+        if is_strict {
+            pkg_new_print_strict(name, "crates/app/src/main.grace")
+        }
         return 0
     }
     let src_dir = fs.path_join(name, "src")
@@ -3282,7 +3350,7 @@ pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
     let pkg_name = pkg_sanitize_alias(name)
     let entry_file = if is_lib { "src/lib.grace" } else { "src/main.grace" }
 
-    var manifest = StringBuilder.with_capacity(256)
+    var manifest = StringBuilder.with_capacity(320)
     manifest.push_str("Package {\n")
     manifest.push_str("    name: \"")
     manifest.push_str(pkg_name)
@@ -3291,6 +3359,7 @@ pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
     manifest.push_str("    entry: \"")
     manifest.push_str(entry_file)
     manifest.push_str("\"\n")
+    if is_strict { manifest.push_str(pkg_new_strict_fields()) }
     manifest.push_str("    deps: {\n")
     manifest.push_str("        \"std\": Dep { source: .Std, caps: [] }\n")
     manifest.push_str("    }\n")
@@ -3301,10 +3370,20 @@ pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
         let lib_src = str.concat("//! `", str.concat(pkg_name, "` library package.\n\n/// Returns `a + b`.\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\ntest \"add works\" {\n    assert add(20, 22) == 42\n}\n"))
         let _ = fs.write_text(fs.path_join(src_dir, "lib.grace"), lib_src)
         println(str.concat("created Grace library package `", str.concat(name, "` (package.grace + src/lib.grace)")))
+    } else if is_strict {
+        let main_src =
+            "fn greet(who: str) -> str {\n    \"Hello from Grace, \" + who + \"!\"\n}\n\n" +
+            "fn main() -> i64 {\n    println(greet(\"world\"))\n    0\n}\n\n" +
+            "test \"greet works\" {\n    assert greet(\"Grace\") == \"Hello from Grace, Grace!\"\n}\n"
+        let _ = fs.write_text(fs.path_join(src_dir, "main.grace"), main_src)
+        println(str.concat("created Grace project `", str.concat(name, "` (package.grace + src/main.grace)")))
     } else {
         let main_src = "use std.str\n\nfn main() -> i64 {\n    println(\"Hello from Grace!\")\n    0\n}\n"
         let _ = fs.write_text(fs.path_join(src_dir, "main.grace"), main_src)
         println(str.concat("created Grace project `", str.concat(name, "` (package.grace + src/main.grace)")))
+    }
+    if is_strict {
+        pkg_new_print_strict(name, entry_file)
     }
     0
 }

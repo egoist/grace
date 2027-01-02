@@ -76,6 +76,8 @@ Run the smallest command that answers the current question. Diagnostics go to st
 | Optimized build | `grace build file.grace --release -o out` | Native executable; bounds and other safety traps remain active |
 | Proof audit | `grace build file.grace --verify-proofs` | Keeps every check the prover removed and reports a wrong proof |
 
+New projects: `grace new --strict <name>` (alias `--agent`) scaffolds `package.grace` with `caps: []`, `ffi: .Deny`, `arith: .Trap` and `hash: .Secure` plus a starter `test` block, so `grace test src/main.grace` and `grace audit src/main.grace --strict-ffi --strict-prod` pass from the first commit.
+
 A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. Fix the first error and re-run; later errors are often consequences of the first one.
 
 Tests are ordinary functions with `assert`:

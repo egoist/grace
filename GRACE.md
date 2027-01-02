@@ -1028,7 +1028,7 @@ Parallel Lex & Parse ──▶ @derive, @tag_literal & Concrete comptime (`deriv
 
 **Implemented in v0.5.7 (`compiler/main.grace`):**
 ```sh
-grace new [--lib | --workspace] <NAME>
+grace new [--lib | --workspace] [--strict] <NAME>   # --strict (alias --agent) writes strict-prod guardrails; --help prints usage
 grace add <SPEC> [--as ALIAS] [--tag T | --branch B | --rev SHA]
 grace install [--help]
 grace remove <ALIAS>
