@@ -9,6 +9,7 @@ use std.fs
 use std.io
 use std.str
 use compiler.mir.*
+use compiler.par.{par_worker_count, par_run}
 use compiler.arm64_enc.*
 use compiler.arm64_isel.*
 use compiler.x64_enc.*
@@ -655,15 +656,25 @@ fn mach_sign(mut image: Bytes, uuid: i64, text_size: i64, page_shift: i64) {
     let page_size = 1 << page_shift
     let limit = image.len()
     let count = mach_align(limit, page_size) / page_size
-    var hashes = Bytes.with_capacity(32 * count)
-    var off = 0
-    while off < limit {
-        let len = if limit - off < page_size { limit - off } else { page_size }
-        let page = image.slice_copy(off, len)
-        let digest = crypto_pure.sha256_raw(page)
-        hashes.push_bytes(digest)
-        off += page_size
-    }
+    var hashes = Bytes.zeroed(32 * count)
+    let npages = (limit + page_size - 1) / page_size
+    // The first SHA-256 call builds shared tables without a lock, so hash once
+    // before any worker starts.
+    let _ = crypto_pure.sha256_raw(image.slice_copy(0, if limit < page_size { limit } else { page_size }))
+    let nw = par_worker_count(npages, 64)
+    let chunk = (npages + nw - 1) / nw
+    par_run(nw, |wid: i64| {
+        var pg = wid * chunk
+        var pg_end = pg + chunk
+        if pg_end > npages { pg_end = npages }
+        while pg < pg_end {
+            let o = pg * page_size
+            let len = if limit - o < page_size { limit - o } else { page_size }
+            let digest = crypto_pure.sha256_raw(image.slice_copy(o, len))
+            hashes.copy_from(pg * 32, digest, 0, 32)
+            pg += 1
+        }
+    })
 
     // Derive a reproducible UUID from the page hashes with a blank UUID.
     // Only page zero changes when the UUID is installed.
