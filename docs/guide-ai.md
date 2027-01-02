@@ -78,6 +78,8 @@ Run the smallest command that answers the current question. Diagnostics go to st
 
 A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. When an unresolved name is close to one in scope (a local, top-level declaration, `use` alias, glob-imported item, field, enum variant, `impl` method or builtin), the `= help:` line names it directly: `= help: did you mean \`read_text\`?`. Fix the first error and re-run; later errors are often consequences of the first one.
 
+When a tool reads diagnostics programmatically, add `--message-format=json` to `grace check`, `build`, `run`, `test`, `lint` or `opt-check`: stderr then carries one `grace-diagnostic-v1` JSON object per line (`severity`, `code`, `message`, `file`, `line`/`col`, `end_line`/`end_col`, `byte_start`/`byte_end`, `snippet`, `help`), while stdout and exit codes stay the same. See [the build guide](./guide-build.md).
+
 Tests are ordinary functions with `assert`:
 
 ```grace

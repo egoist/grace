@@ -650,6 +650,7 @@ pub static mut g_diag_help: StrVec = 0
 pub static mut g_diag_file: StrVec = 0
 static mut g_diag_warn_spans: HashSet = 0
 pub static mut g_diag_quiet: i64 = 0 // 1 = render nothing; `opt-check` reads the errors itself
+pub static mut g_message_format: i64 = 0 // 0 = human, 1 = JSON Lines (`--message-format=json`)
 
 // Multi-file source span registry (maps global byte offsets -> exact imported file + text)
 pub static mut g_src_base: Vec    = 0
@@ -2903,6 +2904,7 @@ pub fn diag_error_lines(path: str) -> Vec[i64] {
 pub fn diag_render_all(src: str, file_path: str) -> str {
     let total = g_diag_sev.len()
     if total == 0 || g_diag_quiet != 0 { return "" }
+    if g_message_format == 1 { return diag_render_json_all(src, file_path) }
     var sb = StringBuilder.with_capacity(512)
     var fallback = Vec.new()
     var i: i64 = 0
@@ -2980,6 +2982,223 @@ pub fn diag_render_all(src: str, file_path: str) -> str {
             sb.push_str(help)
             sb.push_byte(10)
         }
+        i += 1
+    }
+    sb.finish()
+}
+
+/// Returns the byte length (1..4) of a well-formed RFC 3629 UTF-8 sequence
+/// starting at `s[i]` within `s[0..n)`, or `0` if `s[i]` is invalid (rejecting
+/// overlong encodings, UTF-16 surrogates U+D800..U+DFFF, truncated sequences,
+/// stray continuations, and codepoints > U+10FFFF).
+fn diag_utf8_seq_len(s: str, i: i64, n: i64) -> i64 {
+    if i < 0 || i >= n { return 0 }
+    let c = str.byte_at(s, i)
+    if c < 0 { return 0 }
+    if c < 0x80 { return 1 }
+    if (c & 0xE0) == 0xC0 {
+        if c < 0xC2 || i + 1 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        if (b1 & 0xC0) != 0x80 { return 0 }
+        return 2
+    }
+    if (c & 0xF0) == 0xE0 {
+        if i + 2 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        let b2 = str.byte_at(s, i + 2)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0 }
+        if c == 0xE0 && b1 < 0xA0 { return 0 }
+        if c == 0xED && b1 >= 0xA0 { return 0 }
+        return 3
+    }
+    if (c & 0xF8) == 0xF0 {
+        if i + 3 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        let b2 = str.byte_at(s, i + 2)
+        let b3 = str.byte_at(s, i + 3)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0 }
+        if c == 0xF0 && b1 < 0x90 { return 0 }
+        if c > 0xF4 || (c == 0xF4 && b1 > 0x8F) { return 0 }
+        return 4
+    }
+    0
+}
+
+fn diag_json_escape(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 16)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 34 { sb.push_str("\\\""); i += 1 }
+        else if c == 92 { sb.push_str("\\\\"); i += 1 }
+        else if c == 10 { sb.push_str("\\n"); i += 1 }
+        else if c == 13 { sb.push_str("\\r"); i += 1 }
+        else if c == 9 { sb.push_str("\\t"); i += 1 }
+        else if c >= 0 && c < 32 {
+            sb.push_str("\\u00")
+            let hi = c >> 4
+            let lo = c & 15
+            var hc = 0
+            if hi < 10 { hc = 48 + hi } else { hc = 87 + hi }
+            var lc = 0
+            if lo < 10 { lc = 48 + lo } else { lc = 87 + lo }
+            sb.push_byte(hc)
+            sb.push_byte(lc)
+            i += 1
+        } else if c < 0x80 {
+            sb.push_byte(c)
+            i += 1
+        } else {
+            let seq = diag_utf8_seq_len(s, i, n)
+            if seq >= 2 {
+                var k: i64 = 0
+                while k < seq {
+                    sb.push_byte(str.byte_at(s, i + k))
+                    k += 1
+                }
+                i += seq
+            } else {
+                // Sanitize invalid UTF-8 bytes to U+FFFD (UTF-8: 0xEF 0xBF 0xBD),
+                // matching `std.rt_json_write.json_utf8_lossy`.
+                sb.push_byte(0xEF)
+                sb.push_byte(0xBF)
+                sb.push_byte(0xBD)
+                i += 1
+            }
+        }
+    }
+    sb.finish()
+}
+
+/// The `snippet` field of a JSON diagnostic: the source line without trailing
+/// whitespace, capped at 200 bytes on a UTF-8 boundary. Leading indentation is
+/// kept so `snippet[col - 1 .. end_col - 1]` is the span text on single-line spans.
+fn diag_json_snippet(use_src: str, line_st: i64, line_en: i64) -> str {
+    let n = str.len(use_src)
+    var end = line_en
+    if end > n { end = n }
+    var st = line_st
+    if st < 0 { st = 0 }
+    if end < st { return "" }
+    while end > st {
+        let ch = str.byte_at(use_src, end - 1)
+        if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
+    }
+    if end - st > 200 {
+        let lim = st + 200
+        var pos = st
+        while pos < lim {
+            let seq = diag_utf8_seq_len(use_src, pos, end)
+            let step = if seq > 0 { seq } else { 1 }
+            if pos + step > lim { break }
+            pos += step
+        }
+        end = pos
+    }
+    if end <= st { return "" }
+    str.slice(use_src, st, end)
+}
+
+/// Renders the current diagnostics as JSON Lines (one `grace-diagnostic-v1` object
+/// per diagnostic, `\n`-terminated), resolving each span against the multi-file
+/// source registry exactly like `diag_render_all`.
+pub fn diag_render_json_all(src: str, file_path: str) -> str {
+    let total = g_diag_sev.len()
+    var sb = StringBuilder.with_capacity(1024)
+    var fallback = Vec.new()
+    var i: i64 = 0
+    while i < total {
+        let sev = g_diag_sev[i]
+        let raw_st: i64 = g_diag_st[i]
+        let raw_en: i64 = g_diag_en[i]
+        let code = g_diag_code.get(i)
+        let msg = g_diag_msg.get(i)
+        let help = g_diag_help.get(i)
+
+        var use_src: str = src
+        var use_path: str = file_path
+        var st: i64 = raw_st
+        var en: i64 = raw_en
+        let si = source_for_offset(raw_st)
+        if si >= 0 {
+            use_src = ast_src_text_at(si)
+            use_path = g_src_path.get(si)
+            st -= g_src_base[si]
+            en -= g_src_base[si]
+        } else if fallback.len() == 0 {
+            index_lines(src, mut fallback)
+        }
+
+        let slen = str.len(use_src)
+        var bst = st
+        if bst < 0 { bst = 0 }
+        if bst > slen { bst = slen }
+        var ben = en
+        if ben < bst { ben = bst }
+        if ben > slen { ben = slen }
+
+        var line = 1
+        var col = 1
+        var end_line = 1
+        var end_col = 1
+        var snippet = ""
+        if si >= 0 {
+            ensure_line_index(si)
+            let base = g_src_line_base[si]
+            let cnt = g_src_line_count[si]
+            let row = line_for_offset(g_line_offsets, base, cnt, bst)
+            line = row + 1
+            let line_st = g_line_offsets[base + row]
+            let line_en = g_line_offsets[base + row + 1] - 1
+            col = bst - line_st + 1
+            if col < 1 { col = 1 }
+            let erow = line_for_offset(g_line_offsets, base, cnt, ben)
+            end_line = erow + 1
+            let end_st = g_line_offsets[base + erow]
+            end_col = ben - end_st + 1
+            if end_col < 1 { end_col = 1 }
+            snippet = diag_json_snippet(use_src, line_st, line_en)
+        } else {
+            let row = line_for_offset(fallback, 0, fallback.len() - 1, bst)
+            line = row + 1
+            let line_st = fallback[row]
+            let line_en = fallback[row + 1] - 1
+            col = bst - line_st + 1
+            if col < 1 { col = 1 }
+            let erow = line_for_offset(fallback, 0, fallback.len() - 1, ben)
+            end_line = erow + 1
+            let end_st = fallback[erow]
+            end_col = ben - end_st + 1
+            if end_col < 1 { end_col = 1 }
+            snippet = diag_json_snippet(use_src, line_st, line_en)
+        }
+
+        sb.push_str("{\"schema\":\"grace-diagnostic-v1\",\"severity\":\"")
+        if sev == 1 { sb.push_str("error") } else { sb.push_str("warning") }
+        sb.push_str("\",\"code\":\"")
+        sb.push_str(diag_json_escape(code))
+        sb.push_str("\",\"message\":\"")
+        sb.push_str(diag_json_escape(msg))
+        sb.push_str("\",\"file\":\"")
+        sb.push_str(diag_json_escape(use_path))
+        sb.push_str("\",\"line\":")
+        sb.push_i64(line)
+        sb.push_str(",\"col\":")
+        sb.push_i64(col)
+        sb.push_str(",\"end_line\":")
+        sb.push_i64(end_line)
+        sb.push_str(",\"end_col\":")
+        sb.push_i64(end_col)
+        sb.push_str(",\"byte_start\":")
+        sb.push_i64(bst)
+        sb.push_str(",\"byte_end\":")
+        sb.push_i64(ben)
+        sb.push_str(",\"snippet\":\"")
+        sb.push_str(diag_json_escape(snippet))
+        sb.push_str("\",\"help\":\"")
+        sb.push_str(diag_json_escape(help))
+        sb.push_str("\"}\n")
         i += 1
     }
     sb.finish()

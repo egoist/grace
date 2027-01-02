@@ -70,6 +70,7 @@ fn print_help() {
     println("                             wasm32, or a matching target triple")
     println("    --checked-arith          Enable signed integer overflow traps")
     println("    --verify-proofs          Keep every check the prover removed and report a wrong proof")
+    println("    --message-format <human|json>  Print diagnostics as JSON Lines on stderr (check/build/run/test/lint/opt-check)")
     println("    -l, --link-lib <lib>     Link a native shared library (adds DT_NEEDED / LC_LOAD_DYLIB)")
     println("    --no-ssr                 Skip static HTML SSR prerendering for `--target web`")
     println("    --server                 Emit native live SSR + `@server` RPC server binary (`--target web`)")
@@ -202,6 +203,13 @@ fn valid_backend(name: str) -> bool {
     false
 }
 
+fn cli_set_message_format(v: str) -> bool {
+    if str.eq(v, "json") { g_message_format = 1; return true }
+    if str.eq(v, "human") { g_message_format = 0; return true }
+    io.eprintln(str.concat("error: unknown message format `", str.concat(v, "` (expected `human` or `json`)")))
+    false
+}
+
 // Reads an optional `// @platform(os[, os-arch, ...])` header directive in `path`.
 // Returns a non-empty skip reason if the current host does not satisfy it.
 fn test_platform_skip_reason(path: str) -> str with fs.Read {
@@ -264,6 +272,13 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         else if str.eq(a, "-O2") { level = 2 }
         else if str.eq(a, "--checked-arith") { checked = true }
         else if str.eq(a, "--verify-proofs") { g_verify_proofs = 1 }
+        else if str.eq(a, "--message-format") {
+            i += 1
+            if i >= argc { io.eprintln("error: missing message format"); return 1 }
+            if !cli_set_message_format(sys.arg(i)) { return 1 }
+        } else if str.starts_with(a, "--message-format=") {
+            if !cli_set_message_format(str.slice(a, 17, str.len(a))) { return 1 }
+        }
         else if str.eq(a, "-k") || str.eq(a, "--filter") {
             i += 1
             if i >= argc { io.eprintln("error: missing test filter substring"); return 1 }
@@ -320,7 +335,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         let _ = sys.unset_env("GRACE_TEST_FILTER")
         if !had_nocache { let _ = sys.unset_env("GRACE_NO_CACHE") }
     }
-    if rc != 0 && str.len(seed_str) > 0 {
+    if rc != 0 && diag_error_count() == 0 && str.len(seed_str) > 0 {
         io.eprintln(str.concat("replay failing seed with: grace test ", str.concat(path, str.concat(" --replay ", seed_str))))
     }
     if str.len(seed_str) > 0 { let _ = sys.unset_env("GRACE_TEST_SEED") }
@@ -337,19 +352,21 @@ fn cmd_opt_check(argc: i64) -> i64 with fs.Read + fs.Write {
     var i: i64 = 2
     while i < argc {
         let a = sys.arg(i)
-        let takes = str.eq(a, "-k") || str.eq(a, "--runs") || str.eq(a, "--seed") || str.eq(a, "--keep")
+        let takes = str.eq(a, "-k") || str.eq(a, "--runs") || str.eq(a, "--seed") || str.eq(a, "--keep") || str.eq(a, "--message-format")
         if takes {
             i += 1
             if i >= argc { io.eprintln("error: missing value for $a"); return 1 }
             let v = sys.arg(i)
             if str.eq(a, "-k") { only = v }
             else if str.eq(a, "--keep") { keep = v }
+            else if str.eq(a, "--message-format") { if !cli_set_message_format(v) { return 1 } }
             else {
                 let n = str.parse_i64_or(v, -1)
                 if n < 0 { io.eprintln("error: $a takes a number, not `$v`"); return 1 }
                 if str.eq(a, "--runs") { runs = n } else { seed = n }
             }
         }
+        else if str.starts_with(a, "--message-format=") { if !cli_set_message_format(str.slice(a, 17, str.len(a))) { return 1 } }
         else if str.starts_with(a, "-") { io.eprintln("error: unexpected opt-check argument $a"); io.eprintln(usage); return 1 }
         else if !fs.is_file(a) { io.eprintln("error: cannot read `$a`"); return 1 }
         else { files.push(a) }
@@ -615,6 +632,12 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
             checked_arith = true
         } else if str.eq(a, "--verify-proofs") {
             g_verify_proofs = 1
+        } else if str.eq(a, "--message-format") {
+            if i + 1 >= argc { io.eprintln("error: missing message format"); return 1 }
+            i += 1
+            if !cli_set_message_format(sys.arg(i)) { return 1 }
+        } else if str.starts_with(a, "--message-format=") {
+            if !cli_set_message_format(str.slice(a, 17, str.len(a))) { return 1 }
         } else if str.eq(a, "-l") || str.eq(a, "--link-lib") {
             if i + 1 >= argc { io.eprintln("error: missing library name"); return 1 }
             i += 1
@@ -791,6 +814,13 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         else if str.eq(a, "--test-runner") || str.eq(a, "--test") { tests = true }
         else if str.eq(a, "--checked-arith") { checked_arith = true }
         else if str.eq(a, "--verify-proofs") { g_verify_proofs = 1 }
+        else if str.eq(a, "--message-format") {
+            if i + 1 >= argc { io.eprintln("error: missing message format"); return 1 }
+            i += 1
+            if !cli_set_message_format(sys.arg(i)) { return 1 }
+        } else if str.starts_with(a, "--message-format=") {
+            if !cli_set_message_format(str.slice(a, 17, str.len(a))) { return 1 }
+        }
         else if str.eq(a, "-l") || str.eq(a, "--link-lib") {
             if i + 1 >= argc { io.eprintln("error: missing library name"); return 1 }
             i += 1
@@ -1451,6 +1481,12 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
                 if ai >= argc { io.eprintln("error: missing target"); return 1 }
                 target = native_target(bp_normalize_target(sys.arg(ai)))
                 if target == NATIVE_NONE { io.eprintln("error: unsupported check target " + sys.arg(ai)); return 1 }
+            } else if str.eq(arg, "--message-format") {
+                ai += 1
+                if ai >= argc { io.eprintln("error: missing message format"); return 1 }
+                if !cli_set_message_format(sys.arg(ai)) { return 1 }
+            } else if str.starts_with(arg, "--message-format=") {
+                if !cli_set_message_format(str.slice(arg, 17, str.len(arg))) { return 1 }
             } else if str.len(cpath) == 0 && !str.starts_with(arg, "-") {
                 cpath = arg
             } else {
@@ -1498,6 +1534,13 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         while i < argc {
             let a = sys.arg(i)
             if str.eq(a, "--fix") { fix = true }
+            else if str.eq(a, "--message-format") {
+                i += 1
+                if i >= argc { io.eprintln("error: missing message format"); return 1 }
+                if !cli_set_message_format(sys.arg(i)) { return 1 }
+            } else if str.starts_with(a, "--message-format=") {
+                if !cli_set_message_format(str.slice(a, 17, str.len(a))) { return 1 }
+            }
             else { lpath = a }
             i += 1
         }

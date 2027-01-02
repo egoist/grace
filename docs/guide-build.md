@@ -72,6 +72,29 @@ GRACE_NO_CACHE=1 grace build main.grace -o build/fresh
 
 An unreadable or damaged entry causes Grace to repeat the check or build. Keep the directory writable only by trusted users because it contains executable code. MIR dumps, supercompilation, REPL evaluations and browser output bypass the executable cache.
 
+## Machine-readable diagnostics (`--message-format=json`)
+
+Pass `--message-format=json` (or `--message-format json`) to `grace check`, `build`, `run`, `test`, `lint` or `opt-check` to print diagnostics as JSON Lines on stderr. `stdout` and exit codes keep their usual meaning, so programs and test runners are unaffected. Each stderr line is one self-contained record:
+
+```json
+{"schema":"grace-diagnostic-v1","severity":"error","code":"type_mismatch","message":"type mismatch: expected `str`, found `i64`","file":"err.grace","line":3,"col":5,"end_line":3,"end_col":19,"byte_start":30,"byte_end":44,"snippet":"    let y: str = x","help":""}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Always `grace-diagnostic-v1` |
+| `severity` | `error` or `warning` |
+| `code` | Diagnostic code from `error[code]` / `warning[code]` |
+| `message` | Diagnostic message without the `error[code]: ` prefix |
+| `file` | Source file of the span (an imported module when the diagnostic points there) |
+| `line`, `col` | 1-based start position; `col` counts UTF-8 bytes, like the `--> file:line:col` header |
+| `end_line`, `end_col` | End position, `end_col` exclusive |
+| `byte_start`, `byte_end` | 0-based byte offsets into `file`, `byte_end` exclusive |
+| `snippet` | The `line` source text with trailing whitespace trimmed and leading indentation kept, capped at 200 bytes on a UTF-8 boundary |
+| `help` | The `= help:` text, or `""` |
+
+Lines on stderr that are not valid JSON are non-diagnostic failures (usage errors, unreadable files, manifest load failures, traps). `--message-format=human` (the default) keeps the annotated source output. An unknown value exits `1` with `error: unknown message format`.
+
 ## Native targets
 
 The default target is `native`. Use `--target` to select a different architecture, operating system or Linux loader ABI.
