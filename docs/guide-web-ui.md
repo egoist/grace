@@ -118,3 +118,11 @@ grace web --help                    # List every option
 ```
 
 Grace's pure-Grace Wasm32 binary emitter compiles each island directly into a `.wasm` module of ~1.5–3.5 KiB (about 10 KiB more if it uses `Vec` or builds strings) and ships `web.islands_runtime_js()` (`< 3 KiB`) for hydration — with zero JavaScript build tools. For full-app routing, SSR, and automatic static site generation with progressive WASM hydration (which now powers [grace.egoist.dev](https://grace.egoist.dev/) itself), see the [Native & Web UI (`std.ui`) Guide](./guide-native-ui.html).
+
+## Browser WebView bridge
+
+A browser `<WebView>` is a sandboxed iframe. Inline HTML (`webview_load_html`) receives a bridge bound to that document only: the document must present a per-load nonce from origin `null`, and the host then hands it a `MessageChannel`. `window.grace.postMessage` and host commands (`webview_eval_js`, back, forward, reload) travel on that channel. They are not posted to `*`.
+
+The `srcdoc` attribute is not a credential. It remains after the iframe navigates, so the host does not trust it. Navigating away from the inline document, or loading an external URL with `webview_load_url`, closes the channel. After that, a host command is not delivered to the frame, and a message from the frame is not delivered to Grace. External URLs do not receive the injected script. A later inline load creates a new nonce and a new channel. Reloading the same inline document may bind a new channel for that same document.
+
+Guest strings crossing this host fail closed. If allocation returns null, the host throws and does not write at Wasm memory offset 0. A read whose pointer is outside the Wasm buffer, or whose bytes have no trailing NUL, throws instead of decoding a slice through the last byte.

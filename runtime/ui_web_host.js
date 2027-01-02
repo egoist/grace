@@ -20,14 +20,23 @@ window.__graceBootWeb = async function (options) {
   function read(ptr) {
     if (!ptr) return "";
     const bytes = memory(), start = Number(ptr);
-    return decoder.decode(bytes.subarray(start, bytes.indexOf(0, start)));
+    if (!Number.isSafeInteger(start) || start < 0 || start >= bytes.length) {
+      throw new Error("grace web string is out of bounds");
+    }
+    const end = bytes.indexOf(0, start);
+    if (end < 0) throw new Error("grace web string is not terminated");
+    return decoder.decode(bytes.subarray(start, end));
   }
   function alloc(text) {
     const bytes = encoder.encode(text);
     const ptr = wasm.grace_web_alloc(BigInt(bytes.length + 1));
-    const dest = memory();
-    dest.set(bytes, Number(ptr));
-    dest[Number(ptr) + bytes.length] = 0;
+    if (!ptr) throw new Error("grace web string allocation failed");
+    const dest = memory(), at = Number(ptr);
+    if (!Number.isSafeInteger(at) || at < 0 || at + bytes.length >= dest.length) {
+      throw new Error("grace web string allocation is out of bounds");
+    }
+    dest.set(bytes, at);
+    dest[at + bytes.length] = 0;
     return ptr;
   }
   function pass(text, fn) {
@@ -37,22 +46,125 @@ window.__graceBootWeb = async function (options) {
   const index = el => BigInt(el?.dataset.gr ?? -1);
   const message = (el, text) => pass(text, p => wasm.grace_web_webview_msg(index(el), p));
 
-  // Script-bearing local WebViews run in a separate, unique origin. Only
-  // the embedding page can send commands to the bridge, and only a mounted
-  // frame can send a message back. External URLs get no injected script.
-  function loadHTML(frame, html, base) {
+  // Script-bearing local WebViews run in a separate, unique origin. The
+  // srcdoc attribute stays set after the frame navigates, so it is not a
+  // credential. Each inline load gets a nonce and a MessageChannel; commands
+  // and view messages travel only on that channel, and only while it is live.
+  const bridges = new WeakMap();
+  const navGuards = new WeakSet();
+  const parentOrigin = () => {
+    const origin = location.origin;
+    return typeof origin === "string" && origin !== "" ? origin : "null";
+  };
+  function newNonce() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    let hex = "";
+    for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+    return hex;
+  }
+  function dropBridge(frame, permanent) {
+    const bridge = bridges.get(frame);
+    if (!bridge) return;
+    bridge.live = false;
+    if (permanent) bridge.closed = true;
+    const port = bridge.port;
+    bridge.port = null;
+    try { port?.close(); } catch { /* already closed */ }
+  }
+  function onPortMessage(frame, ev) {
+    const bridge = bridges.get(frame);
+    if (!bridge || bridge.closed || !bridge.port) return;
+    const data = ev.data;
+    if (!data || data.nonce !== bridge.nonce) return;
+    if (data.graceBridge === "ready") {
+      bridge.live = true;
+      return;
+    }
+    if (bridge.live && typeof data.grace === "string") message(bridge.view, data.grace);
+  }
+  function grantPort(frame, bridge) {
+    const channel = new MessageChannel();
+    try { bridge.port?.close(); } catch { /* already closed */ }
+    bridge.port = channel.port1;
+    bridge.transferred = true;
+    bridge.live = false;
+    bridge.pendingReload = 0;
+    bridge.allowRebind = false;
+    bridge.port.onmessage = ev => onPortMessage(frame, ev);
+    frame.contentWindow?.postMessage(
+      { graceBridge: "bind", nonce: bridge.nonce },
+      "null",
+      [channel.port2]
+    );
+  }
+  function ensureLoadGuard(frame) {
+    if (navGuards.has(frame)) return;
+    navGuards.add(frame);
+    frame.addEventListener("load", () => {
+      const bridge = bridges.get(frame);
+      if (!bridge || bridge.closed) return;
+      if (!bridge.sawLoad) {
+        bridge.sawLoad = true;
+        return;
+      }
+      // The load that follows a reload is still the inline document. A later
+      // load is navigation away; the srcdoc attribute does not tell them apart.
+      if (bridge.expectLoad) {
+        bridge.expectLoad = false;
+        bridge.allowRebind = false;
+        return;
+      }
+      dropBridge(frame, true);
+    });
+  }
+  function loadHTML(frame, html, base, view) {
     const prefix = document.createElement("base");
     if (base) prefix.href = base;
+    dropBridge(frame, false);
+    const bridge = {
+      nonce: newNonce(),
+      view: view || frame,
+      port: null,
+      live: false,
+      closed: false,
+      sawLoad: false,
+      transferred: false,
+      allowRebind: false,
+      pendingReload: 0,
+      reloadGen: 0,
+      expectLoad: false,
+    };
+    bridges.set(frame, bridge);
+    ensureLoadGuard(frame);
+    const origin = parentOrigin();
     frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
     frame.srcdoc = (base ? prefix.outerHTML : "") + `<script>
-      window.grace={postMessage:m=>parent.postMessage({grace:String(m)},"*")};
-      addEventListener("message", e=>{
-        if(e.source!==parent || !e.data)return;
-        if(e.data.cmd==="eval_js") (0,eval)(e.data.code);
-        if(e.data.cmd==="go_back") history.back();
-        if(e.data.cmd==="go_forward") history.forward();
-        if(e.data.cmd==="reload") location.reload();
+      "use strict";
+      const nonce = ${JSON.stringify(bridge.nonce)};
+      const parentOrigin = ${JSON.stringify(origin)};
+      let port = null;
+      window.grace = { postMessage(m) { if (port) port.postMessage({ grace: String(m), nonce }); } };
+      addEventListener("message", e => {
+        if (e.source !== parent || !e.data || !e.ports || !e.ports[0]) return;
+        if (e.origin !== parentOrigin) return;
+        if (e.data.graceBridge !== "bind" || e.data.nonce !== nonce) return;
+        port = e.ports[0];
+        port.start();
+        port.onmessage = ev => {
+          const data = ev.data;
+          if (!data || data.nonce !== nonce) return;
+          if (data.cmd === "eval_js") (0, eval)(data.code);
+          if (data.cmd === "go_back") history.back();
+          if (data.cmd === "go_forward") history.forward();
+          if (data.cmd === "reload") location.reload();
+        };
+        port.postMessage({ graceBridge: "ready", nonce });
       });
+      addEventListener("pagehide", () => {
+        parent.postMessage({ graceBridge: "end", nonce }, parentOrigin);
+      });
+      parent.postMessage({ graceBridge: "want", nonce }, parentOrigin);
     <\/script>` + html;
   }
   const contents = new WeakMap();
@@ -235,12 +347,27 @@ window.__graceBootWeb = async function (options) {
         el.shadowRoot.replaceChildren(frame);
       }
       if (!frame) return;
-      if (cmd === "load_html") loadHTML(frame, arg, read(b));
-      else if (cmd === "load_url" && /^https?:/i.test(arg)) {
-        frame.removeAttribute("srcdoc");
-        frame.src = arg;
-      } else if (frame.hasAttribute("srcdoc")) frame.contentWindow.postMessage({ cmd, code: arg }, "*");
-      else if (cmd === "reload") frame.src = frame.src;
+      if (cmd === "load_html") loadHTML(frame, arg, read(b), el);
+      else if (cmd === "load_url") {
+        if (/^https?:/i.test(arg)) {
+          dropBridge(frame, true);
+          frame.removeAttribute("srcdoc");
+          frame.src = arg;
+        }
+      } else if (cmd === "reload") {
+        const bridge = bridges.get(frame);
+        if (bridge?.live && bridge.port && !bridge.closed) {
+          bridge.reloadGen += 1;
+          bridge.pendingReload = bridge.reloadGen;
+          bridge.allowRebind = true;
+          bridge.expectLoad = true;
+          bridge.port.postMessage({ cmd, nonce: bridge.nonce });
+        } else if (!bridge || bridge.closed) frame.src = frame.src;
+      } else {
+        const bridge = bridges.get(frame);
+        if (!bridge?.live || bridge.closed || !bridge.port) return;
+        bridge.port.postMessage({ cmd, code: arg, nonce: bridge.nonce });
+      }
     },
   };
 
@@ -283,10 +410,27 @@ window.__graceBootWeb = async function (options) {
     window.addEventListener("resize", () => wasm.grace_web_resize(BigInt(innerWidth), BigInt(innerHeight), devicePixelRatio));
     scheme.addEventListener("change", () => wasm.grace_web_theme_changed(BigInt(scheme.matches)));
     window.addEventListener("message", e => {
-      if (typeof e.data?.grace !== "string") return;
+      if (e.origin !== "null" || !e.data || typeof e.data !== "object") return;
+      const data = e.data;
+      if (data.graceBridge !== "want" && data.graceBridge !== "end") return;
       for (const el of root.querySelectorAll("[data-gr-view]")) {
         const frame = el.localName === "iframe" ? el : el.shadowRoot?.querySelector("iframe");
-        if (frame?.contentWindow === e.source && frame?.hasAttribute("srcdoc")) message(el, e.data.grace);
+        if (!frame || frame.contentWindow !== e.source) continue;
+        const bridge = bridges.get(frame);
+        if (!bridge || bridge.closed || data.nonce !== bridge.nonce) continue;
+        if (data.graceBridge === "want") {
+          if (bridge.transferred && !bridge.allowRebind && !bridge.pendingReload) continue;
+          bridge.view = bridge.view || el;
+          grantPort(frame, bridge);
+        } else {
+          bridge.live = false;
+          if (!bridge.allowRebind && !bridge.pendingReload) dropBridge(frame, true);
+          else {
+            const port = bridge.port;
+            bridge.port = null;
+            try { port?.close(); } catch { /* already closed */ }
+          }
+        }
       }
     });
     window.addEventListener("popstate", e => {
@@ -297,6 +441,17 @@ window.__graceBootWeb = async function (options) {
       cursor = pos < 0 ? 0 : pos;
       pass(url, p => wasm.grace_web_popstate(p, BigInt(pos)));
     });
+  }
+
+  if (globalThis.__GRACE_WEB_HOST_TEST === true && options.testWasm) {
+    wasm = options.testWasm;
+    listen();
+    globalThis.__graceWebHostTest = {
+      read,
+      alloc,
+      cmd: grace.grace_js_webview_cmd,
+    };
+    return 0n;
   }
 
   const bytes = wasmBase64 ? Uint8Array.from(atob(wasmBase64), c => c.charCodeAt(0)) :
