@@ -171,6 +171,12 @@ impl Renderable for OwnedItem {
     }
 }
 
+impl OwnedItem {
+    pub fn opt_val(self, i: i64) -> Option[str] {
+        Option.Some(str.from_i64(self.base + i))
+    }
+}
+
 struct BorrowedItem {
     tag: i64,
 }
@@ -178,6 +184,28 @@ struct BorrowedItem {
 impl Renderable for BorrowedItem {
     fn render_val(self, _i: i64) -> str {
         g_borrowed_heap
+    }
+}
+
+impl BorrowedItem {
+    pub fn opt_val(self, _i: i64) -> Option[str] {
+        Option.Some(g_borrowed_heap)
+    }
+}
+
+struct StaticBorrowedItem {
+    tag: i64,
+}
+
+impl Renderable for StaticBorrowedItem {
+    fn render_val(self, _i: i64) -> str {
+        "static_rodata_item_payload_0123456789abcdef0123456789abcdef"
+    }
+}
+
+impl StaticBorrowedItem {
+    pub fn opt_val(self, _i: i64) -> Option[str] {
+        Option.Some("static_rodata_opt_payload_0123456789abcdef0123456789abcdef")
     }
 }
 
@@ -250,6 +278,11 @@ struct Named {
 impl Named {
     pub fn borrow_name(self) -> str of(self) {
         self.name
+    }
+
+    pub fn borrow_name_via_var(self) -> str of(self) {
+        var s = self.name
+        s
     }
 
     pub fn fwd_borrow(self) -> str of(self) {
@@ -332,6 +365,459 @@ impl OptHolder {
             Option.Some(str.from_i64(self.base + i))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Adversarial memory-safety regression helpers (Findings #1-#8)
+// ---------------------------------------------------------------------------
+
+// Finding #2: two enums sharing unqualified variant name `Wrap`, iterated via custom `next()`
+enum AdvE1 {
+    Wrap(OwnedItem),
+}
+
+enum AdvE2 {
+    Wrap(BorrowedItem),
+}
+
+enum AdvE3 {
+    Wrap(StaticBorrowedItem),
+}
+
+// Reverse declaration order: `BorrowedItem` enum first, `OwnedItem` enum last,
+// exercising both `g_ml_var_fb_enum` (first-wins) and `g_mod_var_i` (last-wins).
+enum AdvE4 {
+    WrapRev(StaticBorrowedItem),
+}
+
+enum AdvE5 {
+    WrapRev(OwnedItem),
+}
+
+struct AdvE4Iter {
+    done: bool,
+}
+
+impl AdvE4Iter {
+    pub fn next(mut self) -> Option[AdvE4] {
+        if self.done {
+            return Option.None
+        }
+        self.done = true
+        Option.Some(AdvE4.WrapRev(StaticBorrowedItem { tag: 1 }))
+    }
+}
+
+struct AdvE2Iter {
+    done: bool,
+}
+
+impl AdvE2Iter {
+    pub fn next(mut self) -> Option[AdvE2] {
+        if self.done {
+            return Option.None
+        }
+        self.done = true
+        Option.Some(AdvE2.Wrap(BorrowedItem { tag: 1 }))
+    }
+}
+
+struct AdvE3Iter {
+    done: bool,
+}
+
+impl AdvE3Iter {
+    pub fn next(mut self) -> Option[AdvE3] {
+        if self.done {
+            return Option.None
+        }
+        self.done = true
+        Option.Some(AdvE3.Wrap(StaticBorrowedItem { tag: 1 }))
+    }
+}
+
+// Zero-shadowing (no outer `h`): unqualified `.Wrap(h)` on `scr_en == 0` must NOT fall back to `AdvE1`.
+fn adv_zero_shadow_heap_iter() -> str {
+    let _keep_e1 = AdvE1.Wrap(OwnedItem { base: 100000 })
+    var it = AdvE2Iter { done: false }
+    for e in it {
+        match e {
+            .Wrap(h) => return h.render_val(0)
+        }
+    }
+    str.from_i64(100000)
+}
+
+fn adv_zero_shadow_rodata_iter() -> str {
+    let _keep_e1 = AdvE1.Wrap(OwnedItem { base: 100000 })
+    var it = AdvE3Iter { done: false }
+    for e in it {
+        match e {
+            .Wrap(h) => return h.render_val(0)
+        }
+    }
+    str.from_i64(100000)
+}
+
+fn adv_zero_shadow_rev_rodata_iter() -> str {
+    let _keep_e5 = AdvE5.WrapRev(OwnedItem { base: 100000 })
+    var it = AdvE4Iter { done: false }
+    for e in it {
+        match e {
+            .WrapRev(h) => return h.render_val(0)
+        }
+    }
+    str.from_i64(100000)
+}
+
+fn adv_opt_zero_shadow_rodata_iter() -> Option[str] {
+    let _keep_e1 = AdvE1.Wrap(OwnedItem { base: 100000 })
+    var it = AdvE3Iter { done: false }
+    for e in it {
+        match e {
+            .Wrap(h) => return h.opt_val(0)
+        }
+    }
+    Option.Some(str.from_i64(100000))
+}
+
+// Outer `let h = OwnedItem` shadowed by unresolved `.Wrap(h)` must fail closed.
+fn adv_outer_shadow_heap_iter() -> str {
+    let h = OwnedItem { base: 100000 }
+    var it = AdvE2Iter { done: false }
+    for e in it {
+        match e {
+            .Wrap(h) => return h.render_val(0)
+        }
+    }
+    h.render_val(0)
+}
+
+fn adv_outer_shadow_rodata_iter() -> str {
+    let h = OwnedItem { base: 100000 }
+    var it = AdvE3Iter { done: false }
+    for e in it {
+        match e {
+            .Wrap(h) => return h.render_val(0)
+        }
+    }
+    h.render_val(0)
+}
+
+// Finding #3: `while is`, `try ... catch h`, and `if is && rhs` shadowing
+fn eat_str(_s: str) -> bool {
+    true
+}
+
+fn eat_opt(_o: Option[str]) -> bool {
+    true
+}
+
+fn throw_borrowed_item() -> i64 throws BorrowedItem {
+    throw BorrowedItem { tag: 1 }
+}
+
+fn throw_static_item() -> i64 throws StaticBorrowedItem {
+    throw StaticBorrowedItem { tag: 1 }
+}
+
+fn adv_while_is_borrowed(opt: Option[BorrowedItem]) -> str {
+    let h = OwnedItem { base: 100000 }
+    while opt is Option.Some(h) {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+fn adv_while_is_rodata(opt: Option[StaticBorrowedItem]) -> str {
+    let h = OwnedItem { base: 100000 }
+    while opt is Option.Some(h) {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+fn adv_catch_borrowed() -> str {
+    let h = OwnedItem { base: 100000 }
+    let _ = throw_borrowed_item() catch h => {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+fn adv_catch_rodata() -> str {
+    let h = OwnedItem { base: 100000 }
+    let _ = throw_static_item() catch h => {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+fn adv_if_and_rhs_borrowed(opt: Option[BorrowedItem]) -> str {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) && eat_str(return h.render_val(0)) {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+fn adv_if_and_rhs_rodata(opt: Option[StaticBorrowedItem]) -> str {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) && eat_str(return h.render_val(0)) {
+        return h.render_val(0)
+    }
+    h.render_val(0)
+}
+
+// Finding #4: `Option[str]` shadowing across match arm, match guard, if is, if is && rhs, for, while is, catch
+fn adv_opt_match_arm_borrowed(opt: Option[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    match opt {
+        Option.Some(h) => return h.opt_val(0)
+        Option.None => {}
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_match_arm_rodata(opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    match opt {
+        Option.Some(h) => return h.opt_val(0)
+        Option.None => {}
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_match_guard_borrowed(opt: Option[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    match opt {
+        Option.Some(h) if eat_opt(return h.opt_val(0)) => {}
+        _ => {}
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_match_guard_rodata(opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    match opt {
+        Option.Some(h) if eat_opt(return h.opt_val(0)) => {}
+        _ => {}
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_match_guard_is_rodata(flag: bool, opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    match flag {
+        true if opt is Option.Some(h) => return h.opt_val(0)
+        _ => {}
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_if_is_borrowed(opt: Option[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_if_is_rodata(opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_if_and_borrowed(opt: Option[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) && eat_opt(return h.opt_val(0)) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_if_and_rodata(opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    if opt is Option.Some(h) && eat_opt(return h.opt_val(0)) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_for_borrowed(items: Vec[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    for h in items {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_for_rodata(items: Vec[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    for h in items {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_while_is_borrowed(opt: Option[BorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    while opt is Option.Some(h) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_while_is_rodata(opt: Option[StaticBorrowedItem]) -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    while opt is Option.Some(h) {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_catch_borrowed() -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    let _ = throw_borrowed_item() catch h => {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+fn adv_opt_catch_rodata() -> Option[str] {
+    let h = OwnedItem { base: 100000 }
+    let _ = throw_static_item() catch h => {
+        return h.opt_val(0)
+    }
+    h.opt_val(0)
+}
+
+// Finding #5: `with sim.seed(opt ?? return ...)` and `html { span { {opt ?? return ...} } }`
+fn adv_with_seed_borrowed(opt: Option[i64]) -> str {
+    with sim.seed(opt ?? return g_borrowed_heap) {
+        let _ = 1
+    }
+    str.from_i64(100000)
+}
+
+fn adv_with_seed_rodata(opt: Option[i64]) -> str {
+    with sim.seed(opt ?? return "static_rodata_with_seed_0123456789abcdef0123456789abcdef") {
+        let _ = 1
+    }
+    str.from_i64(100000)
+}
+
+fn adv_html_interp_borrowed(opt: Option[i64]) -> str {
+    let _ = html {
+        span {
+            {opt ?? return g_borrowed_heap}
+        }
+    }
+    str.from_i64(100000)
+}
+
+fn adv_html_interp_rodata(opt: Option[i64]) -> str {
+    let _ = html {
+        span {
+            {opt ?? return "static_rodata_html_interp_0123456789abcdef0123456789abcdef"}
+        }
+    }
+    str.from_i64(100000)
+}
+
+fn adv_opt_with_seed_borrowed(opt: Option[i64]) -> Option[str] {
+    let b = BorrowedItem { tag: 1 }
+    with sim.seed(opt ?? return b.opt_val(0)) {
+        let _ = 1
+    }
+    Option.Some(str.from_i64(100000))
+}
+
+fn adv_opt_html_interp_borrowed(opt: Option[i64]) -> Option[str] {
+    let b = BorrowedItem { tag: 1 }
+    let _ = html {
+        span {
+            {opt ?? return b.opt_val(0)}
+        }
+    }
+    Option.Some(str.from_i64(100000))
+}
+
+// Finding #6: custom struct `slice` (`self[0..3]`) & `add` (`self + other`) returning borrowed `str`
+struct BorrowedOps {
+    tag: i64,
+}
+
+impl BorrowedOps {
+    pub fn slice(self, _lo: i64, _hi: i64) -> str {
+        g_borrowed_heap
+    }
+
+    pub fn add(self, _other: BorrowedOps) -> str {
+        g_borrowed_heap
+    }
+}
+
+struct StaticOps {
+    tag: i64,
+}
+
+impl StaticOps {
+    pub fn slice(self, _lo: i64, _hi: i64) -> str {
+        "static_rodata_custom_slice_0123456789abcdef0123456789abcdef"
+    }
+
+    pub fn add(self, _other: StaticOps) -> str {
+        "static_rodata_custom_add_0123456789abcdef0123456789abcdef"
+    }
+}
+
+fn adv_custom_slice_borrowed(x: BorrowedOps) -> str {
+    x[0..3]
+}
+
+fn adv_custom_add_borrowed(a: BorrowedOps, b: BorrowedOps) -> str {
+    a + b
+}
+
+fn adv_custom_slice_rodata(x: StaticOps) -> str {
+    x[0..3]
+}
+
+fn adv_custom_add_rodata(a: StaticOps, b: StaticOps) -> str {
+    a + b
+}
+
+fn adv_custom_slice_local_rodata(x: StaticOps) -> str {
+    let s = x[0..3]
+    s
+}
+
+fn adv_custom_add_local_rodata(a: StaticOps, b: StaticOps) -> str {
+    let s = a + b
+    s
+}
+
+fn adv_custom_slice_opt_borrowed(x: BorrowedOps) -> Option[str] {
+    Option.Some(x[0..3])
+}
+
+fn adv_custom_add_opt_borrowed(a: BorrowedOps, b: BorrowedOps) -> Option[str] {
+    Option.Some(a + b)
+}
+
+// Finding #7: pure-literal local and `of(self)` + `var s = self.name; s`
+fn adv_pure_lit_local() -> str {
+    let s = "static_pure_literal_local"
+    s
+}
+
+fn adv_pure_lit_opt_local() -> Option[str] {
+    let s = "static_pure_literal_opt_local"
+    Option.Some(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -530,10 +1016,12 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
 
     let helper_src =
         "use std.str\n" +
+        "use std.prelude.{Option}\n" +
         "pub struct CrossHelper { base: i64 }\n" +
         "impl CrossHelper {\n" +
         "    pub fn new(base: i64) -> CrossHelper { CrossHelper { base: base } }\n" +
         "    pub fn make_static(n: i64) -> str { str.from_i64(n) }\n" +
+        "    pub fn make_opt_static(n: i64) -> Option[str] { if n < 0 { Option.None } else { Option.Some(str.from_i64(n)) } }\n" +
         "    pub fn fwd(self, i: i64) -> str { self.render(i) }\n" +
         "    pub fn render(self, i: i64) -> str { str.from_i64(self.base + i) }\n" +
         "}\n"
@@ -541,6 +1029,7 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
     let probe =
         "use std.str\n" +
         "use std.ffi.{CStr}\n" +
+        "use std.prelude.{Option}\n" +
         "use helper\n" +
         "static mut g_bor: str = \"abc\"\n" +
         "struct RevLabel { base: i64 }\n" +
@@ -553,6 +1042,7 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "impl CrossWrap {\n" +
         "    pub fn fwd_inst(self, i: i64) -> str { self.h.fwd(i) }\n" +
         "    pub fn fwd_static(self, i: i64) -> str { helper.CrossHelper.make_static(i) }\n" +
+        "    pub fn fwd_static_opt(self, i: i64) -> Option[str] { helper.CrossHelper.make_opt_static(i) }\n" +
         "}\n" +
         "enum Tag { Num(i64), Empty }\n" +
         "impl Tag {\n" +
@@ -569,38 +1059,57 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
         "struct Named { name: str, base: i64 }\n" +
         "impl Named {\n" +
         "    pub fn borrow_name(self) -> str of(self) { self.name }\n" +
+        "    pub fn borrow_name_via_var(self) -> str of(self) { var s = self.name; s }\n" +
         "    pub fn fwd_borrow(self) -> str of(self) { self.borrow_name() }\n" +
         "    pub fn borrow_static(self) -> str { g_bor }\n" +
         "    pub fn fwd_borrow_static(self) -> str { self.borrow_static() }\n" +
         "    pub fn mixed_borrow(self, flag: bool, i: i64) -> str { if flag { g_bor } else { str.from_i64(self.base + i) } }\n" +
         "    pub fn shadow_helper(self, i: i64) -> str { let h = BorrowedItem { tag: 1 }; let s = h.render_val(i); let h = OwnedItem { base: self.base }; let _ = h.render_val(i); s }\n" +
         "}\n" +
+        "struct BorrowedOps { tag: i64 }\n" +
+        "impl BorrowedOps {\n" +
+        "    pub fn slice(self, _lo: i64, _hi: i64) -> str { g_bor }\n" +
+        "    pub fn add(self, _other: BorrowedOps) -> str { g_bor }\n" +
+        "}\n" +
+        "@noinline fn pure_lit_local() -> str { let s = \"static\"; s }\n" +
+        "@noinline fn pure_lit_opt_local() -> Option[str] { let s = \"static\"; Option.Some(s) }\n" +
+        "@noinline fn pure_lit_opt_direct() -> Option[str] { Option.Some(\"static\") }\n" +
+        "fn custom_slice_bor(x: BorrowedOps) -> str { x[0..3] }\n" +
+        "fn custom_add_bor(a: BorrowedOps, b: BorrowedOps) -> str { a + b }\n" +
         "fn free_fwd(other: RevLabel, i: i64) -> str { other.top(i) }\n" +
         "fn fwd_cstr(c: CStr) -> str { c.to_str() }\n" +
         "fn fwd_dyn(d: dyn Renderable, i: i64) -> str { d.render_val(i) }\n" +
         "@noinline fn caller_fwd(l: RevLabel, i: i64) -> i64 { let s = l.top(i); s.len() }\n" +
         "@noinline fn caller_cross_inst(w: CrossWrap, i: i64) -> i64 { let s = w.fwd_inst(i); s.len() }\n" +
         "@noinline fn caller_cross_static(w: CrossWrap, i: i64) -> i64 { let s = w.fwd_static(i); s.len() }\n" +
+        "@noinline fn caller_cross_static_opt(w: CrossWrap, i: i64) -> i64 { let s = w.fwd_static_opt(i) ?? \"\"; s.len() }\n" +
         "@noinline fn caller_enum(t: Tag) -> i64 { let s = t.fwd(); s.len() }\n" +
         "@noinline fn caller_gen_owned(h: Holder[OwnedItem], i: i64) -> i64 { let s = h.fwd(i); s.len() }\n" +
         "@noinline fn caller_gen_borrow(h: Holder[BorrowedItem], i: i64) -> i64 { let s = h.fwd(i); s.len() }\n" +
         "@noinline fn caller_other(l: RevLabel, i: i64) -> i64 { let s = free_fwd(l, i); s.len() }\n" +
         "@noinline fn caller_borrow(n: Named) -> i64 { let s = n.fwd_borrow(); s.len() }\n" +
+        "@noinline fn caller_borrow_via_var(n: Named) -> i64 { let s = n.borrow_name_via_var(); s.len() }\n" +
         "@noinline fn caller_borrow_static(n: Named) -> i64 { let s = n.fwd_borrow_static(); s.len() }\n" +
         "@noinline fn caller_mixed_borrow(n: Named, flag: bool, i: i64) -> i64 { let s = n.mixed_borrow(flag, i); s.len() }\n" +
         "@noinline fn caller_shadow_helper(n: Named, i: i64) -> i64 { let s = n.shadow_helper(i); s.len() }\n" +
+        "@noinline fn caller_pure_lit() -> i64 { let s = pure_lit_local(); s.len() }\n" +
+        "@noinline fn caller_pure_lit_opt() -> i64 { let s = pure_lit_opt_local() ?? \"\"; s.len() }\n" +
+        "@noinline fn caller_pure_lit_opt_direct() -> i64 { let s = pure_lit_opt_direct() ?? \"\"; s.len() }\n" +
+        "@noinline fn caller_custom_slice(x: BorrowedOps) -> i64 { let s = custom_slice_bor(x); s.len() }\n" +
+        "@noinline fn caller_custom_add(a: BorrowedOps, b: BorrowedOps) -> i64 { let s = custom_add_bor(a, b); s.len() }\n" +
         "@noinline fn caller_cstr(c: CStr) -> i64 { let s = fwd_cstr(c); s.len() }\n" +
         "@noinline fn caller_dyn(d: dyn Renderable, i: i64) -> i64 { let s = fwd_dyn(d, i); s.len() }\n" +
         "fn main() {\n" +
         "    let l = RevLabel { base: 100000 }\n" +
         "    let w = CrossWrap { h: helper.CrossHelper.new(100000) }\n" +
         "    let n = Named { name: \"abc\", base: 100000 }\n" +
+        "    let bo = BorrowedOps { tag: 1 }\n" +
         "    let c = CStr.from_str(\"abc\").unwrap()\n" +
         "    let ho = Holder[OwnedItem] { item: OwnedItem { base: 100000 } }\n" +
         "    let hb = Holder[BorrowedItem] { item: BorrowedItem { tag: 1 } }\n" +
         "    let d1: dyn Renderable = OwnedItem { base: 100000 }\n" +
         "    let d2: dyn Renderable = BorrowedItem { tag: 1 }\n" +
-        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1)\n" +
+        "    let total = caller_fwd(l, 1) + caller_cross_inst(w, 1) + caller_cross_static(w, 1) + caller_cross_static_opt(w, 1) + caller_enum(Tag.Num(100)) + caller_gen_owned(ho, 1) + caller_gen_borrow(hb, 1) + caller_other(l, 1) + caller_borrow(n) + caller_borrow_via_var(n) + caller_borrow_static(n) + caller_mixed_borrow(n, true, 1) + caller_shadow_helper(n, 1) + caller_pure_lit() + caller_pure_lit_opt() + caller_pure_lit_opt_direct() + caller_custom_slice(bo) + caller_custom_add(bo, bo) + caller_cstr(c) + caller_dyn(d1, 1) + caller_dyn(d2, 1)\n" +
         "    assert total > 0\n" +
         "}\n"
 
@@ -631,20 +1140,218 @@ test "emit-mir confirms grace_str_free on forwarded owned methods and omits it o
     assert str.contains(mir_fn_body(mir_text, "caller_fwd"), "grace_str_free")
     assert str.contains(mir_fn_body(mir_text, "caller_cross_inst"), "grace_str_free")
     assert str.contains(mir_fn_body(mir_text, "caller_cross_static"), "grace_str_free")
+    assert str.contains(mir_fn_body(mir_text, "caller_cross_static_opt"), "grace_str_free")
     assert str.contains(mir_fn_body(mir_text, "caller_enum"), "grace_str_free")
     assert str.contains(mir_fn_body(mir_text, "caller_gen_owned"), "grace_str_free")
     assert str.contains(mir_fn_body(mir_text, "caller_other"), "grace_str_free")
 
-    // Borrowed, mixed-borrowed, shadowed-borrowed, CStr.to_str, and dyn Trait callers MUST NOT emit grace_str_free
+    // Borrowed, mixed-borrowed, shadowed-borrowed, custom slice/add, pure-literal, CStr.to_str, and dyn Trait callers MUST NOT emit grace_str_free
     assert !str.contains(mir_fn_body(mir_text, "caller_gen_borrow"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_borrow"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_borrow_via_var"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_borrow_static"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_mixed_borrow"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_shadow_helper"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_pure_lit"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_pure_lit_opt"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_pure_lit_opt_direct"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_custom_slice"), "grace_str_free")
+    assert !str.contains(mir_fn_body(mir_text, "caller_custom_add"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_cstr"), "grace_str_free")
     assert !str.contains(mir_fn_body(mir_text, "caller_dyn"), "grace_str_free")
 
+    // Medium #7: pure-literal locals and `of(self)` `var s = self.name; s` MUST NOT emit spurious `grace_str_dup` / `grace_str_own`
+    let pure_lit_mir = mir_fn_body(mir_text, "pure_lit_local")
+    assert pure_lit_mir.len() > 0
+    assert !str.contains(pure_lit_mir, "grace_str_dup")
+    assert !str.contains(pure_lit_mir, "grace_str_own")
+
+    let pure_lit_opt_mir = mir_fn_body(mir_text, "pure_lit_opt_local")
+    assert pure_lit_opt_mir.len() > 0
+    assert !str.contains(pure_lit_opt_mir, "grace_str_dup")
+
+    let pure_lit_opt_dir_mir = mir_fn_body(mir_text, "pure_lit_opt_direct")
+    assert pure_lit_opt_dir_mir.len() > 0
+    assert !str.contains(pure_lit_opt_dir_mir, "grace_str_dup")
+
+    let borrow_var_mir = mir_fn_body(mir_text, "Named_borrow_name_via_var")
+    assert borrow_var_mir.len() > 0
+    assert !str.contains(borrow_var_mir, "grace_str_dup")
+    assert !str.contains(borrow_var_mir, "grace_str_own")
+
     let _ = fs.remove_all(dir)
+}
+
+test "adversarial #1: match mixing outer owned str local and static never steals drop slot" {
+    // Inner-block scope: `s` exits before `tmp` is read after heap churn.
+    for k in [0, 1] {
+        let tmp = str.repeat("abcdefgh", 8)
+        {
+            let s = match k {
+                0 => tmp
+                _ => "static"
+            }
+            if k == 0 {
+                assert str.eq(s, expected_64())
+            } else {
+                assert str.eq(s, "static")
+            }
+        }
+        churn()
+        assert str.eq(tmp, expected_64())
+    }
+
+    // Flat same-block NLL: `s` has its last use before `churn()`, `tmp` is read after `churn()`.
+    for k in [0, 1] {
+        let tmp = str.repeat("abcdefgh", 8)
+        let s = match k {
+            0 => tmp
+            _ => "static"
+        }
+        if k == 0 {
+            assert str.eq(s, expected_64())
+        } else {
+            assert str.eq(s, "static")
+        }
+        churn()
+        assert str.eq(tmp, expected_64())
+    }
+
+    // Mixing outer owned `str` local with fresh owned `str` arm.
+    for k in [0, 1] {
+        let tmp = str.repeat("abcdefgh", 8)
+        {
+            let s = match k {
+                0 => tmp
+                _ => str.repeat("12345678", 8)
+            }
+            assert s.len() == 64
+        }
+        churn()
+        assert str.eq(tmp, expected_64())
+    }
+}
+
+test "adversarial #2-#3: strict variant prescan, while-is, catch, and if-is-and shadowing" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+    let rodata_item = "static_rodata_item_payload_0123456789abcdef0123456789abcdef"
+
+    for _ in 0..32 {
+        // Finding #2: zero-shadowing & outer-shadowing on custom iterator + ambiguous `.Wrap(h)`
+        let z_heap = adv_zero_shadow_heap_iter()
+        let z_ro = adv_zero_shadow_rodata_iter()
+        let z_rev_ro = adv_zero_shadow_rev_rodata_iter()
+        let o_heap = adv_outer_shadow_heap_iter()
+        let o_ro = adv_outer_shadow_rodata_iter()
+        assert str.eq(z_heap, expected_64())
+        assert str.eq(z_ro, rodata_item)
+        assert str.eq(z_rev_ro, rodata_item)
+        assert str.eq(o_heap, expected_64())
+        assert str.eq(o_ro, rodata_item)
+
+        // Finding #3: `while is`, `try ... catch h`, `if is && rhs`
+        let w_heap = adv_while_is_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let w_ro = adv_while_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let c_heap = adv_catch_borrowed()
+        let c_ro = adv_catch_rodata()
+        let a_heap = adv_if_and_rhs_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let a_ro = adv_if_and_rhs_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        assert str.eq(w_heap, expected_64())
+        assert str.eq(w_ro, rodata_item)
+        assert str.eq(c_heap, expected_64())
+        assert str.eq(c_ro, rodata_item)
+        assert str.eq(a_heap, expected_64())
+        assert str.eq(a_ro, rodata_item)
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
+}
+
+test "adversarial #4: Option[str] shadowing across match, guard, if-is, &&, for, while-is, and catch" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+    let rodata_opt = "static_rodata_opt_payload_0123456789abcdef0123456789abcdef"
+    var b_items: Vec[BorrowedItem] = Vec.new()
+    b_items.push(BorrowedItem { tag: 1 })
+    var s_items: Vec[StaticBorrowedItem] = Vec.new()
+    s_items.push(StaticBorrowedItem { tag: 1 })
+
+    for _ in 0..32 {
+        assert str.eq(adv_opt_match_arm_borrowed(Option.Some(BorrowedItem { tag: 1 })) ?? "", expected_64())
+        assert str.eq(adv_opt_match_arm_rodata(Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_match_guard_borrowed(Option.Some(BorrowedItem { tag: 1 })) ?? "", expected_64())
+        assert str.eq(adv_opt_match_guard_rodata(Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_match_guard_is_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_zero_shadow_rodata_iter() ?? "", rodata_opt)
+        assert str.eq(adv_opt_if_is_borrowed(Option.Some(BorrowedItem { tag: 1 })) ?? "", expected_64())
+        assert str.eq(adv_opt_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_if_and_borrowed(Option.Some(BorrowedItem { tag: 1 })) ?? "", expected_64())
+        assert str.eq(adv_opt_if_and_rodata(Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_for_borrowed(b_items) ?? "", expected_64())
+        assert str.eq(adv_opt_for_rodata(s_items) ?? "", rodata_opt)
+        assert str.eq(adv_opt_while_is_borrowed(Option.Some(BorrowedItem { tag: 1 })) ?? "", expected_64())
+        assert str.eq(adv_opt_while_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 })) ?? "", rodata_opt)
+        assert str.eq(adv_opt_catch_borrowed() ?? "", expected_64())
+        assert str.eq(adv_opt_catch_rodata() ?? "", rodata_opt)
+
+        // Direct discard paths (would call `grace_str_free` on borrowed / `.rodata` if wrongly promoted!)
+        let _ = adv_opt_match_arm_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let _ = adv_opt_match_arm_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_match_guard_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let _ = adv_opt_match_guard_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_match_guard_is_rodata(true, Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_zero_shadow_rodata_iter()
+        let _ = adv_opt_if_is_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let _ = adv_opt_if_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_if_and_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let _ = adv_opt_if_and_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_for_borrowed(b_items)
+        let _ = adv_opt_for_rodata(s_items)
+        let _ = adv_opt_while_is_borrowed(Option.Some(BorrowedItem { tag: 1 }))
+        let _ = adv_opt_while_is_rodata(Option.Some(StaticBorrowedItem { tag: 1 }))
+        let _ = adv_opt_catch_borrowed()
+        let _ = adv_opt_catch_rodata()
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
+}
+
+test "adversarial #5-#7: with handler, html interp, custom slice/add, pure-lit local, and of(self) var" {
+    g_borrowed_heap = str.repeat("abcdefgh", 8)
+    let bo = BorrowedOps { tag: 1 }
+    let so = StaticOps { tag: 1 }
+    let named = Named { name: str.repeat("abcdefgh", 8), base: 100000 }
+
+    for _ in 0..32 {
+        // Finding #5: `with sim.seed(opt ?? return ...)` and `html { span { {opt ?? return ...} } }`
+        assert str.eq(adv_with_seed_borrowed(Option.None), expected_64())
+        assert str.eq(adv_with_seed_borrowed(Option.Some(1)), "100000")
+        assert str.eq(adv_with_seed_rodata(Option.None), "static_rodata_with_seed_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_with_seed_rodata(Option.Some(1)), "100000")
+        assert str.eq(adv_html_interp_borrowed(Option.None), expected_64())
+        assert str.eq(adv_html_interp_borrowed(Option.Some(1)), "100000")
+        assert str.eq(adv_html_interp_rodata(Option.None), "static_rodata_html_interp_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_html_interp_rodata(Option.Some(1)), "100000")
+        assert str.eq(adv_opt_with_seed_borrowed(Option.None) ?? "", expected_64())
+        assert str.eq(adv_opt_html_interp_borrowed(Option.None) ?? "", expected_64())
+
+        // Finding #6: custom struct `self[0..3]` (`slice`) & `self + other` (`add`) returning borrowed `str`
+        assert str.eq(adv_custom_slice_borrowed(bo), expected_64())
+        assert str.eq(adv_custom_add_borrowed(bo, bo), expected_64())
+        assert str.eq(adv_custom_slice_rodata(so), "static_rodata_custom_slice_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_custom_add_rodata(so, so), "static_rodata_custom_add_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_custom_slice_local_rodata(so), "static_rodata_custom_slice_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_custom_add_local_rodata(so, so), "static_rodata_custom_add_0123456789abcdef0123456789abcdef")
+        assert str.eq(adv_custom_slice_opt_borrowed(bo) ?? "", expected_64())
+        assert str.eq(adv_custom_add_opt_borrowed(bo, bo) ?? "", expected_64())
+
+        // Finding #7: pure-literal locals and `of(self)` + `var s = self.name; s`
+        assert str.eq(adv_pure_lit_local(), "static_pure_literal_local")
+        assert str.eq(adv_pure_lit_opt_local() ?? "", "static_pure_literal_opt_local")
+        assert str.eq(named.borrow_name_via_var(), expected_64())
+    }
+    churn()
+    assert str.eq(g_borrowed_heap, expected_64())
+    assert str.eq(named.name, expected_64())
 }
 
 test "sustained 120k-iteration forwarded owned-str loop has bounded RSS" {
@@ -654,6 +1361,7 @@ test "sustained 120k-iteration forwarded owned-str loop has bounded RSS" {
     let ho = Holder[OwnedItem] { item: OwnedItem { base: 100000 } }
     let tag = Tag.Num(100000)
     let oh = OptHolder { base: 100000 }
+    let named = Named { name: str.repeat("abcdefgh", 8), base: 100000 }
     var sum: i64 = 0
     var before: i64 = 0
     for i in 0..125000 {
@@ -667,9 +1375,10 @@ test "sustained 120k-iteration forwarded owned-str loop has bounded RSS" {
         let s5 = free_forward(label, i)
         let s6 = tag.fwd_top()
         let s7 = oh.fwd_or_empty(i)
-        sum += s1.len() + s2.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + label.fwd1(i).len()
+        let s8 = named.borrow_name_via_var()
+        sum += s1.len() + s2.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + label.fwd1(i).len() + s8.len()
     }
-    assert sum == 125000 * 48
+    assert sum == 125000 * 112
     if before > 0 {
         let delta = resident_kb() - before
         assert delta <= 256

@@ -948,6 +948,7 @@ pub struct MlCtx {
     ret_gen: Vec[i64],
     own_made: i64, // `ml_owned_result` found text that the function made
     own_lit: i64,  // and a literal
+    strict_prescan: i64, // 1 during ownership prescan: strict fail-closed pattern binding
     box_body: i64, // the function that `ml_find_box_fns` looks at, or -1
     no_unbox_gen: Vec[i64],
     kept_gen: Vec[i64],
@@ -1182,6 +1183,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         ret_gen: Vec[i64].new(),
         own_made: 0,
         own_lit: 0,
+        strict_prescan: 0,
         box_body: -1,
         no_unbox_gen: Vec[i64].new(),
         kept_gen: Vec[i64].new(),
@@ -1390,6 +1392,7 @@ fn ml_ctx_stub() -> MlCtx {
         ret_gen: Vec[i64].new(),
         own_made: 0,
         own_lit: 0,
+        strict_prescan: 0,
         box_body: -1,
         no_unbox_gen: Vec[i64].new(),
         kept_gen: Vec[i64].new(),
@@ -4611,6 +4614,39 @@ fn ml_resolve_variant_en_sym(mut ml: MlCtx, v_sym: i64, full_sym: i64) -> i64 {
     0
 }
 
+// Resolves only an explicitly qualified enum variant (`Enum.Var` or `mod.Enum.Var`).
+// Never falls back to `mod_resolve_variant_sym` or `g_ml_var_fb_enum`, so ambiguous
+// or unqualified variants fail closed during ownership prescan when `scr_en == 0`.
+fn ml_resolve_variant_en_sym_qualified(mut ml: MlCtx, v_sym: i64, full_sym: i64) -> i64 {
+    if full_sym != v_sym && full_sym > 0 {
+        let full = ml_sym_str(ml, full_sym)
+        let d1 = str.find(full, ".")
+        if d1 > 0 {
+            let seg0 = ml_intern_local(mut ml, str.slice(full, 0, d1))
+            let rest = str.slice(full, d1 + 1, str.len(full))
+            let d2 = str.find(rest, ".")
+            if d2 > 0 {
+                let ename = ml_intern_local(mut ml, str.slice(rest, 0, d2))
+                let tmod = mod_resolve_alias_sym(ml.cur_mod, seg0)
+                if tmod >= 0 {
+                    let en_nid = ml_resolve_member_sym(mut ml, tmod, ename)
+                    if en_nid >= 0 && g_n_kind[en_nid] == NK_ENUM {
+                        let en_sym = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+                        if g_ml_var_tag.contains(ml_pack2(en_sym, v_sym)) { return en_sym }
+                    }
+                }
+            } else {
+                let en_nid = ml_resolve_local_sym(mut ml, ml.cur_mod, seg0)
+                if en_nid >= 0 && g_n_kind[en_nid] == NK_ENUM {
+                    let en_sym = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+                    if g_ml_var_tag.contains(ml_pack2(en_sym, v_sym)) { return en_sym }
+                }
+            }
+        }
+    }
+    0
+}
+
 fn ml_resolve_pat_const_sym(mut ml: MlCtx, full_sym: i64, v_sym: i64) -> i64 {
     if full_sym <= 0 || full_sym == v_sym { return 0 }
     let full = ml_sym_str(ml, full_sym)
@@ -5861,7 +5897,17 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
         return tag
     }
     if k == NK_IF && g_n_i1[e] >= 0 {
-        let t = if ast_diverges(g_n_i1[e]) { 0 } else { ml_infer_expr_type_tag(mut ml, g_n_i1[e]) }
+        var t: i64 = 0
+        if !ast_diverges(g_n_i1[e]) {
+            if ml.strict_prescan != 0 {
+                let mark = ml.loc_kind.len()
+                ml_push_is_pats_temp(mut ml, g_n_i0[e])
+                t = ml_infer_expr_type_tag(mut ml, g_n_i1[e])
+                ml_loc_truncate(mut ml, mark)
+            } else {
+                t = ml_infer_expr_type_tag(mut ml, g_n_i1[e])
+            }
+        }
         return if t != 0 || g_n_i2[e] < 0 { t } else { ml_infer_expr_type_tag(mut ml, g_n_i2[e]) }
     }
     if k == NK_MATCH && ast_clen(e) > 0 {
@@ -5875,6 +5921,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
             let arm = ast_child(e, ai)
             let mark = ml.loc_kind.len()
             ml_push_pat_kinds_temp_ex(mut ml, g_n_i0[arm], slk, stk, sst, sve)
+            if ml.strict_prescan != 0 && g_n_i1[arm] >= 0 { ml_push_is_pats_temp(mut ml, g_n_i1[arm]) }
             let at = ml_infer_expr_type_tag(mut ml, g_n_i2[arm])
             ml_loc_truncate(mut ml, mark)
             if at != 0 { return at }
@@ -6431,7 +6478,7 @@ fn ml_push_pat_kinds_temp_ex(mut ml: MlCtx, pat: i64, lk: i64, tk: i64, stype: i
     let pk: i64 = g_n_kind[pat]
     if pk == NK_PAT_IDENT {
         let sym: i64 = g_n_sym0[pat]
-        if sym > 0 && sym != SYM_UNDERSCORE {
+        if sym > 0 && sym != SYM_UNDERSCORE && sym < ml.sym_to_loc.len() {
             let kind = if lk == LK_OWNED_STR { LK_STR } else { lk }
             let mt = if stype > 0 { MT_PTR } else { ml_lk_to_mty(kind) }
             ml_loc_push_all_sym(mut ml, sym, -1, kind, mt, ml_lk_to_vsub(kind), stype, tk, velem, 0)
@@ -6439,7 +6486,15 @@ fn ml_push_pat_kinds_temp_ex(mut ml: MlCtx, pat: i64, lk: i64, tk: i64, stype: i
         return
     }
     if pk == NK_PAT_OR && ast_clen(pat) > 0 {
-        ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, 0), lk, tk, stype, velem)
+        if ml.strict_prescan != 0 {
+            var i: i64 = 0
+            while i < ast_clen(pat) {
+                ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), lk, tk, stype, velem)
+                i += 1
+            }
+        } else {
+            ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, 0), lk, tk, stype, velem)
+        }
         return
     }
     if pk == NK_PAT_TUPLE {
@@ -6462,28 +6517,47 @@ fn ml_push_pat_kinds_temp_ex(mut ml: MlCtx, pat: i64, lk: i64, tk: i64, stype: i
         var en_sym: i64 = 0
         if scr_en > 0 && g_ml_var_tag.contains(ml_pack2(scr_en, vsym)) {
             en_sym = scr_en
+        } else if ml.strict_prescan != 0 {
+            en_sym = ml_resolve_variant_en_sym_qualified(mut ml, vsym, full_sym)
         } else {
             en_sym = ml_resolve_variant_en_sym(mut ml, vsym, full_sym)
         }
+        var pushed = false
         if en_sym > 0 {
             let en = g_ml_enum_decl.get_or(en_sym, -1)
             if en >= 0 {
-                let tag = g_ml_var_tag.get_or(ml_pack2(en_sym, vsym), 0)
+                let tag = g_ml_var_tag.get_or(ml_pack2(en_sym, vsym), -1)
                 if tag >= 0 && tag < ast_clen(en) {
                     let variant = ast_child(en, tag)
                     let emod = g_n_mod[en]
                     var i: i64 = 0
                     let n = ast_clen(pat)
-                    while i < n && i < ast_clen(variant) {
-                        let ty = g_n_i0[ast_child(variant, i)]
-                        let ek = ml_infer_type_node_kind(mut ml, ty)
-                        let sub = ml_encode_tuple_type_kinds(mut ml, ty)
-                        let est = ml_resolve_type_tag_in(mut ml, ty, emod)
-                        let eve = ml_velem_from_type_in(mut ml, ty, emod)
-                        ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), ek, sub, est, eve)
+                    while i < n {
+                        if i < ast_clen(variant) {
+                            let ty = g_n_i0[ast_child(variant, i)]
+                            let saved_mod = ml.cur_mod
+                            ml.cur_mod = emod
+                            let ek = ml_infer_type_node_kind(mut ml, ty)
+                            let sub = ml_encode_tuple_type_kinds(mut ml, ty)
+                            ml.cur_mod = saved_mod
+                            let est = ml_resolve_type_tag_in(mut ml, ty, emod)
+                            let eve = ml_velem_from_type_in(mut ml, ty, emod)
+                            ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), ek, sub, est, eve)
+                        } else if ml.strict_prescan != 0 {
+                            ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), LK_SCALAR, 0, 0, 0)
+                        }
                         i += 1
                     }
+                    pushed = true
                 }
+            }
+        }
+        if !pushed && ml.strict_prescan != 0 {
+            var i: i64 = 0
+            let n = ast_clen(pat)
+            while i < n {
+                ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), LK_SCALAR, 0, 0, 0)
+                i += 1
             }
         }
     }
@@ -6804,15 +6878,15 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                     let tsym: i64 = g_n_sym0[r]
                     let tnid = ml_resolve_member_sym(mut ml, tmod, tsym)
                     if tnid >= 0 && (g_n_kind[tnid] == NK_STRUCT || g_n_kind[tnid] == NK_ENUM) {
-                        let st = ml_mod_mangle_sym(mut ml, tmod, tsym)
+                        let st = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
                         let ms = g_ml_impl_mth.get_or(ml_pack2(st, msym), 0)
                         if ms > 0 { return ml_fn_result_kind_and_owned(mut ml, ms) }
                         if g_n_kind[tnid] == NK_ENUM && g_ml_var_tag.contains(ml_pack2(st, msym)) {
                             if ml_enum_drop_sym_id(st) > 0 { ml.infer_owned = 1 }
                             return LK_SCALAR
                         }
-                        if ml_is_std_handle_decl(tnid, tsym) {
-                            let rtk = rt_static_ctor_kind(ml_sym_str(ml, tsym), ml_sym_str(ml, msym))
+                        if ml_is_std_handle_decl(tnid, ml.res_sym) {
+                            let rtk = rt_static_ctor_kind(ml_sym_str(ml, ml.res_sym), ml_sym_str(ml, msym))
                             if rtk != LK_SCALAR {
                                 if ml_drop_sym_id(rtk) > 0 { ml.infer_owned = 1 }
                                 return rtk
@@ -7058,7 +7132,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                         } else if tli >= 0 && tli < mark {
                             var di: i64 = ml.drop_kind.len() - 1
                             while di >= ml.drop_base {
-                                if ml.drop_sym[di] == tsym && ml.drop_kind[di] != 0 {
+                                if ml.drop_sym[di] == tsym && ml.drop_kind[di] != 0 && ml.drop_kind[di] != LK_OWNED_STR {
                                     aown = 1
                                     break
                                 }
@@ -7285,10 +7359,11 @@ fn ml_push_stmt_local_temp(mut ml: MlCtx, f: i64, st: i64) {
             ml.own_made = 0
             ml.own_lit = 0
             let fresh = ml_fresh_text(mut ml, f, e)
+            let had_made = ml.own_made
             let had_lit = ml.own_lit
             ml.own_made = saved_made
             ml.own_lit = saved_lit
-            if fresh { text_ent = if had_lit != 0 { 2 } else { 1 } }
+            if fresh && had_made != 0 { text_ent = if had_lit != 0 { 2 } else { 1 } }
         }
     }
     ml_loc_push_all_sym(mut ml, sym, -1, lk, if tag > 0 { MT_PTR } else { ml_lk_to_mty(lk) }, ml_lk_to_vsub(lk), tag, tk, ve, 0)
@@ -7340,6 +7415,13 @@ fn ml_push_for_var_temp(mut ml: MlCtx, for_e: i64) {
     }
     let lk = if ek == LK_OWNED_STR { LK_STR } else { ek }
     ml_loc_push_all_sym(mut ml, nsym, -1, lk, if est > 0 { MT_PTR } else { ml_lk_to_mty(lk) }, ml_lk_to_vsub(lk), est, etk, eve, 0)
+}
+
+fn ml_push_catch_var_temp(mut ml: MlCtx, catch_e: i64) {
+    let nsym: i64 = g_n_sym0[catch_e]
+    if nsym > 0 && nsym != SYM_UNDERSCORE && nsym < ml.sym_to_loc.len() {
+        ml_loc_push_all_sym(mut ml, nsym, -1, LK_SCALAR, MT_I64, 0, 0, 0, 0, 0)
+    }
 }
 
 fn ml_builtin_method_owns_str(mut ml: MlCtx, rk: i64, msym: i64) -> bool {
@@ -7415,6 +7497,7 @@ fn ml_owned_branch(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
             if !ast_diverges(arm_body) {
                 let mark = ml.loc_kind.len()
                 ml_push_pat_kinds_temp_ex(mut ml, g_n_i0[arm], slk, stk, sst, sve)
+                if g_n_i1[arm] >= 0 { ml_push_is_pats_temp(mut ml, g_n_i1[arm]) }
                 let ok = ml_owned_result(mut ml, f, kind, arm_body)
                 ml_loc_truncate(mut ml, mark)
                 if !ok { return false }
@@ -7472,7 +7555,12 @@ fn ml_owned_leaf(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
         return only
     }
     if k == NK_INTERP_STR { return true }
-    if kind == LK_STR && ((k == NK_BINARY && g_n_i0[e] == BOP_ADD) || (k == NK_INDEX && g_n_i1[e] >= 0 && g_n_kind[g_n_i1[e]] == NK_RANGE)) { return true }
+    if kind == LK_STR && k == NK_BINARY && g_n_i0[e] == BOP_ADD {
+        return lk_is_str(ml_infer_expr_kind(mut ml, g_n_i1[e])) && lk_is_str(ml_infer_expr_kind(mut ml, g_n_i2[e]))
+    }
+    if kind == LK_STR && k == NK_INDEX && g_n_i1[e] >= 0 && g_n_kind[g_n_i1[e]] == NK_RANGE {
+        return lk_is_str(ml_infer_expr_kind(mut ml, g_n_i0[e]))
+    }
     if kind == LK_STR && k == NK_BINARY && g_n_i0[e] == BOP_COALESCE { return ml_syntax_owns_opt(mut ml, f, g_n_i1[e]) }
     if k == NK_METHOD_CALL {
         let r: i64 = g_n_i0[e]
@@ -7520,7 +7608,7 @@ fn ml_owned_leaf(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
                     let tsym: i64 = g_n_sym0[r]
                     let tnid = ml_resolve_member_sym(mut ml, tmod, tsym)
                     if tnid >= 0 && (g_n_kind[tnid] == NK_STRUCT || g_n_kind[tnid] == NK_ENUM) {
-                        let st = ml_mod_mangle_sym(mut ml, tmod, tsym)
+                        let st = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
                         if ml_is_dyn_type_sym(ml, st) { return false }
                         let ms = g_ml_impl_mth.get_or(ml_pack2(st, msym), 0)
                         if ms > 0 && g_ml_defined_fns.contains(ms) {
@@ -7586,16 +7674,52 @@ fn ml_all_returns_owned(mut ml: MlCtx, f: i64, kind: i64, id: i64) -> bool {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
     }
     if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_THROW || k == NK_BREAK || k == NK_TRY ||
-        k == NK_COMPTIME || k == NK_LOOP || k == NK_WITH || k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS
+        k == NK_COMPTIME || k == NK_LOOP || k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS ||
+        k == NK_VATTR || k == NK_VNODE_TEXT || k == NK_VNODE_RAW || k == NK_VNODE_COMP || k == NK_VNODE_CODE || k == NK_VNODE_STMT
     {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id])
     }
+    if k == NK_WITH {
+        var i: i64 = 0
+        while i < ast_clen(id) {
+            if !ml_all_returns_owned(mut ml, f, kind, ast_child(id, i)) { return false }
+            i += 1
+        }
+        return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id])
+    }
     if k == NK_UNARY { return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id]) }
-    if k == NK_BINARY || k == NK_ASSIGN {
+    if k == NK_BINARY {
+        if !ml_all_returns_owned(mut ml, f, kind, g_n_i1[id]) { return false }
+        if kind == LK_STR && g_n_i0[id] == BOP_AND {
+            let mark = ml.loc_kind.len()
+            ml_push_is_pats_temp(mut ml, g_n_i1[id])
+            let ok = ml_all_returns_owned(mut ml, f, kind, g_n_i2[id])
+            ml_loc_truncate(mut ml, mark)
+            return ok
+        }
+        return ml_all_returns_owned(mut ml, f, kind, g_n_i2[id])
+    }
+    if k == NK_ASSIGN {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id]) && ml_all_returns_owned(mut ml, f, kind, g_n_i2[id])
     }
-    if k == NK_STMT_CHECK || k == NK_STMT_ASSERT || k == NK_WHILE || k == NK_RANGE || k == NK_INDEX || k == NK_CATCH {
+    if k == NK_STMT_CHECK || k == NK_STMT_ASSERT || k == NK_RANGE || k == NK_INDEX {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) && ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
+    }
+    if k == NK_WHILE {
+        if !ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) { return false }
+        let mark = ml.loc_kind.len()
+        if kind == LK_STR { ml_push_is_pats_temp(mut ml, g_n_i0[id]) }
+        let ok = ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
+        ml_loc_truncate(mut ml, mark)
+        return ok
+    }
+    if k == NK_CATCH {
+        if !ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) { return false }
+        let mark = ml.loc_kind.len()
+        if kind == LK_STR { ml_push_catch_var_temp(mut ml, id) }
+        let ok = ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
+        ml_loc_truncate(mut ml, mark)
+        return ok
     }
     if k == NK_FOR {
         if !ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) { return false }
@@ -7636,15 +7760,99 @@ fn ml_all_returns_owned(mut ml: MlCtx, f: i64, kind: i64, id: i64) -> bool {
             let arm = ast_child(id, i)
             let mark = ml.loc_kind.len()
             if kind == LK_STR { ml_push_pat_kinds_temp_ex(mut ml, g_n_i0[arm], slk, stk, sst, sve) }
-            let ok = ml_all_returns_owned(mut ml, f, kind, g_n_i1[arm]) &&
-                ml_all_returns_owned(mut ml, f, kind, g_n_i2[arm])
+            var ok = ml_all_returns_owned(mut ml, f, kind, g_n_i1[arm])
+            if ok {
+                if kind == LK_STR && g_n_i1[arm] >= 0 { ml_push_is_pats_temp(mut ml, g_n_i1[arm]) }
+                ok = ml_all_returns_owned(mut ml, f, kind, g_n_i2[arm])
+            }
             ml_loc_truncate(mut ml, mark)
             if !ok { return false }
             i += 1
         }
         return true
     }
-    if k == NK_VIEW { return true }
+    if k == NK_VIEW || k == NK_VNODE_ELEM {
+        let mark = ml.loc_kind.len()
+        var i: i64 = 0
+        while i < ast_clen(id) {
+            let ch = ast_child(id, i)
+            if !ml_all_returns_owned(mut ml, f, kind, ch) {
+                ml_loc_truncate(mut ml, mark)
+                return false
+            }
+            if kind == LK_STR && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, mark)
+        return true
+    }
+    if k == NK_VNODE_IF {
+        if !ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) { return false }
+        let then_n: i64 = g_n_i1[id]
+        let total = ast_clen(id)
+        let tmark = ml.loc_kind.len()
+        if kind == LK_STR { ml_push_is_pats_temp(mut ml, g_n_i0[id]) }
+        var i: i64 = 0
+        while i < then_n && i < total {
+            let ch = ast_child(id, i)
+            if !ml_all_returns_owned(mut ml, f, kind, ch) {
+                ml_loc_truncate(mut ml, tmark)
+                return false
+            }
+            if kind == LK_STR && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, tmark)
+        let emark = ml.loc_kind.len()
+        while i < total {
+            let ch = ast_child(id, i)
+            if !ml_all_returns_owned(mut ml, f, kind, ch) {
+                ml_loc_truncate(mut ml, emark)
+                return false
+            }
+            if kind == LK_STR && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, emark)
+        return true
+    }
+    if k == NK_VNODE_FOR {
+        if !ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) { return false }
+        let mark = ml.loc_kind.len()
+        if kind == LK_STR { ml_push_for_var_temp(mut ml, id) }
+        var i: i64 = 0
+        while i < ast_clen(id) {
+            let ch = ast_child(id, i)
+            if !ml_all_returns_owned(mut ml, f, kind, ch) {
+                ml_loc_truncate(mut ml, mark)
+                return false
+            }
+            if kind == LK_STR && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, mark)
+        return true
+    }
     false
 }
 
@@ -7653,6 +7861,8 @@ fn ml_fn_returns_owned(mut ml: MlCtx, f: i64, kind: i64) -> bool {
     if body < 0 { return false }
     let saved = ml.cur_mod
     ml.cur_mod = g_n_mod[f]
+    let saved_strict = ml.strict_prescan
+    ml.strict_prescan = 1
     let saved_loc_base = ml.loc_base
     let loc_mark = ml.loc_kind.len()
     if kind == LK_STR {
@@ -7694,6 +7904,7 @@ fn ml_fn_returns_owned(mut ml: MlCtx, f: i64, kind: i64) -> bool {
         ml_loc_truncate(mut ml, loc_mark)
         ml.loc_base = saved_loc_base
     }
+    ml.strict_prescan = saved_strict
     ml.cur_mod = saved
     res
 }
@@ -13534,8 +13745,9 @@ fn ml_declare_fn(mut ml: MlCtx, f: i64, owner_sym: i64) {
             if rk_node == NK_TY_REF {
                 g_ml_fn_ret_borrowed.insert(sym, 1)
                 if !ml_ty_is_handle_ptr(mut ml, rty, mid) { g_ml_fn_ret_is_ref.insert(sym, 1) }
-            } else if ast_ty_prov_sym(rty) > 0 { g_ml_of_fns.push(sym) }
+            }
         }
+        if rk_node != NK_TY_REF && ast_ty_prov_sym(rty) > 0 { g_ml_of_fns.push(sym) }
     }
     if rmt == MT_VOID { g_ml_fn_ret_void.insert(sym, 1) }
     if g_n_i3[f] >= 0 {
@@ -13987,6 +14199,12 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
         i += 1
     }
     // Resolve wrappers independently of import order. Only promote a return
+    // `T of(x)` is a part of `x`, unless the function only ever returns what it made itself.
+    // Populate before the fixed-point loop so lending `of(x)` functions are never promoted to
+    // owned-string returners or emitted with unfreed `grace_str_dup` copies.
+    for sym in g_ml_of_fns {
+        if g_fn_lends.contains(g_ml_defined_fns.get_or(sym, -1)) || g_chk_ret_view.contains(g_ml_defined_fns.get_or(sym, -1)) { g_ml_fn_ret_borrowed.insert(sym, 1) }
+    }
     // once every path is known to yield a newly allocated string.
     ml_index_decls()
     ml_collect_opt_str(mut ml)
@@ -14000,7 +14218,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             i = 0
             while i < g_ml_enum_ret_fns.len() {
                 let sym: i64 = g_ml_enum_ret_fns[i]
-                if !g_ml_fn_own_opt.contains(sym) && g_ml_opt_str.contains(0 - g_ml_fn_ret_stype.get_or(sym, 0)) {
+                if !g_ml_fn_own_opt.contains(sym) && !g_ml_fn_ret_borrowed.contains(sym) && g_ml_opt_str.contains(0 - g_ml_fn_ret_stype.get_or(sym, 0)) {
                     let f = g_ml_defined_fns.get_or(sym, -1)
                     if f >= 0 {
                         ml.cur_mod = g_n_mod[f]
@@ -14018,7 +14236,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
         while i > 0 {
             i -= 1
             let sym: i64 = g_ml_str_fns[i]
-            if g_ml_fn_ret_kind.get_or(sym, LK_SCALAR) == LK_STR && !ml_is_dyn_type_sym(ml, g_ml_owner.get_or(sym, 0)) {
+            if g_ml_fn_ret_kind.get_or(sym, LK_SCALAR) == LK_STR && !g_ml_fn_ret_borrowed.contains(sym) && !ml_is_dyn_type_sym(ml, g_ml_owner.get_or(sym, 0)) {
                 let f = g_ml_defined_fns.get_or(sym, -1)
                 ml.cur_mod = g_n_mod[f]
                 ml.fn_sym = sym
@@ -14036,10 +14254,6 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
         if text_changed { ml_find_text_use(mut ml) }
     }
     ml.fn_sym = saved_fn_sym
-    // `T of(x)` is a part of `x`, unless the function only ever returns what it made itself
-    for sym in g_ml_of_fns {
-        if g_fn_lends.contains(g_ml_defined_fns.get_or(sym, -1)) || g_chk_ret_view.contains(g_ml_defined_fns.get_or(sym, -1)) { g_ml_fn_ret_borrowed.insert(sym, 1) }
-    }
     ml_prescan_synth_drops(mut ml, root)
     ml_prescan_clones(mut ml)
     ml_find_box_fns(mut ml)
@@ -17411,10 +17625,10 @@ fn ml_emit_to(mut ml: MlCtx, mut m: MirMod, e: i64, slot: i64, pb: i64, fb: i64)
         v = ml_emit_expr(mut ml, mut m, e)
         let di = ml_drop_index(ml, g_n_sym0[e])
         if di >= 0 && di >= pb && ml.terminated == 0 {
-            let text = pb == MV_LEAVE && ml_text_entry(ml, g_n_sym0[e]) >= 0 && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR
+            let text = pb == MV_LEAVE && ml_text_entry(ml, g_n_sym0[e]) >= 0 && !g_ml_fn_ret_borrowed.contains(ml.fn_sym) && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR
             own = ml_take_local(mut ml, mut m, g_n_sym0[e], di)
             if text { v = ml_text_or_copy(mut ml, mut m, own, v); own = v }
-        } else if di < 0 && pb == MV_LEAVE && ml.terminated == 0 && lk_is_str(ml.loc_kind[ml_loc_find_sym(mut ml, g_n_sym0[e])]) && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR {
+        } else if di < 0 && pb == MV_LEAVE && ml.terminated == 0 && lk_is_str(ml.loc_kind[ml_loc_find_sym(mut ml, g_n_sym0[e])]) && !g_ml_fn_ret_borrowed.contains(ml.fn_sym) && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR {
             // A local that never had text of its own: a literal, or another name for something
             v = ml_own_text(mut ml, mut m, e, v, false)
             own = v
@@ -19351,6 +19565,17 @@ fn ml_call_target(mut ml: MlCtx, e: i64) -> i64 {
                     sym = g_ml_impl_mth.get_or(ml_pack2(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), msym), 0)
                 }
             }
+        } else if g_n_kind[r] == NK_FIELD_ACCESS {
+            let b: i64 = g_n_i0[r]
+            if b >= 0 && g_n_kind[b] == NK_PATH && ml_loc_find_sym(mut ml, g_n_sym0[b]) < 0 {
+                let tmod = mod_resolve_alias_sym(ml.cur_mod, g_n_sym0[b])
+                if tmod >= 0 {
+                    let tnid = ml_resolve_member_sym(mut ml, tmod, g_n_sym0[r])
+                    if tnid >= 0 && (g_n_kind[tnid] == NK_STRUCT || g_n_kind[tnid] == NK_ENUM) {
+                        sym = g_ml_impl_mth.get_or(ml_pack2(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), msym), 0)
+                    }
+                }
+            }
         }
         if sym == 0 {
             let t = ml_infer_expr_type_tag(mut ml, r)
@@ -19609,10 +19834,8 @@ fn ml_text_entry(ml: MlCtx, sym: i64) -> i64 {
 // (`f` is the enclosing function; its locals are not in scope yet).
 fn ml_fresh_text(mut ml: MlCtx, f: i64, e: i64) -> bool {
     if e < 0 { return false }
-    let k: i64 = g_n_kind[e]
-    if k == NK_BINARY && g_n_i0[e] == BOP_ADD { return true }
-    if k == NK_INDEX && g_n_i1[e] >= 0 && g_n_kind[g_n_i1[e]] == NK_RANGE { return true }
-    ml_is_dup_call(ml, e) || ml_owned_result(mut ml, f, LK_STR, e)
+    if ml_is_dup_call(ml, e) { ml.own_made = 1; return true }
+    ml_owned_result(mut ml, f, LK_STR, e)
 }
 
 // `__mem.dup_if_str(x)`, which has the type of `x` but is a copy
@@ -19667,6 +19890,7 @@ fn ml_opt_bits(mut ml: MlCtx, f: i64, e: i64) -> i64 {
             let arm = ast_child(e, i)
             let mark = ml.loc_kind.len()
             ml_push_pat_kinds_temp_ex(mut ml, g_n_i0[arm], slk, stk, sst, sve)
+            if g_n_i1[arm] >= 0 { ml_push_is_pats_temp(mut ml, g_n_i1[arm]) }
             bits = bits | ml_opt_bits(mut ml, f, g_n_i2[arm])
             ml_loc_truncate(mut ml, mark)
             i += 1
@@ -19680,7 +19904,15 @@ fn ml_opt_bits(mut ml: MlCtx, f: i64, e: i64) -> i64 {
     if ml_opt_ctor(mut ml, e, true) > 0 {
         let a: i64 = g_n_i0[ast_child(e, 0)]
         if f < 0 { return if ml_owned_payload(mut ml, a) || g_ml_fn_own_opt.contains(ml.fn_sym) { OPT_OWNED } else { OPT_BAD } }
-        if ml_fresh_text(mut ml, f, a) { return OPT_OWNED }
+        let saved_made = ml.own_made
+        let saved_lit = ml.own_lit
+        ml.own_made = 0
+        ml.own_lit = 0
+        let fresh = ml_fresh_text(mut ml, f, a)
+        let had_made = ml.own_made
+        ml.own_made = saved_made
+        ml.own_lit = saved_lit
+        if fresh && had_made != 0 { return OPT_OWNED }
         if a >= 0 && g_n_kind[a] == NK_PATH {
             let li = ml_loc_find_sym(mut ml, g_n_sym0[a])
             if li >= 0 && (ml.loc_ent[li] == 1 || ml.loc_ent[li] == 2 || ml.loc_ent[li] == 4) { return OPT_OWNED }
@@ -19736,27 +19968,155 @@ fn ml_opt_return_bits(mut ml: MlCtx, f: i64, e: i64) -> i64 {
         return bits
     }
     if k == NK_MATCH {
+        let scr: i64 = g_n_i0[e]
+        bits = ml_opt_return_bits(mut ml, f, scr)
+        let slk = if f >= 0 { ml_infer_expr_kind(mut ml, scr) } else { LK_SCALAR }
+        let stk = if f >= 0 { ml_infer_expr_tkinds(mut ml, scr) } else { 0 }
+        let sst = if f >= 0 { ml_infer_expr_type_tag(mut ml, scr) } else { 0 }
+        let sve = if f >= 0 { ml_infer_expr_velem(mut ml, scr) } else { 0 }
         while i < ast_clen(e) {
             let arm = ast_child(e, i)
-            bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[arm]) | ml_opt_return_bits(mut ml, f, g_n_i2[arm])
+            let mark = ml.loc_kind.len()
+            if f >= 0 { ml_push_pat_kinds_temp_ex(mut ml, g_n_i0[arm], slk, stk, sst, sve) }
+            bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[arm])
+            if f >= 0 && g_n_i1[arm] >= 0 { ml_push_is_pats_temp(mut ml, g_n_i1[arm]) }
+            bits = bits | ml_opt_return_bits(mut ml, f, g_n_i2[arm])
+            ml_loc_truncate(mut ml, mark)
             i += 1
         }
-        return bits | ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        return bits
     }
     if k == NK_STMT_LET || k == NK_STMT_VAR {
         if ast_clen(e) > 0 { bits = ml_opt_return_bits(mut ml, f, ast_child(e, 0)) }
         return bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
     }
-    if k == NK_IF { return ml_opt_return_bits(mut ml, f, g_n_i0[e]) | ml_opt_return_bits(mut ml, f, g_n_i1[e]) | ml_opt_return_bits(mut ml, f, g_n_i2[e]) }
-    if k == NK_BINARY || k == NK_ASSIGN { return ml_opt_return_bits(mut ml, f, g_n_i1[e]) | ml_opt_return_bits(mut ml, f, g_n_i2[e]) }
+    if k == NK_IF {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let mark = ml.loc_kind.len()
+        if f >= 0 { ml_push_is_pats_temp(mut ml, g_n_i0[e]) }
+        bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+        ml_loc_truncate(mut ml, mark)
+        return bits | ml_opt_return_bits(mut ml, f, g_n_i2[e])
+    }
+    if k == NK_BINARY {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i1[e])
+        if f >= 0 && g_n_i0[e] == BOP_AND {
+            let mark = ml.loc_kind.len()
+            ml_push_is_pats_temp(mut ml, g_n_i1[e])
+            bits = bits | ml_opt_return_bits(mut ml, f, g_n_i2[e])
+            ml_loc_truncate(mut ml, mark)
+            return bits
+        }
+        return bits | ml_opt_return_bits(mut ml, f, g_n_i2[e])
+    }
+    if k == NK_ASSIGN { return ml_opt_return_bits(mut ml, f, g_n_i1[e]) | ml_opt_return_bits(mut ml, f, g_n_i2[e]) }
     if k == NK_UNARY { return ml_opt_return_bits(mut ml, f, g_n_i1[e]) }
     if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_THROW || k == NK_BREAK || k == NK_TRY || k == NK_COMPTIME ||
-        k == NK_LOOP || k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS
+        k == NK_LOOP || k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS ||
+        k == NK_VATTR || k == NK_VNODE_TEXT || k == NK_VNODE_RAW || k == NK_VNODE_COMP || k == NK_VNODE_CODE || k == NK_VNODE_STMT
     {
         return ml_opt_return_bits(mut ml, f, g_n_i0[e])
     }
-    if k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_INDEX || k == NK_CATCH || k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
+    if k == NK_WITH {
+        while i < ast_clen(e) {
+            bits = bits | ml_opt_return_bits(mut ml, f, ast_child(e, i))
+            i += 1
+        }
+        return bits | ml_opt_return_bits(mut ml, f, g_n_i0[e])
+    }
+    if k == NK_RANGE || k == NK_INDEX || k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
         return ml_opt_return_bits(mut ml, f, g_n_i0[e]) | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+    }
+    if k == NK_WHILE {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let mark = ml.loc_kind.len()
+        if f >= 0 { ml_push_is_pats_temp(mut ml, g_n_i0[e]) }
+        bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+        ml_loc_truncate(mut ml, mark)
+        return bits
+    }
+    if k == NK_FOR {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let mark = ml.loc_kind.len()
+        if f >= 0 { ml_push_for_var_temp(mut ml, e) }
+        bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+        ml_loc_truncate(mut ml, mark)
+        return bits
+    }
+    if k == NK_CATCH {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let mark = ml.loc_kind.len()
+        if f >= 0 { ml_push_catch_var_temp(mut ml, e) }
+        bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+        ml_loc_truncate(mut ml, mark)
+        return bits
+    }
+    if k == NK_VIEW || k == NK_VNODE_ELEM {
+        let mark = ml.loc_kind.len()
+        while i < ast_clen(e) {
+            let ch = ast_child(e, i)
+            bits = bits | ml_opt_return_bits(mut ml, f, ch)
+            if f >= 0 && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, mark)
+        return bits
+    }
+    if k == NK_VNODE_IF {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let then_n: i64 = g_n_i1[e]
+        let total = ast_clen(e)
+        let tmark = ml.loc_kind.len()
+        if f >= 0 { ml_push_is_pats_temp(mut ml, g_n_i0[e]) }
+        while i < then_n && i < total {
+            let ch = ast_child(e, i)
+            bits = bits | ml_opt_return_bits(mut ml, f, ch)
+            if f >= 0 && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, tmark)
+        let emark = ml.loc_kind.len()
+        while i < total {
+            let ch = ast_child(e, i)
+            bits = bits | ml_opt_return_bits(mut ml, f, ch)
+            if f >= 0 && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, emark)
+        return bits
+    }
+    if k == NK_VNODE_FOR {
+        bits = ml_opt_return_bits(mut ml, f, g_n_i0[e])
+        let mark = ml.loc_kind.len()
+        if f >= 0 { ml_push_for_var_temp(mut ml, e) }
+        while i < ast_clen(e) {
+            let ch = ast_child(e, i)
+            bits = bits | ml_opt_return_bits(mut ml, f, ch)
+            if f >= 0 && g_n_kind[ch] == NK_VNODE_STMT {
+                let st = g_n_i0[ch]
+                if st >= 0 && (g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR) {
+                    ml_push_stmt_local_temp(mut ml, f, st)
+                }
+            }
+            i += 1
+        }
+        ml_loc_truncate(mut ml, mark)
+        return bits
     }
     OPT_BAD
 }
@@ -19765,6 +20125,8 @@ fn ml_fn_returns_owned_opt(mut ml: MlCtx, f: i64) -> bool {
     let body: i64 = g_n_i2[f]
     if body < 0 || g_n_i3[f] >= 0 || (g_n_i0[f] & (FN_EXTERN | FN_C_ABI)) != 0 { return false }
     if ml_is_dyn_type_sym(ml, ml_fn_owner_sym(mut ml, f)) { return false }
+    let saved_strict = ml.strict_prescan
+    ml.strict_prescan = 1
     let saved_loc_base = ml.loc_base
     let loc_mark = ml.loc_kind.len()
     ml.loc_base = loc_mark
@@ -19772,6 +20134,7 @@ fn ml_fn_returns_owned_opt(mut ml: MlCtx, f: i64) -> bool {
     let bits = ml_opt_return_bits(mut ml, f, body) | (if g_n_kind[body] == NK_BLOCK && g_n_i0[body] < 0 { 0 } else { ml_opt_bits(mut ml, f, body) })
     ml_loc_truncate(mut ml, loc_mark)
     ml.loc_base = saved_loc_base
+    ml.strict_prescan = saved_strict
     (bits & OPT_BAD) == 0 && (bits & OPT_OWNED) != 0
 }
 
@@ -19876,6 +20239,10 @@ fn ml_syntax_owns_opt(mut ml: MlCtx, f: i64, e: i64) -> bool {
     let k: i64 = g_n_kind[e]
     if k == NK_CALL || k == NK_METHOD_CALL { return g_ml_fn_own_opt.contains(ml_call_target(mut ml, e)) }
     if k != NK_PATH { return false }
+    if ml.strict_prescan != 0 {
+        let li = ml_loc_find_sym(mut ml, g_n_sym0[e])
+        if li >= ml.loc_base && ml.loc_prev[li] >= ml.loc_base { return false }
+    }
     let mask = g_ml_fn_take_opt_mask.get_or(ml.fn_sym, 0)
     var idx: i64 = 0
     var i: i64 = 0
