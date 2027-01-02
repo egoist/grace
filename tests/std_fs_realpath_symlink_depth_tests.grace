@@ -3,7 +3,11 @@
 // limit. Past it, it returns "" instead of a path that still names a link.
 
 use std.fs
+use std.rt_sqlite_pager.{pager_read}
+use std.sqlite
+use std.sqlite.{Sqlite}
 use std.str
+use std.sys
 
 // Links `<dir>/<prefix>0 -> <prefix>1 -> ... -> <prefix><count-1> -> target`, each link
 // naming the next by its absolute path or by its name, and returns the first link's
@@ -133,4 +137,97 @@ test "realpath agrees with the kernel for every chain length around the 40-link 
         }
     }
     assert cases == 2 * (46 * 2 + 38 + 39 + 40 + 41)
+}
+
+test "sqlite fails closed when realpath returns empty without touching CWD sidecars" {
+    let root = fs.make_temp_dir("grace_realpath_sql_root_")
+    let outside = fs.make_temp_dir("grace_realpath_sql_out_")
+    let work = fs.make_temp_dir("grace_realpath_sql_cwd_")
+    assert str.len(root) > 0 && str.len(outside) > 0 && str.len(work) > 0
+    let orig_cwd = sys.cwd()
+    assert str.len(orig_cwd) > 0 && sys.chdir(work)
+    defer {
+        let _ = sys.chdir(orig_cwd)
+        let _ = fs.remove_all(root)
+        let _ = fs.remove_all(outside)
+        let _ = fs.remove_all(work)
+    }
+
+    let db_file = fs.path_join(outside, "secret.db")
+    var seed = Sqlite.open(db_file)
+    assert seed.is_valid()
+    assert seed.exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES('ok')")
+    seed.close()
+
+    let forty = link_chain(root, "s40_", 40, db_file, false)
+    var ok_db = Sqlite.open(forty)
+    assert ok_db.is_valid() && ok_db.query_str("SELECT v FROM t") == "ok"
+    ok_db.close()
+
+    let deep = link_chain(root, "s41_", 41, db_file, false)
+    let loop_a = fs.path_join(root, "sql_loop_a")
+    assert fs.symlink("sql_loop_b", loop_a)
+    assert fs.symlink("sql_loop_a", fs.path_join(root, "sql_loop_b"))
+
+    for bad_path in [deep, loop_a] {
+        assert str.eq(fs.abs_path(bad_path), "")
+
+        var db = Sqlite.open(bad_path)
+        assert !db.valid && !db.is_valid() && db.last_code == sqlite.SQLITE_CANTOPEN
+        assert !db.exec("CREATE TABLE leak(x INT)")
+        db.close()
+
+        var fast = Sqlite.open_fast(bad_path)
+        assert !fast.valid && !fast.is_valid() && fast.last_code == sqlite.SQLITE_CANTOPEN
+        fast.close()
+
+        var ro = Sqlite.open_readonly(bad_path)
+        assert !ro.valid && !ro.is_valid() && ro.last_code == sqlite.SQLITE_CANTOPEN
+        ro.close()
+
+        var snap = Sqlite.open_snapshot(bad_path)
+        assert !snap.valid && !snap.is_valid() && snap.last_code == sqlite.SQLITE_CANTOPEN
+        snap.close()
+    }
+
+    var img = Bytes.new()
+    assert pager_read("", false, 0, Bytes.new(), mut img) == sqlite.SQLITE_CANTOPEN
+    assert pager_read("", true, 0, Bytes.new(), mut img) == sqlite.SQLITE_CANTOPEN
+
+    // In-memory empty-path constructors still work; read-only empty-path still fails with SQLITE_CANTOPEN.
+    var mem = Sqlite.open("")
+    assert mem.is_valid() && mem.is_memory && mem.last_code == sqlite.SQLITE_OK
+    assert mem.exec("CREATE TABLE m(v INT); INSERT INTO m VALUES(42)")
+    assert mem.query_i64("SELECT v FROM m") == 42
+    assert !mem.backup_to(deep)
+    assert !mem.backup_to(loop_a)
+    mem.close()
+
+    var mem_fast = Sqlite.open_fast("")
+    assert mem_fast.is_valid() && mem_fast.is_memory && mem_fast.last_code == sqlite.SQLITE_OK
+    assert mem_fast.exec("CREATE TABLE m(v INT); INSERT INTO m VALUES(7)")
+    assert mem_fast.query_i64("SELECT v FROM m") == 7
+    mem_fast.close()
+
+    var empty_ro = Sqlite.open_readonly("")
+    assert !empty_ro.valid && !empty_ro.is_valid() && empty_ro.last_code == sqlite.SQLITE_CANTOPEN
+    empty_ro.close()
+
+    var empty_snap = Sqlite.open_snapshot("")
+    assert !empty_snap.valid && !empty_snap.is_valid() && empty_snap.last_code == sqlite.SQLITE_CANTOPEN
+    empty_snap.close()
+
+    assert !fs.exists("-journal") && !fs.exists("-wal") && !fs.exists("-shm")
+    assert fs.list_dir(work).len() == 0
+
+    // Even if sidecar-named files already exist in CWD, failing opens must leave them untouched.
+    assert fs.write_text("-journal", "sentinel-j")
+    assert fs.write_text("-wal", "sentinel-w")
+    assert fs.write_text("-shm", "sentinel-s")
+    var deep_with_sidecars = Sqlite.open(deep)
+    assert !deep_with_sidecars.valid && deep_with_sidecars.last_code == sqlite.SQLITE_CANTOPEN
+    deep_with_sidecars.close()
+    assert fs.read_text("-journal") == "sentinel-j"
+    assert fs.read_text("-wal") == "sentinel-w"
+    assert fs.read_text("-shm") == "sentinel-s"
 }

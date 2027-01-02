@@ -860,8 +860,8 @@ pub fn grace_fs_abs_path(path: str) -> str {
         let cand = build_abs_from_parts(resolved)
         let nr = __sys.call4(SYS_READLINKAT, AT_FDCWD, __mem.ptr_of(cand), lbptr, 4096)
         if nr > 0 {
-            // A path naming this link would still open its target, so refuse it like ELOOP.
-            if symlinks_followed >= MAX_SYMLINK_DEPTH { return dup_str("") }
+            // Refuse targets that filled the readlink buffer (possible truncation) or exceed ELOOP depth.
+            if nr >= 4096 || symlinks_followed >= MAX_SYMLINK_DEPTH { return dup_str("") }
             symlinks_followed += 1
             let _ = resolved.pop()
             let target = link_buf.slice_str(0, nr)
