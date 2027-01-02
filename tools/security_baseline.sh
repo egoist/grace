@@ -15,6 +15,7 @@ fi
 
 SUITES="
 tests/std_crypto_pure_tests.grace
+tests/crypto_pure_threads_tests.grace
 tests/tls_net_tests.grace
 tests/tls_revocation_tests.grace
 tests/native_rt_core_tls_tests.grace
