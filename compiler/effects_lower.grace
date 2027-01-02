@@ -29,6 +29,8 @@ static mut g_el_mod_eff_imp: HashMap = 0
 static mut g_eff_node: Vec = 0
 static mut g_eff_mod: Vec = 0
 static mut g_eff_sym: Vec = 0
+static mut g_eff_auth_sym: Vec = 0
+static mut g_eff_auth_src: HashMap = 0
 static mut g_eff_frame_sym: Vec = 0
 static mut g_eff_can_abort: Vec = 0
 static mut g_eff_has_ctl: Vec = 0
@@ -120,6 +122,8 @@ fn el_init() {
         g_eff_node.clear()
         g_eff_mod.clear()
         g_eff_sym.clear()
+        g_eff_auth_sym.clear()
+        g_eff_auth_src.clear()
         g_eff_frame_sym.clear()
         g_eff_can_abort.clear()
         g_eff_has_ctl.clear()
@@ -158,6 +162,8 @@ fn el_init() {
         g_eff_node = Vec.with_capacity(16)
         g_eff_mod = Vec.with_capacity(16)
         g_eff_sym = Vec.with_capacity(16)
+        g_eff_auth_sym = Vec.with_capacity(16)
+        g_eff_auth_src = HashMap.with_capacity(16)
         g_eff_frame_sym = Vec.with_capacity(16)
         g_eff_can_abort = Vec.with_capacity(16)
         g_eff_has_ctl = Vec.with_capacity(16)
@@ -494,7 +500,7 @@ fn el_ensure_eff_imports(mid: i64, eid: i64) {
 // ---------------------------------------------------------------------------
 // Effect & Handler Resolution Helpers
 // ---------------------------------------------------------------------------
-fn el_resolve_eff_in(cur_mod: i64, eff_sym: i64) -> i64 {
+fn el_resolve_local_eff_in(cur_mod: i64, eff_sym: i64) -> i64 {
     if eff_sym <= 0 { return -1 }
     let dot = sym_find_dot(eff_sym)
     if dot > 0 {
@@ -511,10 +517,14 @@ fn el_resolve_eff_in(cur_mod: i64, eff_sym: i64) -> i64 {
     let nid = mod_resolve_local_sym(cur_mod, eff_sym)
     if nid >= 0 && g_n_kind[nid] == NK_EFFECT {
         let eid = g_eff_by_key.get_or((g_res_mod << 32) | (g_res_sym & 0xFFFFFFFF), -1)
-        if eid >= 0 { return eid }
+        if eid >= 0 && g_eff_node[eid] == nid { return eid }
     }
-    let direct = g_eff_by_key.get_or((cur_mod << 32) | (eff_sym & 0xFFFFFFFF), -1)
-    if direct >= 0 { return direct }
+    g_eff_by_key.get_or((cur_mod << 32) | (eff_sym & 0xFFFFFFFF), -1)
+}
+
+fn el_resolve_eff_in(cur_mod: i64, eff_sym: i64) -> i64 {
+    let eid = el_resolve_local_eff_in(cur_mod, eff_sym)
+    if eid >= 0 { return eid }
     g_eff_by_sym.get_or(eff_sym, -1)
 }
 
@@ -1218,6 +1228,63 @@ fn el_build_op_fn_type(op_fn: i64, st: i64, en: i64) -> i64 {
     fty
 }
 
+fn el_name_is_host_spelling(n: str) -> bool {
+    str.eq(n, "fs.Read") || str.eq(n, "fs.Write") || str.eq(n, "net.Listen") ||
+        str.eq(n, "net.Http") || str.eq(n, "net.Tcp") || str.eq(n, "Clock") ||
+        str.eq(n, "Env") || str.eq(n, "Process") || str.eq(n, "Db") ||
+        str.eq(n, "IO") || str.eq(n, "All") || str.eq(n, "Stdio") ||
+        str.eq(n, "Async") || str.eq(n, "Net")
+}
+
+fn el_note_eff_auth(eid: i64, esym: i64) {
+    // A user effect that shares a host-capability spelling gets its own identity.
+    // Handling it must not satisfy Clock.now, Env, or any other host requirement.
+    if el_name_is_host_spelling(sym_str(esym)) {
+        let a = sym_intern_str(str.concat("__effid_", str.from_i64(eid)))
+        g_eff_auth_sym.push(a)
+        g_eff_auth_src.insert(a, esym)
+    } else {
+        g_eff_auth_sym.push(esym)
+    }
+}
+
+fn el_eff_auth_sym(eid: i64) -> i64 {
+    if eid < 0 || eid >= g_eff_auth_sym.len() { return 0 }
+    g_eff_auth_sym[eid]
+}
+
+// True when `sym` is the resolved identity of a declared user effect.
+pub fn el_is_user_effect_auth(sym: i64) -> bool {
+    if sym <= 0 || g_el_inited == 0 { return false }
+    if g_eff_auth_src.get_or(sym, 0) != 0 { return true }
+    var i: i64 = 0
+    while i < g_eff_auth_sym.len() {
+        if g_eff_auth_sym[i] == sym { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn el_effect_display_sym(sym: i64) -> i64 {
+    if g_el_inited == 0 { return sym }
+    let src = g_eff_auth_src.get_or(sym, 0)
+    if src != 0 { return src }
+    sym
+}
+
+// Function rows and call boundaries compare this identity, not the bare spelling.
+// A user effect that shares a host-capability name stays distinct from that capability.
+pub fn el_resolved_clause_sym(cur_mod: i64, sym: i64) -> i64 {
+    if sym <= 0 || g_el_inited == 0 { return sym }
+    if g_eff_auth_src.get_or(sym, 0) != 0 { return sym }
+    if !el_name_is_host_spelling(sym_str(sym)) { return sym }
+    let eid = el_resolve_local_eff_in(cur_mod, sym)
+    if eid < 0 { return sym }
+    let auth = el_eff_auth_sym(eid)
+    if auth != 0 { return auth }
+    sym
+}
+
 fn el_generate_effect_items(eid: i64) {
     let enode: i64 = g_eff_node[eid]
     let emod: i64 = g_eff_mod[eid]
@@ -1280,7 +1347,8 @@ fn el_generate_effect_items(eid: i64) {
             pi += 1
         }
         // Attach `with <Eff>` clause so checker enforces effect discipline at all call sites!
-        fn_kids.push(ast_new_sym(NK_CLAUSE_EFF, st, en, el_mk_ty_path(esym, st, en), 0, 0, 0, esym, 0))
+        let auth = el_eff_auth_sym(eid)
+        fn_kids.push(ast_new_sym(NK_CLAUSE_EFF, st, en, el_mk_ty_path(auth, st, en), 0, 0, 0, auth, 0))
 
         if op_is_ctl {
             // One-shot delimited continuation suspend: `eff_rt_ctl_perform(eid, oi, a0, a1, a2, a3)`
@@ -2345,9 +2413,27 @@ fn el_generate_named_handler(hid: i64) {
     }
     let frame_lit = el_build_frame_lit(eid, hnode, tok_sym, prev_sym, g_hnd_abort_ty[hid], hmod, st, en)
     var fl_empty = Vec.new()
-    let scoped_frame = el_wrap_scope_marker(el_mk_block(fl_empty, frame_lit, st, en), st, en)
+    let auth = el_eff_auth_sym(eid)
+    let scoped_frame = el_wrap_scope_marker(el_mk_block(fl_empty, frame_lit, st, en), auth, st, en)
     let mk_body = el_mk_block(mk_stmts, scoped_frame, st, en)
     el_loc_truncate(loc_mark)
+
+    // Declared `handler ... with Dep` dependencies are required at this
+    // constructor and therefore at every installation. Algebraic effects attach
+    // their resolved identity; host capabilities attach as-is.
+    var di: i64 = 0
+    while di < ast_clen(hnode) {
+        let dch = ast_child(hnode, di)
+        if g_n_kind[dch] == NK_CLAUSE_EFF {
+            let raw_dep = g_n_sym0[dch]
+            let dep = el_resolve_local_eff_in(hmod, raw_dep)
+            let dsym = if dep >= 0 { el_eff_auth_sym(dep) } else { raw_dep }
+            if dsym != 0 {
+                mk_kids.push(ast_new_sym(NK_CLAUSE_EFF, st, en, el_mk_ty_path(dsym, st, en), 0, 0, 0, dsym, 0))
+            }
+        }
+        di += 1
+    }
 
     let mk_fn = ast_new_sym(NK_FN, st, en, FN_PUB, el_mk_ty_path(fsym, st, en), mk_body, -1, mk_sym, 0)
     ast_set_children(mk_fn, mk_kids)
@@ -2359,8 +2445,9 @@ fn el_generate_named_handler(hid: i64) {
 // ---------------------------------------------------------------------------
 // Lower `handle { body } with ...` and `with Handler { body }`
 // ---------------------------------------------------------------------------
-fn el_wrap_scope_marker(lowered_blk: i64, st: i64, en: i64) -> i64 {
-    let w = ast_new_sym(NK_WITH, st, en, lowered_blk, 0, 0, 0, 0, 0)
+fn el_wrap_scope_marker(lowered_blk: i64, eff_sym: i64, st: i64, en: i64) -> i64 {
+    // sym0 is the handled effect, not a host capability. The checker pushes only that symbol.
+    let w = ast_new_sym(NK_WITH, st, en, lowered_blk, 0, 0, 0, eff_sym, 0)
     var hkids = Vec.with_capacity(1)
     hkids.push(el_mk_path(ES_EFF_SCOPE, st, en))
     ast_set_children(w, hkids)
@@ -2487,18 +2574,22 @@ fn el_lower_named_handler_wrap(hid: i64, hexpr: i64, body_expr: i64, cur_mod: i6
     }
 
     let mk_call = el_mk_call(mk_sym, mk_args, st, en)
+    // The constructor runs in the surrounding scope. Its declared dependencies
+    // must already be handled there; this installation does not satisfy them.
     stmts.push(el_mk_let(fr_sym, el_mk_ty_path(g_eff_frame_sym[eid], st, en), mk_call, false, st, en))
-    stmts.push(el_mk_let(SYM_UNDERSCORE, -1,
+    var inner_stmts = Vec.with_capacity(2)
+    inner_stmts.push(el_mk_let(SYM_UNDERSCORE, -1,
         el_mk_call2(ES_EFF_PUSH, el_mk_int(eid, st, en),
             el_mk_cast(el_mk_path(fr_sym, st, en), el_mk_ty_path(ES_I64, st, en), st, en), st, en),
         false, st, en))
-    stmts.push(el_mk_defer(el_mk_call2(ES_EFF_POP, el_mk_int(eid, st, en), el_mk_path(prev_sym, st, en), st, en), st, en))
+    inner_stmts.push(el_mk_defer(el_mk_call2(ES_EFF_POP, el_mk_int(eid, st, en), el_mk_path(prev_sym, st, en), st, en), st, en))
 
     var inner = body_expr
     if has_ab {
         inner = el_wrap_body_with_abort_catch(inner, tok_sym, g_hnd_abort_ty[hid], cur_mod, st, en)
     }
-    el_wrap_scope_marker(el_mk_block(stmts, inner, st, en), st, en)
+    let scoped = el_wrap_scope_marker(el_mk_block(inner_stmts, inner, st, en), el_eff_auth_sym(eid), st, en)
+    el_mk_block(stmts, scoped, st, en)
 }
 
 fn el_lower_memfs_wrap(hexpr: i64, body_expr: i64, cur_mod: i64, st: i64, en: i64) -> i64 {
@@ -2533,7 +2624,7 @@ fn el_lower_memfs_wrap(hexpr: i64, body_expr: i64, cur_mod: i64, st: i64, en: i6
         el_mk_call1(ES_MFS_PUSH, el_mk_path(mfs_sym, st, en), st, en), false, st, en))
     stmts.push(el_mk_defer(el_mk_call1(ES_MFS_POP, el_mk_path(prev_sym, st, en), st, en), st, en))
 
-    let wrapped_body = el_wrap_scope_marker(body_expr, st, en)
+    let wrapped_body = el_wrap_scope_marker(body_expr, 0, st, en)
     g_n_i1[wrapped_body] = mfs_scope_mode
     el_mk_block(stmts, wrapped_body, st, en)
 }
@@ -2913,6 +3004,8 @@ fn el_lower_inline_handler_wrap(hnode: i64, body_expr: i64, cur_mod: i64, st: i6
             oi += 1
         }
         let disp_blk = el_mk_block(d_stmts, el_zero_for_ty(disp_ret_ty, st, en), st, en)
+        let disp_auth = el_eff_auth_sym(eid)
+        disp_params.push(ast_new_sym(NK_CLAUSE_EFF, st, en, el_mk_ty_path(disp_auth, st, en), 0, 0, 0, disp_auth, 0))
         let disp_fn = ast_new_sym(NK_FN, st, en, FN_PUB, disp_ret_ty, disp_blk, -1, disp_sym, 0)
         ast_set_children(disp_fn, disp_params)
         let saved_m = g_cur_parse_mod
@@ -2944,7 +3037,7 @@ fn el_lower_inline_handler_wrap(hnode: i64, body_expr: i64, cur_mod: i64, st: i6
         }
         let call_disp = el_mk_call(disp_sym, d_args, st, en)
         el_loc_truncate(loc_mark)
-        return el_wrap_scope_marker(el_mk_block(stmts, call_disp, st, en), st, en)
+        return el_wrap_scope_marker(el_mk_block(stmts, call_disp, st, en), el_eff_auth_sym(eid), st, en)
     }
 
     let ab_info = el_handler_abort_info(hnode, eid, cur_mod)
@@ -2988,7 +3081,7 @@ fn el_lower_inline_handler_wrap(hnode: i64, body_expr: i64, cur_mod: i64, st: i6
         let rbody = el_lower_expr(g_n_i2[ret_arm_fn], cur_mod)
         inner_body = el_mk_block(rstmts, rbody, st, en)
     }
-    el_wrap_scope_marker(el_mk_block(stmts, inner_body, st, en), st, en)
+    el_wrap_scope_marker(el_mk_block(stmts, inner_body, st, en), el_eff_auth_sym(eid), st, en)
 }
 
 // Static linearity verification for `resume(...)` inside a `ctl` handler arm.
@@ -3244,9 +3337,15 @@ fn el_handler_depends_on_eff(hid: i64, target_eid: i64) -> bool {
     if g_hnd_eff_id[hid] == target_eid { return false }
     let hnode: i64 = g_hnd_node[hid]
     let target_esym: i64 = g_eff_sym[target_eid]
+    let target_auth = el_eff_auth_sym(target_eid)
     var i: i64 = 0
     while i < ast_clen(hnode) {
         let ch = ast_child(hnode, i)
+        if g_n_kind[ch] == NK_CLAUSE_EFF {
+            let declared = el_resolve_local_eff_in(g_hnd_mod[hid], g_n_sym0[ch])
+            if declared == target_eid { return true }
+            if target_auth != 0 && g_n_sym0[ch] == target_auth { return true }
+        }
         if g_n_kind[ch] == NK_FN {
             if el_node_mentions_sym(g_n_i2[ch], target_esym) { return true }
             let ost: i64 = g_eff_op_start[target_eid]
@@ -3741,6 +3840,7 @@ pub fn effects_lower_module(mod_node: i64) {
                 g_eff_node.push(it)
                 g_eff_mod.push(mid)
                 g_eff_sym.push(esym)
+                el_note_eff_auth(eid, esym)
                 g_eff_frame_sym.push(fsym)
                 g_eff_can_abort.push(has_ab)
                 g_eff_has_ctl.push(has_ctl)
@@ -3869,6 +3969,7 @@ pub fn effects_finalize_for_codegen() {
         let w: i64 = g_el_scope_wrappers[i]
         g_n_kind[w] = NK_BLOCK
         g_n_clen[w] = 0
+        g_n_sym0[w] = 0
         i += 1
     }
     g_el_scope_wrappers.clear()

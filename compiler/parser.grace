@@ -1402,6 +1402,41 @@ fn parse_type_or_union(mut p: ParseCtx) -> i64 {
     id
 }
 
+fn parse_push_effect_clauses(mut p: ParseCtx) {
+    if p_eat(mut p, TK_LBRACE) {
+        while !p_at(p, TK_RBRACE) && !p_eof(p) {
+            let est = p_start(p)
+            let et = parse_type(mut p)
+            let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
+            p.kid_stk.push(_pk)
+            if !p_eat(mut p, TK_COMMA) && !p_eat(mut p, TK_PLUS) { break }
+        }
+        p_expect(mut p, TK_RBRACE, "`}`")
+        return
+    }
+    if p_eat(mut p, TK_LPAREN) {
+        while !p_at(p, TK_RPAREN) && !p_eof(p) {
+            let est = p_start(p)
+            let et = parse_type(mut p)
+            let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
+            p.kid_stk.push(_pk)
+            if !p_eat(mut p, TK_COMMA) && !p_eat(mut p, TK_PLUS) { break }
+        }
+        p_expect(mut p, TK_RPAREN, "`)`")
+        return
+    }
+    let est = p_start(p)
+    let et = parse_type(mut p)
+    let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
+    p.kid_stk.push(_pk)
+    while p_eat(mut p, TK_PLUS) {
+        let est2 = p_start(p)
+        let et2 = parse_type(mut p)
+        let _pk2 = p_new_sym(mut p, NK_CLAUSE_EFF, est2, p_prev_end(p), et2, 0, 0, 0, g_n_sym0[et2], 0)
+        p.kid_stk.push(_pk2)
+    }
+}
+
 fn parse_effect_row_skip(mut p: ParseCtx) -> i64 {
     if p_eat(mut p, TK_LBRACE) {
         var first_sym: i64 = 0
@@ -4168,36 +4203,7 @@ fn parse_fn_item(mut p: ParseCtx, flags_in: i64, owner_sym: i64) -> i64 {
         if p_eat(mut p, TK_THROWS) {
             throws_ty = parse_type_or_union(mut p)
         } else if p_eat(mut p, TK_WITH) {
-            if p_eat(mut p, TK_LBRACE) {
-                while !p_at(p, TK_RBRACE) && !p_eof(p) {
-                    let est = p_start(p)
-                    let et = parse_type(mut p)
-                    let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
-                    p.kid_stk.push(_pk)
-                    if !p_eat(mut p, TK_COMMA) && !p_eat(mut p, TK_PLUS) { break }
-                }
-                p_expect(mut p, TK_RBRACE, "`}`")
-            } else if p_eat(mut p, TK_LPAREN) {
-                while !p_at(p, TK_RPAREN) && !p_eof(p) {
-                    let est = p_start(p)
-                    let et = parse_type(mut p)
-                    let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
-                    p.kid_stk.push(_pk)
-                    if !p_eat(mut p, TK_COMMA) && !p_eat(mut p, TK_PLUS) { break }
-                }
-                p_expect(mut p, TK_RPAREN, "`)`")
-            } else {
-                let est = p_start(p)
-                let et = parse_type(mut p)
-                let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est, p_prev_end(p), et, 0, 0, 0, g_n_sym0[et], 0)
-                p.kid_stk.push(_pk)
-                while p_eat(mut p, TK_PLUS) {
-                    let est2 = p_start(p)
-                    let et2 = parse_type(mut p)
-                    let _pk = p_new_sym(mut p, NK_CLAUSE_EFF, est2, p_prev_end(p), et2, 0, 0, 0, g_n_sym0[et2], 0)
-                    p.kid_stk.push(_pk)
-                }
-            }
+            parse_push_effect_clauses(mut p)
         } else {
             break
         }
@@ -4539,7 +4545,7 @@ fn parse_item_inner(mut p: ParseCtx) -> i64 {
             let et = parse_type(mut p)
             eff_sym = g_n_sym0[et]
         }
-        if p_eat(mut p, TK_WITH) { let _ = parse_effect_row_skip(mut p) }
+        if p_eat(mut p, TK_WITH) { parse_push_effect_clauses(mut p) }
         if p_at(p, TK_LBRACE) {
             parse_handler_body_into(mut p, eff_sym)
         }

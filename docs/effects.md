@@ -164,7 +164,7 @@ See the runnable showcase in [examples/deterministic_sim.grace](https://github.c
 
 ## 5. Manifest Capabilities (`caps`) & Attenuated Directory Sandboxing (`fs.scoped_dir`)
 
-- **Manifest capability allowlists:** When `package.grace` declares `caps: [...]` (and optionally `test_caps: [...]`), `main()` and `test` blocks cannot exercise ambient host capabilities (`fs.Read`, `fs.Write`, `net.Listen`, `net.Http`, `Clock`, etc.) unless granted in the manifest or handled by an enclosing `with` block (`error[undeclared_capability]`). Pure in-memory `with MemFs.new()` and deterministic `with task.deterministic(seed)` satisfy `fs.*` and `Clock` locally even under `caps: []`.
+- **Manifest capability allowlists:** When `package.grace` declares `caps: [...]` (and optionally `test_caps: [...]`), `main()` and `test` blocks cannot exercise ambient host capabilities (`fs.Read`, `fs.Write`, `net.Listen`, `net.Http`, `net.Tcp`, `Clock`, `Env`, `Process`, etc.) unless that capability is granted in the manifest (`error[undeclared_capability]`). The checker, not the runtime allowlist, enforces this. An ordinary function must already list the host capability on its effect row. `main` and `test` are authorized by the applicable `caps`, `test_caps`, `Dep.caps`, or `Grant.caps` grant and do not need that row. The non-grant rule covers `env.allow_keys`, `proc.allow_bins`, `net.allow_hosts`, and an unmapped handler; those do not supply either. Local handlers are explicit exceptions: `with MemFs.new()`, `with Arena.new()`, and `with task.deterministic(seed)` still satisfy their own effects, and `with fs.scoped_dir` still supplies `fs.Read`, or `fs.Read` and `fs.Write` when writable.
 - **Attenuated `fs.scoped_dir(root, read_only)`:** Confines all `std.fs` calls within a lexical scope to `root` without escalating caller capabilities (requiring `fs.Read` for read-only and `fs.Read + fs.Write` for writable scopes). Relative paths resolve inside `root`; `..` or absolute path escapes trap at runtime, and `read_only = true` rejects writes both statically (`unhandled_effect`) and at runtime:
 
 ```grace
@@ -177,7 +177,7 @@ fn read_plugin_config(dir: str) -> str with fs.Read {
 }
 ```
 
-Grace v0.5.0 also ships non-escalatable intersection allowlist handlers for environment variables (`with env.allow_keys(["PATH"])`), child processes (`with proc.allow_bins(["/bin/true"])`), and outbound sockets (`with net.allow_hosts(["127.0.0.1"])`)—any nested handler can only narrow permissions, and violations trap with `capability_denied`.
+Grace v0.5.0 also ships non-escalatable intersection allowlist handlers for environment variables (`with env.allow_keys(["PATH"])`), child processes (`with proc.allow_bins(["/bin/true"])`), and outbound sockets (`with net.allow_hosts(["127.0.0.1"])`). Any nested handler can only narrow permissions, and violations trap with `capability_denied`. These three handlers do not grant `Env`, `Process`, `net.Http`, or `net.Tcp`. On an ordinary function the missing row is `error[unhandled_effect]`. At `main` or `test` the missing applicable grant is `error[undeclared_capability]`. A `with` attenuation is not the migration for either failure. `net.allow_hosts` does not turn `net.Http` into `net.Tcp` or the reverse. An unrelated `with` handler is not `with All`. `MemFs`, `fs.scoped_dir`, `Arena`, and `task.deterministic` are outside this rule.
 
 ## 6. One-Shot Continuations (`ctl`/`resume`), Structural Multi-Errors & `std.task`
 
