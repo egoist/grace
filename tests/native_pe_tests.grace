@@ -101,7 +101,7 @@ fn finish(mut m: MirMod, bb: i64, v: i64) {
 fn live_module() -> MirMod {
     var m = mir_new()
     let init_status = mir_add_global(mut m, "startup", 8, 1)
-    let join = mir_add_global(mut m, "join", 104, 0)
+    let join = mir_add_global(mut m, "join", 120, 0)
     let buf = mir_add_global(mut m, "output", 16, 0)
     var wide = Bytes.new()
     wide.push_u16_le(80)
@@ -123,7 +123,7 @@ fn live_module() -> MirMod {
     init_error = binary(mut m, init, MOP_OR, init_error, alignment)
     let mismatch = binary(mut m, init, MOP_XOR, tls, gs)
     init_error = binary(mut m, init, MOP_OR, init_error, mismatch)
-    let last = value(mut m, init, MOP_LOAD, MT_I64, MW_I64, gs, -1, 56)
+    let last = value(mut m, init, MOP_LOAD, MT_I64, MW_I64, gs, -1, 72)
     init_error = binary(mut m, init, MOP_OR, init_error, last)
     let status = global_addr(mut m, init, init_status)
     let _ = mir_emit(mut m, init, MOP_STORE, MT_VOID, MW_I64, -1, status, init_error, -1, 0)
@@ -199,6 +199,12 @@ test "PE startup, Win64 calls, relocated globals and CreateThread callback" {
     let _ = fs.remove(path)
     assert b.len() == size && size % 512 == 0
     let h = optional(b)
+    let start = file_pos(b, b.read_u32_le(h + 16))
+    assert b.read_u32_le(start + 3) == 0xc0e48348 // and rsp, -64
+    assert b.read_u32_le(start + 7) == 0x80ec8148 // sub rsp, 128 (preserves 64-byte alignment for 80B TLS)
+    assert b.read_u32_le(start + 10) == 128
+    assert b.read_u32_le(start + 99) == 0x65e18948 // mov rcx, rsp ; gs: prefix
+    assert b.read_u32_le(start + 103) == 0x250c8948 && b.read_u32_le(start + 107) == 0x28
     assert b.read_u16_le(0) == 0x5a4d && b.read_u32_le(h - 24) == 0x4550
     assert b.read_u16_le(h - 20) == 0x8664 && b.read_u16_le(h) == 0x20b
     assert b.read_u32_le(h - 16) == 0 && b.read_u16_le(h - 18) == 4
